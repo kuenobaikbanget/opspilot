@@ -593,12 +593,24 @@ export function HostWorkspace({
   const historyPending = activeHistoryRequest?.pending ?? false;
   const relatedIncident = host ? incidents.find(i => i.agent_id === host.id && i.status === "open") : undefined;
 
+  function scrollInspectorOnNarrow() {
+    if (typeof window === "undefined" || !window.matchMedia("(max-width: 1023px)").matches) return;
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    window.requestAnimationFrame(() => {
+      inspectorHeading.current?.closest(".host-inspector")?.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" });
+    });
+  }
+
   function selectHost(id: string) {
-    if (id === selected) return;
+    if (id === selected) {
+      scrollInspectorOnNarrow();
+      return;
+    }
     selectWithTransition(() => {
       setSelected(id);
       setSelectionNotice("");
     });
+    scrollInspectorOnNarrow();
   }
 
   return (
@@ -632,7 +644,7 @@ export function HostWorkspace({
       )}
 
       <div className="fleet-workspace">
-        <div className="fleet-list">
+        <div className="fleet-list" id="host-inventory-list">
           <h2>Host inventory</h2>
           <div className="host-inventory-toolbar">
             <div className="host-search">
@@ -670,7 +682,7 @@ export function HostWorkspace({
                   </tr>
                 </thead>
                 <tbody>
-                  {fleetLoading && <tr><td colSpan={6}><AsciiLoading label="Loading host inventory…" lines={3} widths={["85%", "77%", "82%"]} /></td></tr>}
+                  {fleetLoading && <tr className="host-loading-row"><td colSpan={6}><AsciiLoading label="Loading host inventory…" lines={3} widths={["85%", "77%", "82%"]} /></td></tr>}
                   {visible.map(({ host: h, risk }) => (
                     <tr key={h.id} className={selected === h.id ? "host-selected" : ""}>
                       <th scope="row">
@@ -701,7 +713,7 @@ export function HostWorkspace({
                           </small>
                         )}
                       </th>
-                      <td>
+                      <td data-cell="agent">
                         <span
                           className={
                             failure
@@ -716,15 +728,15 @@ export function HostWorkspace({
                         </span>
                         <small><time dateTime={h.last_seen_at ?? undefined} title={stamp(h.last_seen_at)}>{age(h.last_seen_at, now)}</time></small>
                       </td>
-                      {resources.map(({ key }) => {
+                      {resources.map(({ key, label }) => {
                         const reading = fleet && !failure ? resourcePressure(h, fleet, now, key) : null;
                         const limit = fleet?.thresholds?.[key] ?? null;
-                        return <td key={key}>
+                        return <td key={key} data-label={`${label} / limit`}>
                           <span className={pressureClass(reading?.state)} aria-label={h[key] == null ? "No measurement" : undefined}>{percent(h[key])}{` / ${percent(limit)}`}</span>
                           {reading && key === "cpu_percent" && <small>{reading.headroom > 0 ? `${Number(reading.headroom.toFixed(1))} pp below limit` : reading.headroom < 0 ? `${Number((-reading.headroom).toFixed(1))} pp over limit` : "At limit"}</small>}
                         </td>;
                       })}
-                      <td><span className={pressureClass(risk?.state)}>{risk ? pressureLabel[risk.state] : failure ? "Cached" : h.status === "offline" ? "Historical" : stale(h) ? "No fresh sample" : "Unavailable"}</span></td>
+                      <td data-cell="status" data-label="Resource status"><span className={pressureClass(risk?.state)}>{risk ? pressureLabel[risk.state] : failure ? "Cached" : h.status === "offline" ? "Historical" : stale(h) ? "No fresh sample" : "Unavailable"}</span></td>
                     </tr>
                   ))}
                 </tbody>
@@ -774,12 +786,15 @@ export function HostWorkspace({
         <Panel className="host-inspector" id="host-inspector" role="region" aria-labelledby="host-inspector-title" tabIndex={-1}>
           <div className="panel-head">
             <h2 id="host-inspector-title" ref={inspectorHeading} tabIndex={-1}>{host ? host.hostname : "Host inspector"}</h2>
-            {host && (
-              <Badge tone={host.status === "online" && !failure ? "success" : "warning"}>
-                {host.status === "online" ? "Online" : "Offline"}
-                {failure ? " (cached)" : ""}
-              </Badge>
-            )}
+            <div className="host-inspector-head-actions">
+              {host && (
+                <Badge tone={host.status === "online" && !failure ? "success" : "warning"}>
+                  {host.status === "online" ? "Online" : "Offline"}
+                  {failure ? " (cached)" : ""}
+                </Badge>
+              )}
+              <a className="mobile-pane-jump" href="#host-inventory-list">↑ Hosts</a>
+            </div>
           </div>
 
           {fleetLoading ? <AsciiLoading label="Loading host details…" />

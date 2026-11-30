@@ -24,7 +24,7 @@ export default function ServicesPage() {
       <ButtonLink href="/new-monitor" variant="primary"><WorkspaceIcon name="add" />Add service</ButtonLink>
     } />
     <div className="services-workspace">
-      <Panel aria-labelledby="services-workloads-title">
+      <Panel className="services-workload-panel" aria-labelledby="services-workloads-title">
         <div className="panel-head">
           <div>
             <h2 id="services-workloads-title">Host workloads</h2>
@@ -32,7 +32,7 @@ export default function ServicesPage() {
           </div>
         </div>
         {hosts.length > 0 ? (
-          <>
+          <div className="services-workload-grid">
             <Field id="service-host" label="Host">
               <Select id="service-host" value={serviceHost?.id ?? ""} onChange={event => setServiceHostId(event.target.value)}>
                 {!serviceHost && <option value="" disabled>Select another host</option>}
@@ -41,7 +41,7 @@ export default function ServicesPage() {
             </Field>
             {serviceHost ? <HostSystemd key={serviceHost.id} hostId={serviceHost.id} refreshKey={hostRefresh} />
               : <p className="muted" role="status">The selected host is no longer in the loaded inventory.</p>}
-          </>
+          </div>
         ) : !fleet && !fleetError ? <AsciiLoading label="Loading host inventory…" />
           : <p className="muted" role="status">{fleetError ? "Host inventory is unavailable." : "Connect a host to view its service observations."}</p>}
       </Panel>

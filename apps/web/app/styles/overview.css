@@ -1,6 +1,6 @@
 .threshold-overview {
   display: grid;
-  gap: var(--space-6);
+  gap: var(--space-5);
   min-width: 0;
 }
 
@@ -37,8 +37,8 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  gap: var(--space-8);
-  padding: var(--space-5) var(--space-6);
+  gap: var(--space-6);
+  padding: var(--space-4) var(--space-5);
 }
 
 .overview-summary h2 {
@@ -822,7 +822,35 @@
 
 .services-workspace {
   display: grid;
-  gap: var(--space-6);
+  gap: var(--space-5);
+}
+
+.services-workload-panel .panel-head {
+  margin-bottom: var(--space-3);
+}
+
+.services-workload-grid {
+  display: grid;
+  gap: var(--space-4);
+}
+
+@media (min-width: 900px) {
+  .services-workload-grid {
+    grid-template-columns: minmax(220px, 0.85fr) minmax(0, 1.4fr);
+    align-items: start;
+    gap: var(--space-6);
+  }
+}
+
+@media (max-width: 700px) {
+  .services-workload-panel,
+  .services-workspace > .ui-panel {
+    padding: var(--space-4);
+  }
+
+  .services-endpoint-inspector .overview-inspector-head {
+    flex-wrap: wrap;
+  }
 }
 
 @media (max-width: 900px) {

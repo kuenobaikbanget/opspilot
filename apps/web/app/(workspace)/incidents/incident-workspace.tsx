@@ -135,13 +135,25 @@ export function IncidentWorkspace({ drift = false }: { drift?: boolean }) {
     }
   }
 
+  const scrollDetailOnMobile = useCallback(() => {
+    if (typeof window === "undefined" || !window.matchMedia("(max-width: 800px)").matches) return;
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    window.requestAnimationFrame(() => {
+      document.getElementById("incident-detail-pane")?.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" });
+    });
+  }, []);
+
   const chooseIncident = useCallback((id: string) => {
-    if (id === selected) return;
+    if (id === selected) {
+      scrollDetailOnMobile();
+      return;
+    }
     setDetail(null);
     setDetailError("");
     setSelected(id);
     setResolution("");
-  }, [selected]);
+    scrollDetailOnMobile();
+  }, [selected, scrollDetailOnMobile]);
 
   useEffect(() => {
     if (drift || selection?.href !== "/incidents") return;
@@ -219,7 +231,7 @@ export function IncidentWorkspace({ drift = false }: { drift?: boolean }) {
       actions={!drift && <a className="workspace-action-link" href="#create-incident"><WorkspaceIcon name="add" />Create incident</a>}
     />
     <div className="incident-workspace">
-      <section className="incident-queue" aria-labelledby="incidents-title">
+      <section className="incident-queue" id="incident-queue-list" aria-labelledby="incidents-title">
         <h2 id="incidents-title">{drift ? "Recorded hash changes" : "Needs attention"}</h2>
         <div className="list">
           {visibleOpen === null ? incidentsError ? <p className="empty">Incident records are unavailable. Retry the incident refresh to load them.</p> : <AsciiLoading label="Loading incident records…" lines={3} /> : <>
@@ -245,14 +257,14 @@ export function IncidentWorkspace({ drift = false }: { drift?: boolean }) {
           <Button type="submit" loading={busy} disabled={!hostId || title.length < 3}>Create incident</Button>
         </form>}
       </section>
-      {!detail && <Panel className="incident-placeholder">
+      {!detail && <Panel className="incident-placeholder" id="incident-detail-pane">
         {detailError ? <Notice tone="warning" role="alert">Incident detail unavailable: {detailError}</Notice>
           : selected ? <AsciiLoading label="Loading incident detail…" lines={3} />
             : <p className="muted">Select an incident to review measured evidence and investigation activity.</p>}
       </Panel>}
       {detail && detail.incident.id === selected && (
-        <Panel className="detail" role="region" aria-labelledby="incident-detail-title">
-          <div className="panel-head"><div><h2 id="incident-detail-title" ref={incidentHeading} tabIndex={-1}>{detail.incident.title}</h2><p>{detail.incident.hostname} · {categoryLabel(detail.incident.category)}</p></div><Badge tone={detail.incident.status === "open" ? "danger" : "neutral"}>{detail.incident.status}</Badge></div>
+        <Panel className="detail" id="incident-detail-pane" role="region" aria-labelledby="incident-detail-title">
+          <div className="panel-head"><div><h2 id="incident-detail-title" ref={incidentHeading} tabIndex={-1}>{detail.incident.title}</h2><p>{detail.incident.hostname} · {categoryLabel(detail.incident.category)}</p></div><div className="host-inspector-head-actions"><Badge tone={detail.incident.status === "open" ? "danger" : "neutral"}>{detail.incident.status}</Badge><a className="mobile-pane-jump mobile-pane-jump--incident" href="#incident-queue-list">↑ Incidents</a></div></div>
           {detailError && <Notice tone="warning" role="alert">Incident detail refresh failed: {detailError}. Showing the last loaded record.</Notice>}
           <div className="incident-context">
             <WorkspaceIcon name="hosts" />
