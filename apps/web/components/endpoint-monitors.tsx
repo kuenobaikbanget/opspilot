@@ -34,6 +34,7 @@ export function EndpointMonitors({ endpoints, servicesError, hosts, checkingEndp
   const [clock, setClock] = useState(() => Date.now());
   const [scope, setScope] = useState<"all" | string>("all");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const listId = useId();
   const inspectorId = useId();
   const inspector = useRef<HTMLElement>(null);
 
@@ -61,6 +62,14 @@ export function EndpointMonitors({ endpoints, servicesError, hosts, checkingEndp
 
   function select(id: string) {
     setSelectedId(id);
+    if (typeof window !== "undefined" && window.matchMedia("(max-width: 899px)").matches) {
+      const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      window.requestAnimationFrame(() => {
+        inspector.current?.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" });
+        inspector.current?.focus({ preventScroll: true });
+      });
+      return;
+    }
     inspector.current?.focus();
   }
 
@@ -88,7 +97,7 @@ export function EndpointMonitors({ endpoints, servicesError, hosts, checkingEndp
 
       {endpoints && (
         <div className="services-endpoint-workspace">
-          <div className="services-endpoint-list-pane">
+          <div className="services-endpoint-list-pane" id={listId}>
             {hosts.length > 0 && (
               <Field id="services-endpoint-scope" label="Scope" hint="Filter endpoints by their associated host.">
                 <Select id="services-endpoint-scope" value={effectiveScope} onChange={event => setScope(event.target.value)}>
@@ -165,7 +174,7 @@ export function EndpointMonitors({ endpoints, servicesError, hosts, checkingEndp
             aria-labelledby={`${inspectorId}-heading`}
           >
             {selectedRow ? (
-              <EndpointInvestigation row={selectedRow} host={selectedHost} checking={checkingEndpointId === selectedRow.endpoint.id} onCheck={() => onCheckEndpoint(selectedRow.endpoint.id)} headingId={`${inspectorId}-heading`} />
+              <EndpointInvestigation row={selectedRow} host={selectedHost} checking={checkingEndpointId === selectedRow.endpoint.id} onCheck={() => onCheckEndpoint(selectedRow.endpoint.id)} headingId={`${inspectorId}-heading`} listId={listId} />
             ) : (
               <>
                 <div className="overview-inspector-head"><h3 id={`${inspectorId}-heading`}>Endpoint investigation</h3></div>
@@ -183,13 +192,16 @@ export function EndpointMonitors({ endpoints, servicesError, hosts, checkingEndp
   );
 }
 
-function EndpointInvestigation({ row, host, checking, onCheck, headingId }: { row: EndpointRow; host: Host | undefined; checking: boolean; onCheck: () => void; headingId: string }) {
+function EndpointInvestigation({ row, host, checking, onCheck, headingId, listId }: { row: EndpointRow; host: Host | undefined; checking: boolean; onCheck: () => void; headingId: string; listId: string }) {
   const { endpoint, status } = row;
   return (
     <>
       <div className="overview-inspector-head">
         <h3 id={headingId} className="overview-endpoint-name">{endpoint.name}</h3>
-        <Badge tone={endpointBadgeTone(status)} dot>{endpointBadgeText(endpoint, status)}</Badge>
+        <div className="host-inspector-head-actions">
+          <Badge tone={endpointBadgeTone(status)} dot>{endpointBadgeText(endpoint, status)}</Badge>
+          <a className="mobile-pane-jump mobile-pane-jump--services" href={`#${listId}`}>↑ Endpoints</a>
+        </div>
       </div>
       <div className="overview-inspector-body">
         <dl className="overview-evidence">
