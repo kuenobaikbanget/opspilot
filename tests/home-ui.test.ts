@@ -239,10 +239,13 @@ test("network history stays cached on retry and isolated by host", async () => {
   expect(other).not.toContain("RX (download): 1 Mb/s");
 });
 
-test("hosts table omits pp-over-limit jargon and dense resource history bars stay readable", async () => {
+test("hosts table omits pp-over-limit jargon, selects All on the left by default, and dense resource history bars stay readable", async () => {
   const {
     cpuCellText,
     cpuCellHasSmall,
+    resourceButtons,
+    stackedYAxisLabels,
+    stackedBarCount,
     svgWidth,
     svgHeight,
     barCount,
@@ -253,6 +256,14 @@ test("hosts table omits pp-over-limit jargon and dense resource history bars sta
   } = await scenario("host-resource-history");
   expect(cpuCellText).toBe("94% / 85%");
   expect(cpuCellHasSmall).toBe(false);
+  expect(resourceButtons).toEqual([
+    { label: "All", text: "All", pressed: "true" },
+    { label: "CPU", text: "CPU94%", pressed: "false" },
+    { label: "Memory", text: "Memory40%", pressed: "false" },
+    { label: "Disk", text: "Disk25%", pressed: "false" },
+  ]);
+  expect(stackedYAxisLabels).toEqual(["0", "100", "200", "300"]);
+  expect(stackedBarCount).toBe(360);
   expect(yAxisLabels).toEqual(["0%", "50%", "100%"]);
   expect(barCount).toBe(120);
   expect(svgWidth).toBeGreaterThan(1000);

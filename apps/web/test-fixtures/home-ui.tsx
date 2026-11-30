@@ -461,6 +461,19 @@ try {
     case "host-resource-history": {
       await follow("/hosts");
       const cpuCell = document.querySelector('.host-table tbody tr:first-child td[data-label="CPU / limit"]');
+      const resourceButtons = [...document.querySelectorAll<HTMLButtonElement>(".inspector-resources button")].map(button => ({
+        label: button.querySelector(".resource-label")?.textContent ?? "",
+        text: button.textContent?.trim() ?? "",
+        pressed: button.getAttribute("aria-pressed"),
+      }));
+      const stackedYAxisLabels = [...document.querySelectorAll(".history-y-axis text")].map(el => el.textContent);
+      const stackedBarCount = document.querySelectorAll(".history-plot-scroll rect.chart-bar").length;
+      const cpuButton = [...document.querySelectorAll<HTMLButtonElement>(".inspector-resources button")].find(
+        button => button.querySelector(".resource-label")?.textContent === "CPU",
+      );
+      await act(async () => {
+        cpuButton?.click();
+      });
       const plotSvg = document.querySelector(".history-plot-scroll svg");
       const bars = [...document.querySelectorAll(".history-plot-scroll rect.chart-bar")];
       const barWidths = bars.map(bar => Number(bar.getAttribute("width") ?? 0));
@@ -474,6 +487,9 @@ try {
       console.log(JSON.stringify({
         cpuCellText: cpuCell?.textContent,
         cpuCellHasSmall: Boolean(cpuCell?.querySelector("small")),
+        resourceButtons,
+        stackedYAxisLabels,
+        stackedBarCount,
         svgWidth: Number(plotSvg?.getAttribute("width") ?? 0),
         svgHeight: Number(plotSvg?.getAttribute("height") ?? 0),
         barCount: bars.length,

@@ -97,7 +97,6 @@
 .inspector-resources .ui-button[aria-pressed="true"] { background: var(--color-surface-raised); border-bottom-color: var(--color-accent); }
 .resource-value { font-size: var(--text-lg); font-variant-numeric: tabular-nums; }
 .resource-label { color: var(--color-text-muted); font-size: var(--text-sm); }
-.resource-mode { color: var(--color-text-muted); font-size: var(--text-xs); }
 .inspector-resources .ui-button[aria-pressed="true"] .resource-label { color: var(--color-text); }
 .inspector-sample { line-height: 1.6; margin-block: var(--space-2) var(--space-5); }
 .history-stage { view-transition-name: host-history; }
@@ -188,26 +187,32 @@
 .resource-history figcaption > span { color: var(--color-text-muted); font-family: var(--font-mono); font-size: var(--text-xs); }
 .history-scale, .history-instructions { margin: var(--space-1) 0 0; }
 .history-observation {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: var(--space-1) var(--space-3);
+  display: grid;
+  gap: var(--space-2);
   border-block: 1px solid var(--color-border);
   padding-block: var(--space-2);
 }
-.history-observation-label { color: var(--color-text); font-size: var(--text-xs); font-weight: 500; }
-.history-observation .history-readings { margin-inline-start: auto; }
-@container host-inspector (max-width: 520px) {
-  .history-observation .history-readings { flex-basis: 100%; margin-inline-start: 0; column-gap: var(--space-4); }
+.history-observation-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-1) var(--space-3);
 }
+.history-observation-label { color: var(--color-text); font-size: var(--text-xs); font-weight: 500; }
 .history-observation-meta { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-1) var(--space-3); color: var(--color-text-muted); font-size: var(--text-xs); }
+.history-observation-meta time { white-space: nowrap; }
 .history-observation-meta time, .history-readings dd { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
-.history-readings { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-6); margin: 0; }
-.history-readings > div { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-2); }
+.history-readings { display: grid; gap: var(--space-1); margin: 0; }
+.history-readings > div { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-1) var(--space-2); min-width: 0; }
 .history-readings dt { display: flex; align-items: center; gap: var(--space-2); color: var(--color-text-muted); font-size: var(--text-sm); }
-.history-readings dt::before { content: ""; width: 8px; height: 8px; background: var(--series-color); }
+.history-readings dt::before { content: ""; flex: none; width: 8px; height: 8px; background: var(--series-color); }
 .history-readings dd { margin: 0; font-size: var(--text-sm); }
 .history-readings .measurement--unknown { font-size: var(--text-xs); }
+.history-observation .history-readings { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-2) var(--space-3); }
+.history-observation .history-readings > div { display: grid; justify-content: stretch; gap: 2px; }
+.history-observation .history-readings dt { font-size: var(--text-xs); }
+.history-observation .history-readings dd { min-height: 1.25rem; display: flex; align-items: baseline; }
 .resource-history [data-series="cpu_percent"] { --series-color: var(--color-accent); }
 .resource-history [data-series="memory_percent"] { --series-color: var(--color-text-muted); }
 .resource-history [data-series="disk_percent"] { --series-color: var(--color-border-strong); }
@@ -241,8 +246,6 @@
   inset-inline-start: auto;
   inset-inline-end: calc(100% - var(--column-x) + var(--space-3));
 }
-.history-tooltip .history-readings { display: grid; gap: var(--space-1); }
-.history-tooltip .history-readings > div { justify-content: space-between; }
 .resource-history svg text { fill: var(--color-text-muted); font-family: var(--font-mono); font-size: 11px; font-variant-numeric: tabular-nums; }
 .chart-grid { stroke: var(--color-border); stroke-width: 1; }
 @media (prefers-reduced-motion: no-preference) {

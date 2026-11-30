@@ -338,21 +338,22 @@ function ResourceHistory({ samples, resource, now, staleAfterSeconds }: { sample
     }
   }
 
-  const observationContent = (
-    <>
-      <div className="history-observation-meta">
-        <time dateTime={observation.sampled_at}>{observationTime}</time>
-        {partial && <span>Partial observation</span>}
-      </div>
-      <dl className="history-readings">
-        {readings.map(({ key, label, value, text }) => (
-          <div key={key} data-series={key}>
-            <dt>{label}</dt>
-            <dd className={value === null ? "measurement--unknown" : undefined}>{text}</dd>
-          </div>
-        ))}
-      </dl>
-    </>
+  const observationMeta = (
+    <div className="history-observation-meta">
+      <time dateTime={observation.sampled_at}>{observationTime}</time>
+      {partial && <span>Partial observation</span>}
+    </div>
+  );
+
+  const observationReadings = (
+    <dl className="history-readings">
+      {readings.map(({ key, label, value, text }) => (
+        <div key={key} data-series={key}>
+          <dt>{label}</dt>
+          <dd className={value === null ? "measurement--unknown" : undefined}>{text}</dd>
+        </div>
+      ))}
+    </dl>
   );
 
   return (
@@ -517,13 +518,17 @@ function ResourceHistory({ samples, resource, now, staleAfterSeconds }: { sample
               "--column-y-ratio": `${(tooltipBarTopY / svgHeight) * 100}%`,
             } as CSSProperties}
           >
-            {observationContent}
+            {observationMeta}
+            {observationReadings}
           </div>
         )}
       </div>
       <div className="history-observation">
-        <span className="history-observation-label">Selected sample</span>
-        {observationContent}
+        <div className="history-observation-head">
+          <span className="history-observation-label">Selected sample</span>
+          {observationMeta}
+        </div>
+        {observationReadings}
       </div>
       <p className="sr-only" role="status">
         {announceSelection && `${observationTime}${partial ? ", partial observation" : ""}: ${readings.map(({ label, text }) => `${label} ${text}`).join(", ")}. Sample ${index + 1} of ${rows.length}.`}
@@ -581,7 +586,7 @@ export function HostWorkspace({
   const [history, setHistory] = useState<{ id: string; samples: HostMetric[] } | null>(null);
   const [historyRequest, setHistoryRequest] = useState<{ id: string; pending: boolean; error: string | null } | null>(null);
   const [historyMode, setHistoryMode] = useState<"resource" | "network">("resource");
-  const [resource, setResource] = useState<HistoryMode>("cpu_percent");
+  const [resource, setResource] = useState<HistoryMode>("all");
   const [now, setNow] = useState(Date.now());
   const inspectorHeading = useRef<HTMLHeadingElement>(null);
 
@@ -593,7 +598,7 @@ export function HostWorkspace({
     setAppliedInspection(inspectHost);
     setSelected(inspectHost.id);
     setSelectionNotice("");
-    setResource(inspectHost.resource ?? "cpu_percent");
+    setResource(inspectHost.resource ?? "all");
     setHistoryMode("resource");
   } else if (rows.length && selected === undefined) {
     setSelected(rows[0].host.id);
@@ -918,6 +923,9 @@ export function HostWorkspace({
                   </div>
                   {historyMode === "resource" && (
                     <div className="inspector-resources" role="group" aria-label="Resource history">
+                      <Button variant="ghost" aria-pressed={resource === "all"} aria-controls="host-history-chart" onClick={() => setResource("all")}>
+                        <span className="resource-label">All</span>
+                      </Button>
                       {resources.map(({ key, label }) => (
                         <Button key={key} variant="ghost" aria-pressed={resource === key} aria-controls="host-history-chart" onClick={() => setResource(key)}>
                           <span className="resource-label">{label}</span>
@@ -929,10 +937,6 @@ export function HostWorkspace({
                           </span>
                         </Button>
                       ))}
-                      <Button variant="ghost" aria-pressed={resource === "all"} aria-controls="host-history-chart" onClick={() => setResource("all")}>
-                        <span className="resource-label">All</span>
-                        <span className="resource-mode">Stacked</span>
-                      </Button>
                     </div>
                   )}
                   {historyPending && activeHistoryError && history?.id === host.id ? (
