@@ -14,7 +14,7 @@ let sessionStatus = scenario === "unauthorized" || scenario === "deep-link-login
 let incidentStatus = scenario === "cold-failure" || scenario === "recovery" ? 503 : 200;
 const requests: string[] = [];
 const hostOnline = scenario === "overview-services" || scenario === "overview-services-error" || scenario === "ascii-loading-transition";
-const currentSample = scenario === "host-network-history" || scenario === "host-resource-history" || hostOnline || scenario === "investigation-unavailable" || scenario === "unrelated-investigation";
+const currentSample = scenario === "host-network-history" || scenario === "host-network-dense" || scenario === "host-resource-history" || hostOnline || scenario === "investigation-unavailable" || scenario === "unrelated-investigation";
 const deferredHosts = scenario === "ascii-loading-transition" ? Promise.withResolvers<Response>() : null;
 const deferredServices = scenario === "ascii-loading-transition" ? Promise.withResolvers<Response>() : null;
 const deferredHostServices = scenario === "ascii-loading-transition" ? Promise.withResolvers<Response>() : null;
@@ -99,17 +99,18 @@ const fixtureFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
         }, { once: true });
         return promise;
       }
-      if (scenario === "host-resource-history") {
+      if (scenario === "host-resource-history" || scenario === "host-network-dense") {
         const endMs = Date.parse(sampleTime);
         value = Array.from({ length: 120 }, (_, i) => {
           const offsetMs = i === 1 ? 2000 : i * 15000;
+          const step = 119 - i;
           return {
             sampled_at: new Date(endMs - offsetMs).toISOString(),
             cpu_percent: 40 + (i % 55),
             memory_percent: 50,
             disk_percent: 30,
-            network_rx_bytes: null,
-            network_tx_bytes: null,
+            network_rx_bytes: scenario === "host-network-dense" ? 1_000_000 + step * 1_875_000 : null,
+            network_tx_bytes: scenario === "host-network-dense" ? 500_000 + step * 937_500 : null,
           };
         });
         break;
@@ -490,6 +491,30 @@ try {
         resourceButtons,
         stackedYAxisLabels,
         stackedBarCount,
+        svgWidth: Number(plotSvg?.getAttribute("width") ?? 0),
+        svgHeight: Number(plotSvg?.getAttribute("height") ?? 0),
+        barCount: bars.length,
+        minBarWidth: Math.min(...barWidths),
+        yAxisLabels,
+        beforeKey,
+        afterKey,
+      }));
+      break;
+    }
+    case "host-network-dense": {
+      await follow("/hosts");
+      await click("Network (Mb/s)");
+      const plotSvg = document.querySelector(".network-history .history-plot-scroll svg");
+      const bars = [...document.querySelectorAll(".network-history .history-plot-scroll rect.chart-bar")];
+      const barWidths = bars.map(bar => Number(bar.getAttribute("width") ?? 0));
+      const yAxisLabels = [...document.querySelectorAll(".network-history .history-y-axis text")].map(el => el.textContent);
+      const beforeKey = document.querySelector(".network-history .history-observation")?.textContent;
+      const plot = document.querySelector<HTMLElement>(".network-history .history-plot");
+      await act(async () => {
+        plot?.dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+      });
+      const afterKey = document.querySelector(".network-history .history-observation")?.textContent;
+      console.log(JSON.stringify({
         svgWidth: Number(plotSvg?.getAttribute("width") ?? 0),
         svgHeight: Number(plotSvg?.getAttribute("height") ?? 0),
         barCount: bars.length,

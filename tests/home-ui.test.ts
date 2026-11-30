@@ -272,3 +272,23 @@ test("hosts table omits pp-over-limit jargon, selects All on the left by default
   expect(beforeKey).toContain("40%");
   expect(afterKey).toContain("41%");
 });
+
+test("dense network history chart renders full-height scrollable bars with y-axis and keyboard inspection", async () => {
+  const {
+    svgWidth,
+    svgHeight,
+    barCount,
+    minBarWidth,
+    yAxisLabels,
+    beforeKey,
+    afterKey,
+  } = await scenario("host-network-dense");
+  expect(yAxisLabels).toHaveLength(3);
+  expect(yAxisLabels[0]).toBe("0");
+  expect(barCount).toBe(238);
+  expect(svgWidth).toBeGreaterThan(1000);
+  expect(svgHeight).toBeGreaterThanOrEqual(200);
+  expect(minBarWidth).toBeGreaterThanOrEqual(7);
+  expect(beforeKey).toContain("Latest interval");
+  expect(afterKey).toContain("Historical");
+});
