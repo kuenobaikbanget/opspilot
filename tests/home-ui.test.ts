@@ -238,3 +238,26 @@ test("network history stays cached on retry and isolated by host", async () => {
   expect(other).not.toContain("Fixture history outage");
   expect(other).not.toContain("RX (download): 1 Mb/s");
 });
+
+test("hosts table omits pp-over-limit jargon and dense resource history bars stay readable", async () => {
+  const {
+    cpuCellText,
+    cpuCellHasSmall,
+    svgWidth,
+    svgHeight,
+    barCount,
+    minBarWidth,
+    yAxisLabels,
+    beforeKey,
+    afterKey,
+  } = await scenario("host-resource-history");
+  expect(cpuCellText).toBe("94% / 85%");
+  expect(cpuCellHasSmall).toBe(false);
+  expect(yAxisLabels).toEqual(["0%", "50%", "100%"]);
+  expect(barCount).toBe(120);
+  expect(svgWidth).toBeGreaterThan(1000);
+  expect(svgHeight).toBeGreaterThanOrEqual(200);
+  expect(minBarWidth).toBeGreaterThanOrEqual(7);
+  expect(beforeKey).toContain("40%");
+  expect(afterKey).toContain("41%");
+});
