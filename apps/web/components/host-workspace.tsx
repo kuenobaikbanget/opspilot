@@ -162,7 +162,6 @@ type HistoryChartFrameProps = {
   tooltipContent: ReactNode;
   tooltipLevel: number;
   showCursor: boolean;
-  syncScrollToken?: number;
   renderMarks: (ctx: {
     x: (t: number) => number;
     y: (v: number) => number;
@@ -189,7 +188,6 @@ function HistoryChartFrame({
   tooltipContent,
   tooltipLevel,
   showCursor,
-  syncScrollToken = 0,
   renderMarks,
 }: HistoryChartFrameProps) {
   const marks = useRef<SVGGElement>(null);
@@ -246,12 +244,6 @@ function HistoryChartFrame({
     stickToLatestRef.current = maxScroll <= 0 || el.scrollLeft >= maxScroll - 8;
     setScrollLeft(el.scrollLeft);
   }
-
-  useEffect(() => {
-    if (syncScrollToken > 0) scrollColumnIntoView(selectedIndex);
-    // Only scroll into view when an external control (such as the range scrubber) explicitly bumps syncScrollToken.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [syncScrollToken]);
 
   const y = (n: number) => CHART_TOP + CHART_PLOT_HEIGHT * (1 - n / scaleMax);
   const baseline = y(0);
@@ -398,11 +390,9 @@ function NetworkColumns({ rows, current, cached, staleAfterSeconds, now, latestL
   now: number;
   latestLabel: string;
 }) {
-  const sliderId = useId();
   const instructionsId = useId();
   const [cursorTime, setCursorTime] = useState<number | null>(null);
   const [announceSelection, setAnnounceSelection] = useState(false);
-  const [syncScrollToken, setSyncScrollToken] = useState(0);
   const latest = rows.length - 1;
   const cursorIndex = rows.findIndex(row => row.timestampMs === cursorTime);
   const index = cursorIndex < 0 ? latest : cursorIndex;
@@ -481,7 +471,7 @@ function NetworkColumns({ rows, current, cached, staleAfterSeconds, now, latestL
       </figcaption>
       <p className="history-instructions tiny" id={instructionsId}>
         {rows.length > 1
-          ? "Hover or tap a column, use arrow keys, or drag the scrubber."
+          ? "Hover or tap a column, or use arrow keys on the chart."
           : "Hover or tap the column to inspect its interval."}
       </p>
       <p className="history-scale tiny">
@@ -514,7 +504,6 @@ function NetworkColumns({ rows, current, cached, staleAfterSeconds, now, latestL
           }
           tooltipLevel={tooltipLevel}
           showCursor={!recorded}
-          syncScrollToken={syncScrollToken}
           renderMarks={({ x, baseline, height, top, barWidth }) => (
             <>
               {rows.map(({ sampledAt, timestampMs, rxMbps, txMbps }, rowIndex) => {
@@ -591,23 +580,6 @@ function NetworkColumns({ rows, current, cached, staleAfterSeconds, now, latestL
           {observationMeta}
         </div>
         {observationReadings}
-      </div>
-      <div className="history-scrubber">
-        <label htmlFor={sliderId}>Inspect network interval</label>
-        <span>{index + 1} / {rows.length}</span>
-        <input
-          id={sliderId}
-          type="range"
-          min={0}
-          max={latest}
-          value={index}
-          disabled={latest === 0}
-          onChange={event => {
-            select(Number(event.target.value), false);
-            setSyncScrollToken(token => token + 1);
-          }}
-          aria-valuetext={`${stamp(observation.sampledAt)}: ${valueText}`}
-        />
       </div>
       <p className="sr-only" role="status">
         {announceSelection && `${stamp(observation.sampledAt)}: ${valueText}. Interval ${index + 1} of ${rows.length}.`}
