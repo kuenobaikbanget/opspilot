@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import type { Host, HostList, HostMetric } from "@opspilot/contracts";
 import { AsciiLoading } from "./ascii-card-reveal";
@@ -61,160 +61,145 @@ function selectWithTransition(update: () => void) {
 
 type HistoryMode = Resource | "all";
 
+const CHART_PAD_X = 14;
+const CHART_TOP = 12;
+const CHART_PLOT_HEIGHT = 172;
+const CHART_SVG_HEIGHT = 212;
+const CHART_MIN_SLOT_PX = 11;
+
 const networkSeries = [{ label: "RX (download)", legend: "RX" }, { label: "TX (upload)", legend: "TX" }] as const;
 const formatRate = (value: number | null) => {
   if (value === null) return "Unavailable";
   return `${value > 0 && value < 0.001 ? "<0.001" : Number(value.toFixed(3))} Mb/s`;
 };
+const formatAxisRate = (value: number) => {
+  if (value === 0) return "0";
+  if (value < 0.0001) return value.toFixed(6).replace(/0+$/, "").replace(/\.$/, "");
+  return String(Number(value.toPrecision(3)));
+};
+
+function niceScaleTop(maxValue: number) {
+  if (!Number.isFinite(maxValue) || maxValue <= 0) return 1;
+  const exponent = Math.floor(Math.log10(maxValue));
+  const base = 10 ** exponent;
+  const fraction = maxValue / base;
+  const step = [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find(candidate => candidate >= fraction - 1e-9) ?? 10;
+  return step * base;
+}
+
+type TimeTick = { t: number; anchor: "start" | "middle" | "end"; xPos: number };
+
+type TimelineLayout = {
+  first: number;
+  last: number;
+  duration: number;
+  medianInterval: number;
+  svgWidth: number;
+  plotWidth: number;
+  slotWidth: number;
+  barWidth: number;
+  x: (t: number) => number;
+  gapIndices: number[];
+  timeTicks: TimeTick[];
+};
+
+function computeIntervalStats(timestamps: readonly number[]) {
+  // Median sampling interval drives both bar sizing and gap detection so isolated
+  // short intervals don't collapse the rest of the chart into hairlines.
+  const positiveGaps = timestamps
+    .slice(1)
+    .map((timestamp, i) => timestamp - timestamps[i])
+    .filter(gap => gap > 0)
+    .sort((a, b) => a - b);
+  const medianInterval = positiveGaps.length ? positiveGaps[Math.floor(positiveGaps.length / 2)] : 15_000;
+  const gapThreshold = Math.max(medianInterval * 3, 60_000);
+  const gapIndices: number[] = [];
+  for (let i = 1; i < timestamps.length; i++) {
+    if (timestamps[i] - timestamps[i - 1] > gapThreshold) gapIndices.push(i);
+  }
+  return { medianInterval, gapIndices };
+}
+
+function computeTimelineLayout(timestamps: readonly number[], plotViewportWidth: number): TimelineLayout {
+  const first = timestamps[0] ?? 0;
+  const last = timestamps[timestamps.length - 1] ?? first;
+  const duration = Math.max(0, last - first);
+  const { medianInterval, gapIndices } = computeIntervalStats(timestamps);
+  const idealPlotWidth = duration > 0 ? (duration / medianInterval) * CHART_MIN_SLOT_PX : 0;
+  const svgWidth = Math.max(plotViewportWidth, Math.min(2800, Math.round(idealPlotWidth + CHART_PAD_X * 2)));
+  const plotWidth = Math.max(1, svgWidth - CHART_PAD_X * 2);
+  const x = (t: number) => (duration ? CHART_PAD_X + ((t - first) / duration) * plotWidth : CHART_PAD_X + plotWidth / 2);
+  const slotWidth = duration ? (plotWidth * medianInterval) / duration : 24;
+  const barWidth = Math.min(24, Math.max(Math.min(5, slotWidth * 0.84), slotWidth * 0.76));
+  const tickCount = duration > 0 ? Math.max(2, Math.floor(plotWidth / 150) + 1) : 1;
+  const timeTicks = Array.from({ length: tickCount }, (_, i) => {
+    if (tickCount === 1) return { t: first, anchor: "middle" as const, xPos: CHART_PAD_X + plotWidth / 2 };
+    const ratio = i / (tickCount - 1);
+    const t = first + duration * ratio;
+    const anchor = i === 0 ? "start" as const : i === tickCount - 1 ? "end" as const : "middle" as const;
+    return { t, anchor, xPos: x(t) };
+  });
+  return { first, last, duration, medianInterval, svgWidth, plotWidth, slotWidth, barWidth, x, gapIndices, timeTicks };
+}
 
 function HistorySeriesLabel({ label, index }: { label: string; index: number }) {
   return <span className="history-series-label"><span data-series={index} aria-hidden="true" />{label}</span>;
 }
 
-function NetworkColumns({ rows, top, latestLabel }: {
-  rows: readonly NetworkRatePoint[];
-  top: number;
-  latestLabel: string;
-}) {
-  const sliderId = useId();
-  const [cursorTime, setCursorTime] = useState<number | null>(null);
-  const latest = rows.length - 1;
-  const cursorIndex = rows.findIndex(row => row.timestampMs === cursorTime);
-  const index = cursorIndex < 0 ? latest : cursorIndex;
-  const observation = rows[index];
-  const newest = rows[latest];
-  const start = rows[0].timestampMs;
-  const end = newest.timestampMs;
-  const span = end - start;
-  const recorded = observation.rxMbps !== null;
-  const status = index === latest ? latestLabel : recorded ? "Historical" : "Unavailable";
-  const interval = observation.intervalSeconds;
-  const valueText = recorded
-    ? `${interval} seconds, RX (download) ${formatRate(observation.rxMbps)}, TX (upload) ${formatRate(observation.txMbps)}`
-    : "Unavailable";
-  const showSeconds = span < 180_000;
-  const timeFormat = useMemo(() => new Intl.DateTimeFormat(undefined, {
-    hour: "2-digit", minute: "2-digit", ...(showSeconds ? { second: "2-digit" } : {}),
-  }), [showSeconds]);
-  const marks = span >= 180_000 ? [start, start + span / 3, end - span / 3, end] : span ? [start, end] : [start];
-  const columnWidth = useMemo(() => {
-    let spacing = span;
-    for (let i = 1; i < rows.length; i++) {
-      const delta = rows[i].timestampMs - rows[i - 1].timestampMs;
-      if (delta > 0) spacing = Math.min(spacing, delta);
-    }
-    // Cap the mark width so a data gap doesn't turn adjacent observations into wide blocks.
-    return span ? `min(${(75 * spacing) / span}%, 3.5rem)` : "3.5rem";
-  }, [rows, span]);
+type HistoryChartFrameProps = {
+  ariaLabel: string;
+  svgAriaLabel: string;
+  instructionsId: string;
+  timestamps: readonly number[];
+  selectedIndex: number;
+  onSelectIndex: (index: number, announce: boolean) => void;
+  yTicks: readonly number[];
+  formatYTick: (value: number) => string;
+  yAxisWidth: number;
+  scaleMax: number;
+  marksKey: string;
+  formatTimeTick: (timestamp: number) => string;
+  tooltipContent: ReactNode;
+  tooltipLevel: number;
+  showCursor: boolean;
+  syncScrollToken?: number;
+  renderMarks: (ctx: {
+    x: (t: number) => number;
+    y: (v: number) => number;
+    baseline: number;
+    height: number;
+    top: number;
+    barWidth: number;
+  }) => ReactNode;
+};
 
-  function select(index: number) {
-    setCursorTime(index === latest ? null : rows[index].timestampMs);
-  }
-
-  function inspectAt(track: HTMLDivElement, clientX: number) {
-    const axis = track.firstElementChild!.getBoundingClientRect();
-    const cursor = start + span * Math.max(0, Math.min(1, (clientX - axis.left) / axis.width));
-    let nearest = 0;
-    for (let i = 1; i < rows.length; i++) {
-      if (Math.abs(rows[i].timestampMs - cursor) < Math.abs(rows[nearest].timestampMs - cursor)) nearest = i;
-    }
-    select(nearest);
-  }
-
-  return (
-    <figure className="resource-history network-history">
-      <figcaption><h3>Network traffic</h3><span>Estimated aggregate traffic · excludes loopback</span></figcaption>
-      <div className="history-card">
-        <div className="history-legend" role="group" aria-label="Newest interval">
-          {networkSeries.map(({ label, legend }, i) => (
-            <span key={label}><HistorySeriesLabel label={legend} index={i} /><strong>{formatRate(i === 0 ? newest.rxMbps : newest.txMbps)}</strong></span>
-          ))}
-        </div>
-        <div className="history-reading">
-          <div>
-            <p>Selected interval</p>
-            <p className="history-hint tiny">Hover or tap a column</p>
-          </div>
-          <div className="network-observation">
-            <header>
-              <span>{status}</span>
-              <time dateTime={observation.sampledAt}>{stamp(observation.sampledAt)}</time>
-              {recorded && interval != null && <span>{interval} s receipt interval</span>}
-            </header>
-            <dl>
-              {networkSeries.map(({ label }, i) => (
-                <div key={label}>
-                  <dt><HistorySeriesLabel label={`${label}:`} index={i} /></dt>{" "}
-                  <dd>{formatRate(i === 0 ? observation.rxMbps : observation.txMbps)}</dd>
-                </div>
-              ))}
-            </dl>
-          </div>
-        </div>
-        <div
-          className="network-plot"
-          style={{ "--history-column": columnWidth } as CSSProperties}
-          role="img"
-          aria-label={`Estimated network traffic from ${stamp(rows[0].sampledAt)} to ${stamp(newest.sampledAt)}. RX and TX use the same Mb/s scale; missing intervals leave gaps.`}
-          onPointerMove={event => {
-            if (event.pointerType === "mouse") inspectAt(event.currentTarget, event.clientX);
-          }}
-          onClick={event => inspectAt(event.currentTarget, event.clientX)}
-        >
-          <div className="history-axis" aria-hidden="true">
-            {rows.map(({ timestampMs, rxMbps, txMbps }, i) => rxMbps !== null && (
-              <div
-                className="history-column"
-                key={i}
-                style={{ left: span ? `${((timestampMs - start) / span) * 100}%` : "50%" }}
-                data-selected={i === index}
-              >
-                {[rxMbps, txMbps].map((value, j) => value !== null && (
-                  <span
-                    key={j}
-                    data-series={j}
-                    style={{ height: `max(2px, ${Math.min(value / top, 1) * 2.5}rem)` }}
-                  />
-                ))}
-              </div>
-            ))}
-          </div>
-        </div>
-        <div className="history-time-labels" aria-hidden="true">
-          {marks.map(timestamp => <span key={timestamp}>{timeFormat.format(timestamp)}</span>)}
-        </div>
-        <p className="network-scale tiny">Scale per direction: 0–{formatRate(top)}</p>
-      </div>
-      <div className="history-scrubber">
-        <label htmlFor={sliderId}>Inspect network interval</label>
-        <span>{index + 1} / {rows.length}</span>
-        <input
-          id={sliderId}
-          type="range"
-          min={0}
-          max={latest}
-          value={index}
-          disabled={latest === 0}
-          onChange={event => select(Number(event.target.value))}
-          aria-valuetext={`${stamp(observation.sampledAt)}: ${valueText}`}
-        />
-      </div>
-    </figure>
-  );
-}
-
-const hasReading = (value: number | null): value is number => value != null && Number.isFinite(value);
-
-function ResourceHistory({ samples, resource, now, staleAfterSeconds }: { samples: HostMetric[]; resource: HistoryMode; now: number; staleAfterSeconds: number }) {
-  const instructionsId = useId();
+function HistoryChartFrame({
+  ariaLabel,
+  svgAriaLabel,
+  instructionsId,
+  timestamps,
+  selectedIndex,
+  onSelectIndex,
+  yTicks,
+  formatYTick,
+  yAxisWidth,
+  scaleMax,
+  marksKey,
+  formatTimeTick,
+  tooltipContent,
+  tooltipLevel,
+  showCursor,
+  syncScrollToken = 0,
+  renderMarks,
+}: HistoryChartFrameProps) {
   const marks = useRef<SVGGElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToLatestRef = useRef(true);
   const [plotViewportWidth, setPlotViewportWidth] = useState(400);
   const [scrollLeft, setScrollLeft] = useState(0);
-  const [cursorTime, setCursorTime] = useState<string | null>(null);
   const [showTooltip, setShowTooltip] = useState(false);
-  const [announceSelection, setAnnounceSelection] = useState(false);
+
+  const hasRows = timestamps.length > 0;
   useEffect(() => {
     if (!showTooltip) return;
     const dismiss = (event: KeyboardEvent) => {
@@ -223,10 +208,7 @@ function ResourceHistory({ samples, resource, now, staleAfterSeconds }: { sample
     window.addEventListener("keydown", dismiss);
     return () => window.removeEventListener("keydown", dismiss);
   }, [showTooltip]);
-  const rows = useMemo(() => samples
-    .map(sample => ({ sample, timestamp: Date.parse(sample.sampled_at) }))
-    .sort((a, b) => a.timestamp - b.timestamp), [samples]);
-  const hasRows = rows.length > 0;
+
   useEffect(() => {
     const el = scrollRef.current;
     if (!el || !hasRows) return;
@@ -239,44 +221,432 @@ function ResourceHistory({ samples, resource, now, staleAfterSeconds }: { sample
     observer.observe(el);
     return () => observer.disconnect();
   }, [hasRows]);
-  const stacked = resource === "all";
-  const series = stacked ? resources : resources.filter(r => r.key === resource);
-  const title = stacked ? "Resource history" : `${series[0].label} utilization`;
 
-  const first = rows[0];
-  const last = rows[rows.length - 1];
-  const duration = rows.length ? last.timestamp - first.timestamp : 0;
-  const positiveGaps = useMemo(
-    () => rows.slice(1).map((row, i) => row.timestamp - rows[i].timestamp).filter(gap => gap > 0).sort((a, b) => a - b),
-    [rows],
-  );
-  const medianInterval = positiveGaps.length ? positiveGaps[Math.floor(positiveGaps.length / 2)] : 15_000;
-  const yAxisWidth = 44;
-  const padX = 14;
-  const top = 12;
-  const height = 172;
-  const svgHeight = 212;
-  const minSlotPx = 11;
-  const idealPlotWidth = duration > 0 ? (duration / medianInterval) * minSlotPx : 0;
-  const svgWidth = Math.max(plotViewportWidth, Math.min(2800, Math.round(idealPlotWidth + padX * 2)));
-  const plotWidth = Math.max(1, svgWidth - padX * 2);
+  const layout = useMemo(() => computeTimelineLayout(timestamps, plotViewportWidth), [timestamps, plotViewportWidth]);
+  const { first, duration, svgWidth, plotWidth, slotWidth, barWidth, x, gapIndices, timeTicks } = layout;
 
   useEffect(() => {
     const el = scrollRef.current;
-    if (!el || !rows.length || !stickToLatestRef.current) return;
+    if (!el || !hasRows || !stickToLatestRef.current) return;
     const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
     el.scrollLeft = maxScroll;
     setScrollLeft(el.scrollLeft);
-  }, [rows.length, svgWidth, plotViewportWidth]);
+  }, [hasRows, timestamps.length, svgWidth, plotViewportWidth]);
+
+  function scrollColumnIntoView(index: number) {
+    const el = scrollRef.current;
+    if (!el || !hasRows) return;
+    const targetX = x(timestamps[index]);
+    if (targetX < el.scrollLeft + CHART_PAD_X + barWidth) {
+      el.scrollLeft = Math.max(0, targetX - CHART_PAD_X - barWidth * 2);
+    } else if (targetX > el.scrollLeft + el.clientWidth - CHART_PAD_X - barWidth) {
+      el.scrollLeft = Math.min(el.scrollWidth - el.clientWidth, targetX - el.clientWidth + CHART_PAD_X + barWidth * 2);
+    }
+    const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
+    stickToLatestRef.current = maxScroll <= 0 || el.scrollLeft >= maxScroll - 8;
+    setScrollLeft(el.scrollLeft);
+  }
+
+  useEffect(() => {
+    if (syncScrollToken > 0) scrollColumnIntoView(selectedIndex);
+    // Only scroll into view when an external control (such as the range scrubber) explicitly bumps syncScrollToken.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [syncScrollToken]);
+
+  const y = (n: number) => CHART_TOP + CHART_PLOT_HEIGHT * (1 - n / scaleMax);
+  const baseline = y(0);
+  const columnX = x(timestamps[selectedIndex]);
+  const tooltipBarTopY = y(tooltipLevel);
+  const visibleColumnX = Math.max(yAxisWidth, Math.min(yAxisWidth + plotViewportWidth, yAxisWidth + columnX - scrollLeft));
+  const leftSpace = visibleColumnX - yAxisWidth - 12;
+  const rightSpace = yAxisWidth + plotViewportWidth - visibleColumnX - 12;
+  const tooltipSide = leftSpace > rightSpace
+    ? (leftSpace >= 200 ? "left" : "pin-left")
+    : (rightSpace >= 200 ? "right" : "pin-right");
+
+  function inspectPoint(svg: SVGSVGElement, clientX: number, clientY: number, hover: boolean) {
+    const bounds = svg.getBoundingClientRect();
+    if (!bounds.width || !bounds.height) return;
+    const position = (clientX - bounds.left) / bounds.width * svgWidth;
+    const vertical = (clientY - bounds.top) / bounds.height * CHART_SVG_HEIGHT;
+    if (vertical < CHART_TOP || vertical > baseline) {
+      setShowTooltip(false);
+      return;
+    }
+    const timestamp = first + Math.max(0, Math.min(1, (position - CHART_PAD_X) / plotWidth)) * duration;
+    let nearest = 0;
+    for (let i = 1; i < timestamps.length; i++) {
+      if (Math.abs(timestamps[i] - timestamp) < Math.abs(timestamps[nearest] - timestamp)) nearest = i;
+    }
+    const distance = Math.abs(position - x(timestamps[nearest]));
+    const hitRadius = Math.max(barWidth / 2 + 2, Math.min(slotWidth / 2, 14));
+    const hit = hover ? distance <= hitRadius : position >= CHART_PAD_X - barWidth && position <= CHART_PAD_X + plotWidth + barWidth;
+    setShowTooltip(hover && hit);
+    if (hit) {
+      if (!hover || !showTooltip) marks.current?.getAnimations()[0]?.finish();
+      onSelectIndex(nearest, false);
+    }
+  }
+
+  return (
+    <div
+      className="history-plot"
+      style={{ "--y-axis-width": `${yAxisWidth}px` } as CSSProperties}
+      role="group"
+      aria-label={ariaLabel}
+      aria-describedby={instructionsId}
+      tabIndex={timestamps.length > 1 ? 0 : undefined}
+      onKeyDown={event => {
+        const next = event.key === "ArrowLeft" ? Math.max(selectedIndex - 1, 0)
+          : event.key === "ArrowRight" ? Math.min(selectedIndex + 1, timestamps.length - 1)
+          : event.key === "Home" ? 0
+          : event.key === "End" ? timestamps.length - 1
+          : null;
+        if (next === null) return;
+        event.preventDefault();
+        marks.current?.getAnimations()[0]?.finish();
+        setShowTooltip(false);
+        onSelectIndex(next, true);
+        scrollColumnIntoView(next);
+      }}
+    >
+      <div className="history-plot-frame">
+        <svg
+          className="history-y-axis"
+          width={yAxisWidth}
+          height={CHART_SVG_HEIGHT}
+          viewBox={`0 0 ${yAxisWidth} ${CHART_SVG_HEIGHT}`}
+          aria-hidden="true"
+        >
+          {yTicks.map(value => (
+            <g key={value}>
+              <text x={yAxisWidth - 8} y={y(value) + 4} textAnchor="end">{formatYTick(value)}</text>
+              <line x1={yAxisWidth - 4} x2={yAxisWidth} y1={y(value)} y2={y(value)} className="chart-grid" />
+            </g>
+          ))}
+        </svg>
+        <div
+          ref={scrollRef}
+          className="history-plot-scroll"
+          onScroll={event => {
+            const el = event.currentTarget;
+            const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
+            stickToLatestRef.current = maxScroll <= 0 || el.scrollLeft >= maxScroll - 8;
+            setScrollLeft(el.scrollLeft);
+          }}
+        >
+          <svg
+            width={svgWidth}
+            height={CHART_SVG_HEIGHT}
+            viewBox={`0 0 ${svgWidth} ${CHART_SVG_HEIGHT}`}
+            role="img"
+            aria-label={svgAriaLabel}
+            onPointerMove={event => {
+              if (event.pointerType === "mouse") inspectPoint(event.currentTarget, event.clientX, event.clientY, true);
+            }}
+            onClick={event => {
+              const mouse = "pointerType" in event.nativeEvent && event.nativeEvent.pointerType === "mouse";
+              inspectPoint(event.currentTarget, event.clientX, event.clientY, mouse);
+            }}
+            onPointerLeave={() => setShowTooltip(false)}
+          >
+            {yTicks.map(value => (
+              <line key={value} x1={0} x2={svgWidth} y1={y(value)} y2={y(value)} className="chart-grid" />
+            ))}
+            <g
+              key={marksKey}
+              ref={marks}
+              className="history-marks"
+              style={{ transformOrigin: `0 ${baseline}px` }}
+            >
+              {renderMarks({ x, y, baseline, height: CHART_PLOT_HEIGHT, top: CHART_TOP, barWidth })}
+              {gapIndices.map(gapIndex => {
+                const gapX = (x(timestamps[gapIndex - 1]) + x(timestamps[gapIndex])) / 2;
+                return <line key={`gap-${gapIndex}`} x1={gapX} x2={gapX} y1={CHART_TOP} y2={baseline} className="chart-gap" aria-hidden="true" />;
+              })}
+            </g>
+            {showCursor && <line x1={columnX} x2={columnX} y1={CHART_TOP} y2={baseline} className="chart-cursor" />}
+            {timeTicks.map(({ t, anchor, xPos }, i) => (
+              <text key={`${i}-${t}`} x={xPos} y={CHART_SVG_HEIGHT - 8} textAnchor={anchor}>{formatTimeTick(t)}</text>
+            ))}
+          </svg>
+        </div>
+      </div>
+      {showTooltip && (
+        <div
+          className="history-tooltip"
+          data-side={tooltipSide}
+          aria-hidden="true"
+          style={{
+            "--column-x": `${visibleColumnX}px`,
+            "--column-y": `${tooltipBarTopY}px`,
+            "--column-y-ratio": `${(tooltipBarTopY / CHART_SVG_HEIGHT) * 100}%`,
+          } as CSSProperties}
+        >
+          {tooltipContent}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function NetworkColumns({ rows, current, cached, staleAfterSeconds, now, latestLabel }: {
+  rows: readonly NetworkRatePoint[];
+  current: boolean;
+  cached: boolean;
+  staleAfterSeconds: number;
+  now: number;
+  latestLabel: string;
+}) {
+  const sliderId = useId();
+  const instructionsId = useId();
+  const [cursorTime, setCursorTime] = useState<number | null>(null);
+  const [announceSelection, setAnnounceSelection] = useState(false);
+  const [syncScrollToken, setSyncScrollToken] = useState(0);
+  const latest = rows.length - 1;
+  const cursorIndex = rows.findIndex(row => row.timestampMs === cursorTime);
+  const index = cursorIndex < 0 ? latest : cursorIndex;
+  const observation = rows[index];
+  const newest = rows[latest];
+  const timestamps = useMemo(() => rows.map(row => row.timestampMs), [rows]);
+  const start = timestamps[0];
+  const end = timestamps[latest];
+  const span = Math.max(0, end - start);
+  const recorded = observation.rxMbps !== null && observation.txMbps !== null;
+  const status = index === latest ? latestLabel : recorded ? "Historical" : "Unavailable";
+  const interval = observation.intervalSeconds;
+  const valueText = recorded
+    ? `${interval} seconds, RX (download) ${formatRate(observation.rxMbps)}, TX (upload) ${formatRate(observation.txMbps)}`
+    : "Unavailable";
+  const showSeconds = span < 180_000;
+  const timeFormat = useMemo(() => new Intl.DateTimeFormat(undefined, {
+    hour: "2-digit", minute: "2-digit", ...(showSeconds ? { second: "2-digit" } : {}),
+  }), [showSeconds]);
+
+  const maxStack = useMemo(() => {
+    let best = 0;
+    for (const { rxMbps, txMbps } of rows) {
+      if (rxMbps !== null && txMbps !== null) best = Math.max(best, rxMbps + txMbps);
+    }
+    return best;
+  }, [rows]);
+  const scaleTop = niceScaleTop(maxStack);
+  const yTicks = useMemo(() => [0, scaleTop / 2, scaleTop], [scaleTop]);
+  const yAxisWidth = useMemo(() => {
+    const maxChars = Math.max(...yTicks.map(v => formatAxisRate(v).length));
+    return Math.max(44, maxChars * 7 + 14);
+  }, [yTicks]);
+
+  const gapCount = useMemo(() => computeIntervalStats(timestamps).gapIndices.length, [timestamps]);
+  const staleBefore = now - staleAfterSeconds * 1000;
+  const measuredIntervals = rows.filter(row => row.rxMbps !== null).length;
+  const freshStatus = cached ? "Cached" : current && now - newest.timestampMs <= staleAfterSeconds * 1000 ? "Live" : "Historical";
+  const durationLabel = !span ? "Single sample" : span < 60_000 ? `${Math.max(1, Math.round(span / 1000))} s` : `${Math.round(span / 60000)} min`;
+  const tooltipLevel = recorded ? (observation.rxMbps ?? 0) + (observation.txMbps ?? 0) : 0;
+
+  function select(targetIndex: number, announce: boolean) {
+    setAnnounceSelection(announce);
+    setCursorTime(targetIndex === latest ? null : rows[targetIndex].timestampMs);
+  }
+
+  const observationMeta = (
+    <div className="history-observation-meta">
+      <time dateTime={observation.sampledAt}>{stamp(observation.sampledAt)}</time>
+      {recorded && interval != null && <span>{interval} s receipt interval</span>}
+    </div>
+  );
+
+  const observationReadings = (
+    <dl className="history-readings network-readings">
+      {networkSeries.map(({ label }, i) => (
+        <div key={label} data-series={i}>
+          <dt>{label}:</dt>{" "}
+          <dd className={!recorded ? "measurement--unknown" : undefined}>
+            {formatRate(i === 0 ? observation.rxMbps : observation.txMbps)}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  );
+
+  return (
+    <figure className="resource-history network-history">
+      <figcaption>
+        <h3>Network traffic</h3>
+        <span>
+          {durationLabel}
+          {" · "}{freshStatus}
+          {gapCount ? ` · ${gapCount} gap${gapCount === 1 ? "" : "s"} marked` : ""}
+        </span>
+      </figcaption>
+      <p className="history-instructions tiny" id={instructionsId}>
+        {rows.length > 1
+          ? "Hover or tap a column, use arrow keys, or drag the scrubber."
+          : "Hover or tap the column to inspect its interval."}
+      </p>
+      <p className="history-scale tiny">
+        Stack height (RX + TX, 0–{formatRate(scaleTop)}) · Same Mb/s scale · Excludes loopback
+      </p>
+      <div className="history-card">
+        <div className="history-legend" role="group" aria-label="Newest interval">
+          {networkSeries.map(({ label, legend }, i) => (
+            <span key={label}><HistorySeriesLabel label={legend} index={i} /><strong>{formatRate(i === 0 ? newest.rxMbps : newest.txMbps)}</strong></span>
+          ))}
+        </div>
+        <HistoryChartFrame
+          ariaLabel="Network traffic chart"
+          svgAriaLabel={`Estimated network traffic from ${stamp(rows[0].sampledAt)} to ${stamp(newest.sampledAt)}, 0 to ${formatRate(scaleTop)} stacked. RX and TX use the same Mb/s scale; missing intervals leave gaps.`}
+          instructionsId={instructionsId}
+          timestamps={timestamps}
+          selectedIndex={index}
+          onSelectIndex={select}
+          yTicks={yTicks}
+          formatYTick={formatAxisRate}
+          yAxisWidth={yAxisWidth}
+          scaleMax={scaleTop}
+          marksKey="network"
+          formatTimeTick={t => timeFormat.format(t)}
+          tooltipContent={
+            <>
+              {observationMeta}
+              {observationReadings}
+            </>
+          }
+          tooltipLevel={tooltipLevel}
+          showCursor={!recorded}
+          syncScrollToken={syncScrollToken}
+          renderMarks={({ x, baseline, height, top, barWidth }) => (
+            <>
+              {rows.map(({ sampledAt, timestampMs, rxMbps, txMbps }, rowIndex) => {
+                if (rxMbps === null || txMbps === null) return null;
+                const center = x(timestampMs);
+                const total = rxMbps + txMbps;
+                const barClass = timestampMs < staleBefore ? "chart-bar chart-bar--stale" : "chart-bar";
+                if (total === 0) {
+                  return (
+                    <g key={sampledAt}>
+                      <line x1={center - barWidth / 2} x2={center + barWidth / 2} y1={baseline} y2={baseline} className="chart-zero" />
+                      {rowIndex === index && (
+                        <rect
+                          x={center - barWidth / 2 - 1.5}
+                          y={baseline - 3}
+                          width={barWidth + 3}
+                          height={6}
+                          rx="2"
+                          className="chart-selection"
+                        />
+                      )}
+                    </g>
+                  );
+                }
+                const rxHeight = rxMbps > 0 ? Math.max(1, (height * rxMbps) / scaleTop) : 0;
+                const txHeight = txMbps > 0 ? Math.max(1, (height * txMbps) / scaleTop) : 0;
+                const rxY = Math.max(top, baseline - rxHeight);
+                const txY = Math.max(top, rxY - txHeight);
+                const actualRxHeight = baseline - rxY;
+                const actualTxHeight = rxY - txY;
+                const topY = actualTxHeight > 0 ? txY : rxY;
+                return (
+                  <g key={sampledAt}>
+                    {actualRxHeight > 0 && (
+                      <rect
+                        x={center - barWidth / 2}
+                        y={rxY}
+                        width={barWidth}
+                        height={actualRxHeight}
+                        className={barClass}
+                        data-series={0}
+                      />
+                    )}
+                    {actualTxHeight > 0 && (
+                      <rect
+                        x={center - barWidth / 2}
+                        y={txY}
+                        width={barWidth}
+                        height={actualTxHeight}
+                        className={barClass}
+                        data-series={1}
+                      />
+                    )}
+                    {rowIndex === index && (
+                      <rect
+                        x={center - barWidth / 2 - 1.5}
+                        y={topY - 2}
+                        width={barWidth + 3}
+                        height={baseline - topY + 4}
+                        rx="2"
+                        className="chart-selection"
+                      />
+                    )}
+                  </g>
+                );
+              })}
+            </>
+          )}
+        />
+      </div>
+      <div className="history-observation">
+        <div className="history-observation-head">
+          <span className="history-observation-label">{status}</span>
+          {observationMeta}
+        </div>
+        {observationReadings}
+      </div>
+      <div className="history-scrubber">
+        <label htmlFor={sliderId}>Inspect network interval</label>
+        <span>{index + 1} / {rows.length}</span>
+        <input
+          id={sliderId}
+          type="range"
+          min={0}
+          max={latest}
+          value={index}
+          disabled={latest === 0}
+          onChange={event => {
+            select(Number(event.target.value), false);
+            setSyncScrollToken(token => token + 1);
+          }}
+          aria-valuetext={`${stamp(observation.sampledAt)}: ${valueText}`}
+        />
+      </div>
+      <p className="sr-only" role="status">
+        {announceSelection && `${stamp(observation.sampledAt)}: ${valueText}. Interval ${index + 1} of ${rows.length}.`}
+      </p>
+      <p className="tiny history-provenance">
+        {measuredIntervals} measured intervals · Estimated aggregate traffic · {Intl.DateTimeFormat().resolvedOptions().timeZone}
+        <br />
+        <time dateTime={rows[0].sampledAt}>{stamp(rows[0].sampledAt)}</time> –{" "}
+        <time dateTime={newest.sampledAt}>{stamp(newest.sampledAt)}</time>
+      </p>
+    </figure>
+  );
+}
+
+const hasReading = (value: number | null): value is number => value != null && Number.isFinite(value);
+
+function ResourceHistory({ samples, resource, now, staleAfterSeconds }: { samples: HostMetric[]; resource: HistoryMode; now: number; staleAfterSeconds: number }) {
+  const instructionsId = useId();
+  const [cursorTime, setCursorTime] = useState<string | null>(null);
+  const [announceSelection, setAnnounceSelection] = useState(false);
+
+  const rows = useMemo(() => samples
+    .map(sample => ({ sample, timestamp: Date.parse(sample.sampled_at) }))
+    .sort((a, b) => a.timestamp - b.timestamp), [samples]);
+  const timestamps = useMemo(() => rows.map(row => row.timestamp), [rows]);
+  const stacked = resource === "all";
+  const series = stacked ? resources : resources.filter(r => r.key === resource);
+  const title = stacked ? "Resource history" : `${series[0].label} utilization`;
 
   if (!rows.length) {
     return <p className="empty">No {stacked ? "resource" : series[0].label} samples received yet. History is unavailable.</p>;
   }
 
+  const first = rows[0];
+  const last = rows[rows.length - 1];
+  const duration = last.timestamp - first.timestamp;
+  const gapCount = computeIntervalStats(timestamps).gapIndices.length;
   const max = stacked ? 300 : 100;
-  const x = (t: number) => (duration ? padX + ((t - first.timestamp) / duration) * plotWidth : padX + plotWidth / 2);
-  const y = (n: number) => top + height * (1 - n / max);
-  const baseline = y(0);
+  const yTicks = stacked ? [0, 100, 200, 300] : [0, 50, 100];
   const cursorIndex = rows.findIndex(({ sample }) => sample.sampled_at === cursorTime);
   const index = cursorIndex < 0 ? rows.length - 1 : cursorIndex;
   const observation = rows[index].sample;
@@ -288,55 +658,11 @@ function ResourceHistory({ samples, resource, now, staleAfterSeconds }: { sample
   });
   const measured = readings.filter(({ value }) => value !== null).length;
   const partial = stacked && measured > 0 && measured < series.length;
-
-  // Median sampling interval drives both bar sizing and gap detection so isolated
-  // short intervals don't collapse the rest of the chart into hairlines.
-  const gapThreshold = Math.max(medianInterval * 3, 60_000);
-  const gaps = rows.slice(1).map((row, i) => ({ row, index: i + 1 })).filter(({ row, index }) => row.timestamp - rows[index - 1].timestamp > gapThreshold);
   const staleBefore = now - staleAfterSeconds * 1000;
   const lastStale = last.timestamp < staleBefore;
-  const slotWidth = duration ? (plotWidth * medianInterval) / duration : 24;
-  const barWidth = Math.min(24, Math.max(Math.min(5, slotWidth * 0.84), slotWidth * 0.76));
   const measuredSamples = rows.filter(({ sample }) => series.some(({ key }) => hasReading(sample[key]))).length;
   const time = (s: number) => new Date(s).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  const columnX = x(rows[index].timestamp);
-  const tooltipBarTopY = y(readings.reduce((level, { value }) => level + (value ?? 0), 0));
-  const visibleColumnX = Math.max(yAxisWidth, Math.min(yAxisWidth + plotViewportWidth, yAxisWidth + columnX - scrollLeft));
-  const tooltipOnLeft = visibleColumnX > (yAxisWidth + plotViewportWidth) / 2;
-  const yTicks = stacked ? [0, 100, 200, 300] : [0, 50, 100];
-  const tickCount = duration > 0 ? Math.max(2, Math.floor(plotWidth / 150) + 1) : 1;
-  const timeTicks = Array.from({ length: tickCount }, (_, i) => {
-    if (tickCount === 1) return { t: first.timestamp, anchor: "middle" as const, xPos: padX + plotWidth / 2 };
-    const ratio = i / (tickCount - 1);
-    const t = first.timestamp + duration * ratio;
-    const anchor = i === 0 ? "start" as const : i === tickCount - 1 ? "end" as const : "middle" as const;
-    return { t, anchor, xPos: x(t) };
-  });
-
-  function inspectPoint(svg: SVGSVGElement, clientX: number, clientY: number, hover: boolean) {
-    const bounds = svg.getBoundingClientRect();
-    if (!bounds.width || !bounds.height) return;
-    const position = (clientX - bounds.left) / bounds.width * svgWidth;
-    const vertical = (clientY - bounds.top) / bounds.height * svgHeight;
-    if (vertical < top || vertical > baseline) {
-      setShowTooltip(false);
-      return;
-    }
-    const timestamp = first.timestamp + Math.max(0, Math.min(1, (position - padX) / plotWidth)) * duration;
-    let nearest = 0;
-    for (let i = 1; i < rows.length; i++) {
-      if (Math.abs(rows[i].timestamp - timestamp) < Math.abs(rows[nearest].timestamp - timestamp)) nearest = i;
-    }
-    const distance = Math.abs(position - x(rows[nearest].timestamp));
-    const hitRadius = Math.max(barWidth / 2 + 2, Math.min(slotWidth / 2, 14));
-    const hit = hover ? distance <= hitRadius : position >= padX - barWidth && position <= padX + plotWidth + barWidth;
-    setShowTooltip(hover && hit);
-    if (hit) {
-      if (!hover || !showTooltip) marks.current?.getAnimations()[0]?.finish();
-      setAnnounceSelection(false);
-      setCursorTime(rows[nearest].sample.sampled_at);
-    }
-  }
+  const tooltipLevel = readings.reduce((level, { value }) => level + (value ?? 0), 0);
 
   const observationMeta = (
     <div className="history-observation-meta">
@@ -363,166 +689,86 @@ function ResourceHistory({ samples, resource, now, staleAfterSeconds }: { sample
         <span>
           {duration ? `${Math.round(duration / 60000)} min` : "Single sample"}
           {" · "}{lastStale ? `Latest sample ${age(last.sample.sampled_at, now)} (historical)` : "Live"}
-          {gaps.length ? ` · ${gaps.length} gap${gaps.length === 1 ? "" : "s"} marked` : ""}
+          {gapCount ? ` · ${gapCount} gap${gapCount === 1 ? "" : "s"} marked` : ""}
         </span>
       </figcaption>
       <p className="history-instructions tiny" id={instructionsId}>
         {rows.length > 1 ? "Hover or tap a bar, or use arrow keys on the chart." : "Hover or tap the bar to inspect its sample."}
       </p>
       {stacked && <p className="history-scale tiny">Stack height (percentage points) · Not overall host utilization</p>}
-      <div
-        className="history-plot"
-        role="group"
-        aria-label={`${title} chart`}
-        aria-describedby={instructionsId}
-        tabIndex={rows.length > 1 ? 0 : undefined}
-        onKeyDown={event => {
-          const next = event.key === "ArrowLeft" ? Math.max(index - 1, 0)
-            : event.key === "ArrowRight" ? Math.min(index + 1, rows.length - 1)
-            : event.key === "Home" ? 0
-            : event.key === "End" ? rows.length - 1
-            : null;
-          if (next === null) return;
-          event.preventDefault();
-          marks.current?.getAnimations()[0]?.finish();
-          setShowTooltip(false);
-          setAnnounceSelection(true);
-          setCursorTime(rows[next].sample.sampled_at);
-          const el = scrollRef.current;
-          if (el) {
-            const targetX = x(rows[next].timestamp);
-            if (targetX < el.scrollLeft + padX + barWidth) {
-              el.scrollLeft = Math.max(0, targetX - padX - barWidth * 2);
-            } else if (targetX > el.scrollLeft + el.clientWidth - padX - barWidth) {
-              el.scrollLeft = Math.min(el.scrollWidth - el.clientWidth, targetX - el.clientWidth + padX + barWidth * 2);
-            }
-            const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
-            stickToLatestRef.current = maxScroll <= 0 || el.scrollLeft >= maxScroll - 8;
-            setScrollLeft(el.scrollLeft);
-          }
+      <HistoryChartFrame
+        ariaLabel={`${title} chart`}
+        svgAriaLabel={`${title}, 0 to ${max} ${stacked ? "percentage points" : "percent"}. ${measuredSamples} samples with measurements from ${stamp(first.sample.sampled_at)} to ${stamp(last.sample.sampled_at)}. Each column is one observation; missing intervals remain empty.${gapCount ? ` ${gapCount} collection gap${gapCount === 1 ? "" : "s"} beyond the usual interval are marked with dividers.` : ""}${lastStale ? " The latest sample is older than the freshness window and historical." : " The latest sample is within the freshness window."}`}
+        instructionsId={instructionsId}
+        timestamps={timestamps}
+        selectedIndex={index}
+        onSelectIndex={(targetIndex, announce) => {
+          setAnnounceSelection(announce);
+          setCursorTime(rows[targetIndex].sample.sampled_at);
         }}
-      >
-        <div className="history-plot-frame">
-          <svg
-            className="history-y-axis"
-            width={yAxisWidth}
-            height={svgHeight}
-            viewBox={`0 0 ${yAxisWidth} ${svgHeight}`}
-            aria-hidden="true"
-          >
-            {yTicks.map(value => (
-              <g key={value}>
-                <text x={yAxisWidth - 8} y={y(value) + 4} textAnchor="end">{value}{stacked ? "" : "%"}</text>
-                <line x1={yAxisWidth - 4} x2={yAxisWidth} y1={y(value)} y2={y(value)} className="chart-grid" />
-              </g>
-            ))}
-          </svg>
-          <div
-            ref={scrollRef}
-            className="history-plot-scroll"
-            onScroll={event => {
-              const el = event.currentTarget;
-              const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
-              stickToLatestRef.current = maxScroll <= 0 || el.scrollLeft >= maxScroll - 8;
-              setScrollLeft(el.scrollLeft);
-            }}
-          >
-            <svg
-              width={svgWidth}
-              height={svgHeight}
-              viewBox={`0 0 ${svgWidth} ${svgHeight}`}
-              role="img"
-              aria-label={`${title}, 0 to ${max} ${stacked ? "percentage points" : "percent"}. ${measuredSamples} samples with measurements from ${stamp(first.sample.sampled_at)} to ${stamp(last.sample.sampled_at)}. Each column is one observation; missing intervals remain empty.${gaps.length ? ` ${gaps.length} collection gap${gaps.length === 1 ? "" : "s"} beyond the usual interval are marked with dividers.` : ""}${lastStale ? " The latest sample is older than the freshness window and historical." : " The latest sample is within the freshness window."}`}
-              onPointerMove={event => {
-                if (event.pointerType === "mouse") inspectPoint(event.currentTarget, event.clientX, event.clientY, true);
-              }}
-              onClick={event => {
-                const mouse = "pointerType" in event.nativeEvent && event.nativeEvent.pointerType === "mouse";
-                inspectPoint(event.currentTarget, event.clientX, event.clientY, mouse);
-              }}
-              onPointerLeave={() => setShowTooltip(false)}
-            >
-              {yTicks.map(value => (
-                <line key={value} x1={0} x2={svgWidth} y1={y(value)} y2={y(value)} className="chart-grid" />
-              ))}
-              <g
-                key={resource}
-                ref={marks}
-                className="history-marks"
-                style={{ transformOrigin: `0 ${baseline}px` }}
-              >
-                {rows.map(({ sample, timestamp }, rowIndex) => {
-                  const center = x(timestamp);
-                  let level = 0;
-                  let hasZero = false;
-                  const segments = series.map(({ key }) => {
-                    const value = sample[key];
-                    if (!hasReading(value)) return null;
-                    if (value === 0) {
-                      hasZero = true;
-                      return null;
-                    }
-                    level += value;
-                    return (
-                      <rect
-                        key={key}
-                        x={center - barWidth / 2}
-                        y={y(level)}
-                        width={barWidth}
-                        height={height * value / max}
-                        rx={stacked ? undefined : 1.5}
-                        className={timestamp < staleBefore ? "chart-bar chart-bar--stale" : "chart-bar"}
-                        data-series={key}
-                      />
-                    );
-                  });
-                  return (
-                    <g key={sample.sampled_at}>
-                      {segments}
-                      {level === 0 && hasZero && (
-                        <line x1={center - barWidth / 2} x2={center + barWidth / 2} y1={baseline} y2={baseline} className="chart-zero" />
-                      )}
-                      {rowIndex === index && measured > 0 && (
-                        <rect
-                          x={center - barWidth / 2 - 1.5}
-                          y={y(level) - 2}
-                          width={barWidth + 3}
-                          height={baseline - y(level) + 4}
-                          rx="2"
-                          className="chart-selection"
-                        />
-                      )}
-                    </g>
-                  );
-                })}
-                {gaps.map(({ row, index: rowIndex }) => {
-                  const gapX = (x(rows[rowIndex - 1].timestamp) + x(row.timestamp)) / 2;
-                  return <line key={`gap-${rowIndex}`} x1={gapX} x2={gapX} y1={top} y2={baseline} className="chart-gap" aria-hidden="true" />;
-                })}
-              </g>
-              {measured === 0 && <line x1={columnX} x2={columnX} y1={top} y2={baseline} className="chart-cursor" />}
-              {timeTicks.map(({ t, anchor, xPos }, i) => (
-                <text key={`${i}-${t}`} x={xPos} y={svgHeight - 8} textAnchor={anchor}>{time(t)}</text>
-              ))}
-            </svg>
-          </div>
-        </div>
-        {showTooltip && (
-          <div
-            className="history-tooltip"
-            data-side={tooltipOnLeft ? "left" : "right"}
-            aria-hidden="true"
-            style={{
-              "--column-x": `${visibleColumnX}px`,
-              "--column-y": `${tooltipBarTopY}px`,
-              "--column-y-ratio": `${(tooltipBarTopY / svgHeight) * 100}%`,
-            } as CSSProperties}
-          >
+        yTicks={yTicks}
+        formatYTick={value => `${value}${stacked ? "" : "%"}`}
+        yAxisWidth={44}
+        scaleMax={max}
+        marksKey={resource}
+        formatTimeTick={time}
+        tooltipContent={
+          <>
             {observationMeta}
             {observationReadings}
-          </div>
+          </>
+        }
+        tooltipLevel={tooltipLevel}
+        showCursor={measured === 0}
+        renderMarks={({ x, y, baseline, height, barWidth }) => (
+          <>
+            {rows.map(({ sample, timestamp }, rowIndex) => {
+              const center = x(timestamp);
+              let level = 0;
+              let hasZero = false;
+              const segments = series.map(({ key }) => {
+                const value = sample[key];
+                if (!hasReading(value)) return null;
+                if (value === 0) {
+                  hasZero = true;
+                  return null;
+                }
+                level += value;
+                return (
+                  <rect
+                    key={key}
+                    x={center - barWidth / 2}
+                    y={y(level)}
+                    width={barWidth}
+                    height={height * value / max}
+                    rx={stacked ? undefined : 1.5}
+                    className={timestamp < staleBefore ? "chart-bar chart-bar--stale" : "chart-bar"}
+                    data-series={key}
+                  />
+                );
+              });
+              return (
+                <g key={sample.sampled_at}>
+                  {segments}
+                  {level === 0 && hasZero && (
+                    <line x1={center - barWidth / 2} x2={center + barWidth / 2} y1={baseline} y2={baseline} className="chart-zero" />
+                  )}
+                  {rowIndex === index && measured > 0 && (
+                    <rect
+                      x={center - barWidth / 2 - 1.5}
+                      y={y(level) - 2}
+                      width={barWidth + 3}
+                      height={baseline - y(level) + 4}
+                      rx="2"
+                      className="chart-selection"
+                    />
+                  )}
+                </g>
+              );
+            })}
+          </>
         )}
-      </div>
+      />
       <div className="history-observation">
         <div className="history-observation-head">
           <span className="history-observation-label">Selected sample</span>
@@ -551,12 +797,7 @@ function NetworkHistory({ samples, maxInterval, current, cached, now }: {
   cached: boolean;
   now: number;
 }) {
-  const { rows, top } = useMemo(() => {
-    const rows = deriveNetworkRates(samples, maxInterval);
-    let top = 0;
-    for (const { rxMbps, txMbps } of rows) top = Math.max(top, rxMbps ?? 0, txMbps ?? 0);
-    return { rows, top };
-  }, [samples, maxInterval]);
+  const rows = useMemo(() => deriveNetworkRates(samples, maxInterval), [samples, maxInterval]);
   if (!rows.some(row => row.rxMbps !== null)) {
     return <p className="empty">Network rates unavailable — two usable samples are required.</p>;
   }
@@ -564,7 +805,16 @@ function NetworkHistory({ samples, maxInterval, current, cached, now }: {
   const latestLabel = latest.rxMbps === null ? "Latest interval unavailable"
     : cached ? "Cached"
       : current && now - latest.timestampMs <= maxInterval * 1000 ? "Latest interval" : "Historical";
-  return <NetworkColumns rows={rows} top={top || 1} latestLabel={latestLabel} />;
+  return (
+    <NetworkColumns
+      rows={rows}
+      current={current}
+      cached={cached}
+      staleAfterSeconds={maxInterval}
+      now={now}
+      latestLabel={latestLabel}
+    />
+  );
 }
 
 export function HostWorkspace({
