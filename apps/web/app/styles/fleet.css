@@ -446,3 +446,25 @@
     scroll-margin-block: var(--space-6);
   }
 }
+
+/* Host controls & thresholds + agent/host lifecycle (host inspector). */
+.inspector-lifecycle h3 { margin-bottom: var(--space-2); }
+.inspector-lifecycle h4 { margin: 0 0 var(--space-2); font-weight: 600; }
+.threshold-editor, .host-lifecycle-controls { border: 1px solid var(--color-border); border-radius: var(--radius-md); padding: var(--space-4); background: var(--color-input); }
+.threshold-editor + .host-lifecycle-controls { margin-top: var(--space-4); }
+.threshold-editor-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); flex-wrap: wrap; }
+.threshold-editor .muted { margin: 0 0 var(--space-3); }
+.threshold-conditions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin: 0 0 var(--space-3); }
+.threshold-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: var(--space-3); }
+.threshold-fields .ui-field input { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.threshold-actions, .lifecycle-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-3); }
+.lifecycle-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); font-size: var(--text-sm); }
+.lifecycle-confirm span { color: var(--color-text-muted); }
+.host-lifecycle-controls .muted { margin: 0; }
+.host-lifecycle-controls .lifecycle-actions { margin-top: var(--space-3); }
+.rotated-secret { margin-top: var(--space-3); padding: var(--space-3); border: 1px dashed var(--color-danger); border-radius: var(--radius-md); background: var(--color-danger-subtle); }
+.rotated-secret p { margin: 0 0 var(--space-2); font-size: var(--text-sm); }
+.rotated-secret-value { display: block; padding: var(--space-2); overflow-wrap: anywhere; font-family: var(--font-mono); font-size: var(--text-xs); background: var(--color-surface); border-radius: var(--radius-sm); user-select: all; }
+@media (max-width: 700px) {
+  .threshold-actions .ui-button, .lifecycle-actions .ui-button { min-height: 44px; }
+}

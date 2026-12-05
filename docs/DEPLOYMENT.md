@@ -2,7 +2,7 @@
 
 ## Development (recommended first)
 
-1. Install current Bun, Go 1.23+, Docker Compose.
+1. Install current Bun, Go 1.27.4+, Docker Compose.
 2. Copy `.env.example` to `.env` (never commit).
 3. Generate Argon2id admin hash with `bun run password:hash -- "..."`; set `ADMIN_PASSWORD_HASH` and clear `ADMIN_PASSWORD`.
 4. Set `SESSION_SECRET` >=32 random bytes/characters (`openssl rand -hex 32`).

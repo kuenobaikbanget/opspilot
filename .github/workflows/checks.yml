@@ -51,9 +51,20 @@ jobs:
           cache-dependency-path: agent/go.sum
       - name: Install locked workspace dependencies
         run: bun install --frozen-lockfile
+      - name: Dependency vulnerability scan (Bun)
+        run: bun --no-env-file audit --audit-level=moderate
+      - name: Create auth test database
+        run: |
+          bun -e '
+            const { SQL } = await import("bun");
+            const sql = new SQL("postgres://opspilot:opspilot_dev@127.0.0.1:5432/opspilot_byok_test");
+            await sql.unsafe("CREATE DATABASE opspilot_auth_test");
+            await sql.close();
+          '
       - name: Run Bun tests
         env:
           AI_PROVIDER_TEST_DATABASE_URL: postgres://opspilot:opspilot_dev@127.0.0.1:5432/opspilot_byok_test
+          AUTH_TEST_DATABASE_URL: postgres://opspilot:opspilot_dev@127.0.0.1:5432/opspilot_auth_test
         run: bun --no-env-file test
       - name: Check workspace TypeScript types
         run: bun run typecheck
@@ -72,9 +83,13 @@ jobs:
         with:
           persist-credentials: false
       - name: Set up Go from agent/go.mod
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.1
         with:
           go-version-file: agent/go.mod
           cache-dependency-path: agent/go.sum
       - name: Run Linux agent tests
         run: go test -mod=readonly ./...
+      - name: Static checks for the Go agent
+        run: go vet -mod=readonly ./...
+      - name: Dependency vulnerability scan (Go)
+        run: go run -mod=readonly golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...

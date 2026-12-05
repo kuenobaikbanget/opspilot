@@ -12,9 +12,18 @@ COPY packages packages
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV HUB_INTERNAL_URL=http://hub:3001
 RUN cd apps/web && bun run --bun build
+# Runtime stage: copy only what `next start` needs (web app incl. .next build output,
+# hoisted node_modules and the workspace packages it imports) and run as non-root.
 FROM oven/bun:1.4.2@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895
 WORKDIR /workspace
-COPY --from=build /workspace /workspace
+COPY --from=build --chown=bun:bun /workspace/package.json /workspace/bun.lock ./
+COPY --from=build --chown=bun:bun /workspace/apps/web/package.json apps/web/package.json
+COPY --from=build --chown=bun:bun /workspace/packages/ai/package.json packages/ai/package.json
+COPY --from=build --chown=bun:bun /workspace/packages/contracts/package.json packages/contracts/package.json
+COPY --from=build --chown=bun:bun /workspace/node_modules node_modules
+COPY --from=build --chown=bun:bun /workspace/apps/web apps/web
+COPY --from=build --chown=bun:bun /workspace/packages packages
+USER bun
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV HUB_INTERNAL_URL=http://hub:3001

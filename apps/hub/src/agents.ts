@@ -2,20 +2,25 @@ import type { ServerWebSocket } from "bun";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import {
   MAX_CONFIG_SNAPSHOT_BYTES,
+  MAX_QUEUED_TELEMETRY_AGE_MS,
   MAX_SYSTEMD_REPORT_BYTES,
+  MAX_TELEMETRY_AGE_MS,
   MAX_WS_MESSAGE_BYTES,
   MAX_WORKLOAD_INVENTORY_BYTES,
   PROTOCOL_VERSION,
   WS_CLOSE_AGENT_REVOKED,
   WS_CLOSE_CREDENTIAL_ROTATED,
+  WS_CLOSE_LIVENESS_TIMEOUT,
   WS_CLOSE_SUPERSEDED,
   negotiateCapabilities,
   parseAgentHello,
+  parseAgentTimestamp,
   parseConfigSnapshot,
   parseSystemdReport,
   parseTelemetry,
   parseWorkloadInventory,
   type AgentCapability,
+  type AgentTelemetry,
   type DiagnosticResult,
   type DiagnosticTool,
   type HelloAck,
@@ -42,6 +47,121 @@ const writingSystemdReports = new Set<string>();
 const writingWorkloadReports = new Set<string>();
 const writingConfigSnapshots = new Set<string>();
 const pending = new Map<string, PendingDiagnostic>();
+
+/** Heartbeat sweep tuning: sockets with no inbound traffic for longer than WS_HEARTBEAT_STALE_MS are closed. */
+export const WS_HEARTBEAT_INTERVAL_MS = 30_000;
+export const WS_HEARTBEAT_STALE_MS = 90_000;
+
+type SocketLiveness = { lastSeenMs: number; pingsSent: number };
+const liveness = new Map<string, SocketLiveness>();
+let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+
+/** Records inbound activity for an agent socket (any message or pong) and starts the sweep. */
+export function touchSocket(agentId: string, now = Date.now()): void {
+  const existing = liveness.get(agentId);
+  if (existing) {
+    existing.lastSeenMs = now;
+    existing.pingsSent = 0;
+  } else {
+    liveness.set(agentId, { lastSeenMs: now, pingsSent: 0 });
+  }
+  ensureHeartbeat();
+}
+
+/** True when a socket has been silent past the heartbeat window (silent TCP drop). */
+export function isSocketStale(lastSeenMs: number, now = Date.now(), staleMs = WS_HEARTBEAT_STALE_MS): boolean {
+  return now - lastSeenMs > staleMs;
+}
+
+/**
+ * Closes a socket (optionally forcing TCP teardown via `terminate()`), and
+ * synchronously unregisters it via `socketClosed(ws)` so `connections`,
+ * `liveness`, and DB status never stay stale on silent drops or throw errors.
+ */
+function closeAndUnregisterSocket(
+  ws: ServerWebSocket<SocketData>,
+  code: number,
+  reason: string,
+  forceTerminate = false,
+): void {
+  try {
+    ws.close(code, reason);
+  } catch {
+    // already closed
+  }
+  if (forceTerminate) {
+    try {
+      (ws as { terminate?: () => void }).terminate?.();
+    } catch {
+      // already terminated
+    }
+  }
+  socketClosed(ws);
+}
+
+/**
+ * One heartbeat sweep: pings sockets that have been idle for at least one interval and
+ * forcefully tears down + unregisters sockets silent past the stale window, so `agentOnline()`
+ * and `agents.status` never remain falsely online after a silent partition or close error.
+ */
+export function sweepStaleSockets(now = Date.now()): string[] {
+  const closed: string[] = [];
+  for (const [agentId, lv] of liveness) {
+    const ws = connections.get(agentId);
+    if (!ws) {
+      liveness.delete(agentId);
+      continue;
+    }
+    if (isSocketStale(lv.lastSeenMs, now)) {
+      closeAndUnregisterSocket(ws, WS_CLOSE_LIVENESS_TIMEOUT, "heartbeat timeout", true);
+      closed.push(agentId);
+    } else if (now - lv.lastSeenMs > WS_HEARTBEAT_INTERVAL_MS) {
+      lv.pingsSent++;
+      try {
+        ws.ping();
+      } catch {
+        // write failure surfaces as a close on the next read; nothing else to do
+      }
+    }
+  }
+  if (connections.size === 0) stopHeartbeat();
+  return closed;
+}
+
+function ensureHeartbeat(): void {
+  if (heartbeatTimer !== null || connections.size === 0) return;
+  heartbeatTimer = setInterval(() => {
+    sweepStaleSockets();
+  }, WS_HEARTBEAT_INTERVAL_MS);
+  heartbeatTimer.unref?.();
+}
+
+function stopHeartbeat(): void {
+  if (heartbeatTimer !== null) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+}
+
+/**
+ * Effective collection time of a validated telemetry frame in epoch ms: `sampledAt` when
+ * present (offline-queued backfill), otherwise the frame `timestamp`.
+ */
+export function telemetrySampledAtMs(m: AgentTelemetry, now = Date.now()): number {
+  const timestampMs = parseAgentTimestamp(m.timestamp, now);
+  if (timestampMs === null) return now; // unreachable after parseTelemetry validation
+  if (m.sampledAt === undefined) return timestampMs;
+  const sampledAtMs = parseAgentTimestamp(m.sampledAt, now, MAX_QUEUED_TELEMETRY_AGE_MS);
+  return sampledAtMs ?? timestampMs;
+}
+
+/**
+ * True when a sample is fresh enough to drive live threshold alerting. Backfilled queued
+ * samples (old `sampledAt`) are persisted but must not open live incidents.
+ */
+export function isLiveSample(sampledAtMs: number, now = Date.now()): boolean {
+  return now - sampledAtMs <= MAX_TELEMETRY_AGE_MS;
+}
 
 const secret = () => randomBytes(32).toString("base64url");
 
@@ -102,15 +222,11 @@ export async function authenticateAgent(req: Request): Promise<string | null> {
   return row.id;
 }
 
-/** Immediately closes the active WebSocket for an agent, if any. */
+/** Immediately closes and unregisters the active WebSocket for an agent, if any. */
 export function closeAgentSocket(agentId: string, code: number, reason: string): boolean {
   const socket = connections.get(agentId);
   if (!socket) return false;
-  try {
-    socket.close(code, reason);
-  } catch {
-    // already closed
-  }
+  closeAndUnregisterSocket(socket, code, reason, false);
   return true;
 }
 
@@ -156,12 +272,21 @@ export async function createEnrollmentToken() {
 /** Registers an active agent WebSocket and marks the agent online. */
 export function socketOpened(ws: ServerWebSocket<SocketData>) {
   const existing = connections.get(ws.data.agentId);
-  if (existing && existing !== ws) {
-    existing.close(WS_CLOSE_SUPERSEDED, "Superseded by new session");
-  }
   connections.set(ws.data.agentId, ws);
-  void db`UPDATE agents SET status='online',last_seen_at=NOW() WHERE id=${ws.data.agentId}`
-    .execute()
+  touchSocket(ws.data.agentId);
+  if (existing && existing !== ws) {
+    try {
+      existing.close(WS_CLOSE_SUPERSEDED, "Superseded by new session");
+    } catch {
+      // already closed
+    }
+  }
+  void db<{ id: string }[]>`UPDATE agents SET status='online',last_seen_at=NOW() WHERE id=${ws.data.agentId} AND revoked_at IS NULL RETURNING id`
+    .then((rows) => {
+      if (rows.length === 0 && connections.get(ws.data.agentId) === ws) {
+        closeAndUnregisterSocket(ws, WS_CLOSE_AGENT_REVOKED, "Agent revoked or deleted", true);
+      }
+    })
     .catch(console.error);
 }
 
@@ -169,10 +294,22 @@ export function socketOpened(ws: ServerWebSocket<SocketData>) {
 export function socketClosed(ws: ServerWebSocket<SocketData>) {
   if (connections.get(ws.data.agentId) === ws) {
     connections.delete(ws.data.agentId);
+    liveness.delete(ws.data.agentId);
+    if (connections.size === 0) stopHeartbeat();
     void db`UPDATE agents SET status='offline' WHERE id=${ws.data.agentId}`
       .execute()
       .catch(console.error);
   }
+}
+
+/**
+ * Records WebSocket control-frame activity (`ping`/`pong` callbacks) as socket liveness,
+ * so agents whose telemetry interval exceeds the stale window are not swept while their
+ * connection is still exchanging heartbeats. Only the currently registered socket counts:
+ * heartbeats arriving on a superseded or stale connection are ignored.
+ */
+export function socketHeartbeat(ws: ServerWebSocket<SocketData>): void {
+  if (connections.get(ws.data.agentId) === ws) touchSocket(ws.data.agentId);
 }
 
 /** Processes bounded telemetry, systemd status, workload inventory, and diagnostic results from an agent WebSocket. */
@@ -195,6 +332,7 @@ export async function socketMessage(
   if (!msg || typeof msg !== "object" || !("type" in msg)) return;
 
   const agentId = ws.data.agentId;
+  if (connections.get(agentId) === ws) touchSocket(agentId);
   if (msg.type === "hello") {
     // Refuse agents speaking a newer wire protocol instead of silently misreading them.
     const advertised = "protocolVersion" in msg ? msg.protocolVersion : undefined;
@@ -240,13 +378,22 @@ export async function socketMessage(
       writingConfigSnapshots.delete(agentId);
     }
   } else if (msg.type === "telemetry") {
-    // Strict contract validation: finite bounded metrics, sane timestamp, bounded config hashes.
+    // Strict contract validation: finite bounded metrics, sane timestamp, bounded config
+    // hashes, and an optional bounded sampledAt for offline-queued backfill samples.
     const m = parseTelemetry(msg);
     if (!m || connections.get(agentId) !== ws) return;
 
-    await db`INSERT INTO metric_samples(agent_id,cpu_percent,memory_percent,disk_percent,network_rx_bytes,network_tx_bytes,uptime_seconds) VALUES(${agentId},${m.cpuPercent},${m.memoryPercent},${m.diskPercent},${m.networkRxBytes},${m.networkTxBytes},${m.uptimeSeconds})`;
+    // Persist at the original collection time (sampledAt ?? timestamp) so draining a
+    // reconnect backlog charts at real sample times instead of clustering at NOW().
+    const sampledAtMs = telemetrySampledAtMs(m);
+    const sampledAt = new Date(sampledAtMs).toISOString();
+    await db`INSERT INTO metric_samples(agent_id,sampled_at,cpu_percent,memory_percent,disk_percent,network_rx_bytes,network_tx_bytes,uptime_seconds) VALUES(${agentId},${sampledAt},${m.cpuPercent},${m.memoryPercent},${m.diskPercent},${m.networkRxBytes},${m.networkTxBytes},${m.uptimeSeconds})`;
     await db`UPDATE agents SET last_seen_at=NOW(),status='online' WHERE id=${agentId}`;
-    await checkThresholds(agentId, m);
+    // Only fresh samples drive live threshold incidents; hours of queued backfill drained
+    // on reconnect must not trigger a false alert storm. Config-hash drift still applies.
+    if (isLiveSample(sampledAtMs)) {
+      await checkThresholds(agentId, m);
+    }
     await checkConfigHashes(agentId, m.configHashes);
   } else if (msg.type === "diagnostic_result") {
     const r = msg as DiagnosticResult;

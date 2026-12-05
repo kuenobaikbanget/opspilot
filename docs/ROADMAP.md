@@ -13,6 +13,8 @@
 - [x] Verify Docker builds on developer machine
 - [x] Extract shared UI tokens/components and verify desktop/mobile design-system catalog
 
+  (Note: the standalone `/design-system` catalog route was later removed; the shared tokens and primitives remain in `apps/web/app/tokens.css` and `apps/web/components/ui.tsx`.)
+
 - [x] **Exit gate:** `healthz`, login and first enrolled host all work.
 
 ## Phase 1 — Monitoring foundation
@@ -39,7 +41,7 @@ The [Monochrome workspace](UI-UX.md#fleet-services-dashboard-contract-target) im
 - [x] Connect Services, Add service and endpoint investigation to supported workload/endpoint APIs. The current screens explicitly report unavailable capabilities.
 - [x] Verify independent process/endpoint states, offline-agent/reachable-endpoint behavior, truthful freshness and no causality claims; verify actual browser layout and keyboard access at 1440px, 1024px and 390px using the [acceptance scenarios](TESTING.md#fleet-services-dashboard-acceptance-planned).
 
-**Dashboard exit gate:** The fleet table and inspector, workload inventory, independent HTTP checks, and timestamped trends work against real authorized data. Negative security/interoperability tests pass, and desktop/mobile browser evidence exists. The current `/design-system` preview is not evidence that inventory or endpoint monitoring works.
+**Dashboard exit gate:** The fleet table and inspector, workload inventory, independent HTTP checks, and timestamped trends work against real authorized data. Negative security/interoperability tests pass, and desktop/mobile browser evidence exists. A design-system preview or reference screenshot is not evidence that inventory or endpoint monitoring works.
 
 **Exit gate:** stable 24h test with a few hosts, bounded DB growth and reconnect handling.
 

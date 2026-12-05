@@ -1,7 +1,6 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import Link from "next/link";
 import { BrandMark } from "../../components/brand-mark";
 import { AsciiLoading } from "../../components/ascii-card-reveal";
 import { Button, Field, Input, Notice, Panel } from "../../components/ui";
@@ -42,7 +41,6 @@ export function WorkspaceSession({ children }: { children: ReactNode }) {
       <div>
         {sessionError ? <p role="status">Unable to verify your session.</p> : <AsciiLoading label="Checking admin session…" />}
         {sessionError && <Notice tone="danger" role="alert">{sessionError}<p><Button onClick={() => void checkSession()}>Retry session check</Button></p></Notice>}
-        <Link href="/design-system">Explore the design system</Link>
       </div>
     </main>
   );
@@ -82,7 +80,6 @@ function Login({ onSignIn }: { onSignIn: () => void }) {
         </form>
         {error && <Notice tone="danger" role="alert">{error}</Notice>}
         <p className="tiny">Your data stays in your own OpsPilot database. AI calls use the encrypted connections saved in Provider settings.</p>
-        <Link href="/design-system">Explore the design system</Link>
       </Panel>
     </main>
   );

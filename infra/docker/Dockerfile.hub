@@ -12,6 +12,9 @@ COPY packages packages
 COPY tools tools
 COPY infra/db infra/db
 COPY infra/install infra/install
+# Run as the unprivileged bun user; hand ownership of the workspace to it.
+RUN chown -R bun:bun /workspace
+USER bun
 ENV NODE_ENV=production
 EXPOSE 3001
 CMD ["bun","apps/hub/src/index.ts"]

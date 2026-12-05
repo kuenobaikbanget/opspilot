@@ -49,6 +49,96 @@ test("compose.yaml service images are pinned to immutable sha256 digests", () =>
   }
 });
 
+test("compose.tls.yaml service images are pinned to immutable sha256 digests", () => {
+  const compose = read("compose.tls.yaml");
+  const images = compose.split("\n").filter((line) => /^\s*image:\s*\S/.test(line)).map((line) => line.trim().replace(/^image:\s*/, ""));
+  expect(images.length, "compose.tls.yaml must pin its proxy image").toBeGreaterThanOrEqual(1);
+  for (const image of images) {
+    const digest = (image.split("@")[1] ?? "").replace(/^sha256:/, "");
+    expect(image.includes("@sha256:"), `compose.tls.yaml image "${image}" must carry @sha256:<digest>`).toBe(true);
+    expect(SHA256_RE.test(digest ?? ""), `compose.tls.yaml image "${image}" digest must be 64 lowercase hex chars`).toBe(true);
+  }
+});
+
+test("every Dockerfile runs as a non-root USER", () => {
+  for (const rel of dockerfiles) {
+    const content = read(rel);
+    const userLines = content.split("\n").filter((line) => /^USER\s+\S+/i.test(line));
+    expect(userLines.length, `${rel} must set a non-root USER instruction`).toBeGreaterThanOrEqual(1);
+    for (const line of userLines) {
+      const user = line.replace(/^USER\s+/i, "").trim();
+      const isRoot = user === "root" || user === "0" || user.startsWith("0:") || user.startsWith("root:");
+      expect(isRoot, `${rel}: USER must not be root, got "${user}"`).toBe(false);
+    }
+  }
+});
+
+test("reverse proxies route /api/* directly to the Hub and set security headers", () => {
+  const caddy = read("infra/proxy/Caddyfile");
+  const apiStart = caddy.indexOf("handle /api/*");
+  expect(apiStart, "Caddyfile must have a dedicated /api/* handle").toBeGreaterThan(-1);
+  const apiBlock = caddy.slice(apiStart, caddy.indexOf("handle {", apiStart));
+  expect(apiBlock).toContain("reverse_proxy hub:3001");
+  expect(apiBlock).not.toContain("web:3000");
+  expect(caddy).toContain("@agent_ws path /api/agents/connect");
+  for (const header of [
+    'Strict-Transport-Security "max-age=31536000"',
+    'X-Content-Type-Options "nosniff"',
+    'X-Frame-Options "DENY"',
+    'Referrer-Policy "strict-origin-when-cross-origin"',
+    'Permissions-Policy "camera=(), microphone=(), geolocation=()"',
+  ]) {
+    expect(caddy, `Caddyfile missing ${header}`).toContain(header);
+  }
+
+  const nginx = read("infra/proxy/nginx.conf");
+  expect(nginx).toContain("location = /api/agents/connect");
+  const apiLoc = nginx.indexOf("location /api/");
+  expect(apiLoc, "nginx.conf must route /api/ directly to the hub upstream").toBeGreaterThan(-1);
+  expect(nginx.slice(apiLoc, apiLoc + 400)).toContain("proxy_pass http://opspilot_hub");
+  expect(nginx).toContain("add_header X-Frame-Options DENY always;");
+  expect(nginx).toContain('add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;');
+  expect(nginx).toContain("add_header Content-Security-Policy");
+});
+
+test("hub JSON responses and the Next.js config carry baseline security headers", () => {
+  const http = read("apps/hub/src/http.ts");
+  expect(http).toContain('"Cache-Control": "no-store"');
+  expect(http).toContain('"X-Content-Type-Options": "nosniff"');
+  expect(http).toContain('"X-Frame-Options": "DENY"');
+  expect(http).toContain('"Referrer-Policy": "strict-origin-when-cross-origin"');
+  const nextConfig = read("apps/web/next.config.ts");
+  for (const header of ["X-Frame-Options", "X-Content-Type-Options", "Referrer-Policy", "Permissions-Policy", "Content-Security-Policy"]) {
+    expect(nextConfig, `next.config.ts missing ${header}`).toContain(header);
+  }
+});
+
+test("compose.yaml parameterizes POSTGRES_PASSWORD and healthchecks hub/worker/web", () => {
+  const compose = read("compose.yaml");
+  expect(compose).toContain("POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-opspilot_dev}");
+  expect(compose).toContain("postgres://opspilot:${POSTGRES_PASSWORD:-opspilot_dev}@db:5432/opspilot");
+  // Split into top-level service blocks (2-space-indented "name:" lines under services:).
+  const lines = compose.split("\n");
+  const serviceStarts: { name: string; from: number }[] = [];
+  let inServices = false;
+  for (let i = 0; i < lines.length; i++) {
+    if (/^services:/.test(lines[i])) inServices = true;
+    else if (inServices && /^[a-z]/.test(lines[i])) inServices = false;
+    else if (inServices) {
+      const m = /^  ([A-Za-z0-9_-]+):/.exec(lines[i]);
+      if (m) serviceStarts.push({ name: m[1], from: i });
+    }
+  }
+  for (const name of ["hub", "worker", "web"]) {
+    const start = serviceStarts.find((s) => s.name === name);
+    expect(start, `compose.yaml missing service ${name}`).toBeDefined();
+    const from = start!.from;
+    const to = serviceStarts.find((s) => s.from > from)?.from ?? lines.length;
+    const block = lines.slice(from, to).join("\n");
+    expect(block.includes("healthcheck:"), `compose.yaml ${name} must define a healthcheck`).toBe(true);
+  }
+});
+
 test("release.yml and packages.yml pin every third-party action to a full commit SHA", () => {
   for (const rel of [".github/workflows/release.yml", ".github/workflows/packages.yml", ".github/workflows/checks.yml"]) {
     const refs = actionRefs(read(rel));

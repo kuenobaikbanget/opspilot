@@ -374,3 +374,53 @@ integration("enrollment defaults to legacy protocol when version fields are abse
     }
   });
 }, 120_000);
+
+integration("backfilled queued telemetry keeps its sampled_at and never opens live incidents", async () => {
+  await withProviderTestDb(async (db, databaseUrl) => {
+    await migrate(databaseUrl);
+    const hub = await startHub(databaseUrl);
+    try {
+      const identity = await enroll(hub, "backfill-host", { protocolVersion: 2, capabilities: ["telemetry"] });
+      const id = identity.agentId;
+      const socket = await openSocket(hub, identity);
+      send(socket, { type: "hello", protocolVersion: 2, agentVersion: "0.1.0", capabilities: ["telemetry"] });
+      await nextMessage(socket); // hello_ack
+
+      // A reconnect backfill: fresh re-stamped timestamp, sampledAt 2h in the past, and
+      // metrics that would breach every threshold if treated as a live sample.
+      const sampledAt = new Date(Date.now() - 2 * 3_600_000);
+      send(socket, telemetry({ cpuPercent: 99, memoryPercent: 99, diskPercent: 99, sampledAt: sampledAt.toISOString() }));
+      // Negative: sampledAt older than the 24h queued window is dropped entirely.
+      send(socket, telemetry({ cpuPercent: 99, sampledAt: new Date(Date.now() - 25 * 3_600_000).toISOString() }));
+      // Negative: sampledAt more than 5s ahead of timestamp is dropped.
+      send(socket, telemetry({ cpuPercent: 99, sampledAt: new Date(Date.now() + 60_000).toISOString() }));
+      // Control: a fresh breaching sample does alert.
+      send(socket, telemetry({ cpuPercent: 99 }));
+
+      await eventually(async () => {
+        const rows = await db<{ count: number }[]>`SELECT COUNT(*)::int AS count FROM metric_samples WHERE agent_id=${id}`;
+        return rows[0].count;
+      }, count => count === 2, "backfill + fresh samples stored, invalid sampledAt dropped");
+
+      const samples = await db<{ sampled_at: Date; cpu_percent: number }[]>`
+        SELECT sampled_at,cpu_percent FROM metric_samples WHERE agent_id=${id} ORDER BY sampled_at ASC`;
+      // The backfilled sample is persisted at its original collection time, not NOW().
+      expect(Math.abs(samples[0].sampled_at.getTime() - sampledAt.getTime())).toBeLessThan(5_000);
+      expect(samples[0].cpu_percent).toBe(99);
+      expect(samples[1].sampled_at.getTime()).toBeGreaterThan(Date.now() - 60_000);
+
+      // No alert storm from the backfill: only the single fresh breaching sample counts,
+      // so the cpu condition is breaching (not breached, no incident yet).
+      await eventually(async () => {
+        const rows = await db<{ state: string; consecutive: number }[]>`
+          SELECT state,consecutive FROM alert_conditions WHERE agent_id=${id} AND metric='cpu'`;
+        return rows[0];
+      }, row => row?.state === "breaching" && row.consecutive === 1, "only the fresh sample breached");
+      const incidents = await db<{ count: number }[]>`SELECT COUNT(*)::int AS count FROM incidents WHERE agent_id=${id}`;
+      expect(incidents[0].count).toBe(0);
+      socket.close();
+    } finally {
+      await hub.stop();
+    }
+  });
+}, 120_000);

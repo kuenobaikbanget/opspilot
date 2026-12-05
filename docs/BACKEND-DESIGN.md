@@ -67,7 +67,7 @@ Starter includes database audit events only for major admin actions, not all eve
 
 ## Fleet & services data boundary (planned)
 
-The approved dashboard direction lives in [UI/UX](UI-UX.md#fleet-services-dashboard-contract-target), with visual rules in [root DESIGN.md](../DESIGN.md). Typed host lists, full-fleet host totals and bounded raw host history are implemented. The remaining workload/endpoint models and metadata below specify future ownership, not implemented schema or agent messages.
+The approved dashboard direction lives in [UI/UX](UI-UX.md#fleet-services-dashboard-contract-target), with visual rules in `apps/web/app/tokens.css` and `apps/web/components/ui.tsx`. Typed host lists, full-fleet host totals and bounded raw host history are implemented. The remaining workload/endpoint models and metadata below specify future ownership, not implemented schema or agent messages.
 
 | Read model | Required facts | Owner / boundary |
 |---|---|---|

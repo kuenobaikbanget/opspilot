@@ -4,6 +4,12 @@
 # agent control socket at /api/agents/connect (wss://). Hub, Worker and Postgres stay on the
 # internal Compose network; only this proxy is published. See compose.tls.yaml.
 #
+# /api/* is routed DIRECTLY to hub:3001 (not through web:3000's Next.js rewrite) so the
+# Hub receives the true proxy connection and the real client X-Forwarded-For for per-IP
+# rate limiting and session records; routing through Next.js would collapse every client
+# IP into the web container's IP. The Hub only honors X-Forwarded-For when the direct peer
+# matches TRUSTED_PROXY_IPS (see docs/SECURITY.md).
+#
 # Usage:
 #   1. Put your certificate and key at infra/proxy/certs/fullchain.pem and privkey.pem
 #      (or use a DNS-validated certificate via a Caddy DNS module, or Caddy's automatic
@@ -12,16 +18,29 @@
 #   3. docker compose -f compose.yaml -f compose.tls.yaml --profile full up -d
 
 {
-	# Never negotiate below TLS 1.2.
-	 servers :443 {
-		 protocols tls1.2 tls1.3
-	 }
+	# HTTP protocols on the published listener; TLS versions are pinned per site below.
+	servers :443 {
+		protocols h1 h2 h3
+	}
 }
 
 {$OPSPILOT_DOMAIN:localhost} {
-	tls /etc/caddy/certs/fullchain.pem /etc/caddy/certs/privkey.pem
+	# Never negotiate below TLS 1.2.
+	tls /etc/caddy/certs/fullchain.pem /etc/caddy/certs/privkey.pem {
+		protocols tls1.2 tls1.3
+	}
 
-	# Trust nothing from clients; forward the real peer for Hub-side auditing.
+	# Security headers on every response served by this proxy.
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+	}
+
+	# Agent control socket: direct to Hub with WebSocket upgrade headers and a long
+	# read/write window (the socket is quiet between telemetry frames).
 	@agent_ws path /api/agents/connect
 	handle @agent_ws {
 		reverse_proxy hub:3001 {
@@ -32,27 +51,31 @@
 			# upgraded connections; set them explicitly for clarity.
 			header_up Upgrade {http.request.header.Upgrade}
 			header_up Connection {http.request.header.Connection}
+			transport http {
+				read_timeout 3600s
+				write_timeout 3600s
+			}
 		}
 	}
 
-	handle {
-		reverse_proxy web:3000 {
-			header_up Host {http.request.host}
-			header_up X-Forwarded-Proto https
-			header_up X-Forwarded-For {http.request.remote.host}
-		}
-	}
-
-	# Hub API (used by agents for enroll/install) is proxied through the web origin path
-	# /api/* which the Next.js rewrite forwards to hub:3001; ensure Upgrade/Connection are
-	# preserved for any websocket under /api/.
+	# All other Hub API traffic goes directly to hub:3001 (NOT through web:3000), so
+	# per-IP rate limiting and session IP records see the real client address.
 	handle /api/* {
-		reverse_proxy web:3000 {
+		reverse_proxy hub:3001 {
 			header_up Host {http.request.host}
 			header_up X-Forwarded-Proto https
 			header_up X-Forwarded-For {http.request.remote.host}
 			header_up Upgrade {http.request.header.Upgrade}
 			header_up Connection {http.request.header.Connection}
+		}
+	}
+
+	# Web UI (and anything else) goes to the Next.js web origin.
+	handle {
+		reverse_proxy web:3000 {
+			header_up Host {http.request.host}
+			header_up X-Forwarded-Proto https
+			header_up X-Forwarded-For {http.request.remote.host}
 		}
 	}
 

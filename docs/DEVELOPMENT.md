@@ -110,25 +110,20 @@ Both commands refuse `NODE_ENV=production` and non-loopback `DATABASE_URL` or `M
 | `/providers` | Provider settings |
 | `/connect` | Connect server setup |
 | `/new-monitor` | Add service setup |
-| `/design-system` | Public component catalog, outside the workspace |
 
 The workspace URLs can be loaded or refreshed directly. If signed out, sign-in is shown at the requested URL and opens that view after authentication.
 
-## Design system preview
-
-Run `bun run dev:web`, then open `http://localhost:3100/design-system`. This public reference route requires no Hub, database, `.env`, login, or provider credentials. Its examples and interactions are explicitly synthetic and local-only.
-
-If port 3100 is occupied: `bun run --cwd apps/web dev --port 3200`, then open `http://localhost:3200/design-system`.
+## Visual system and shared primitives
 
 - Semantic CSS tokens: `apps/web/app/tokens.css`, imported once by `globals.css`.
 - Shared native React components: `apps/web/components/ui.tsx`.
-- Interactive reference: `apps/web/app/design-system/`.
-- Visual specification: root `DESIGN.md`; Impeccable extensions: `.impeccable/design.json`.
+- Brand mark: `apps/web/components/brand-mark.tsx`.
+- Behavior contract and target composition: `docs/UI-UX.md`.
 - Backend implementation design: `docs/BACKEND-DESIGN.md` (not the visual specification).
 
 Use shared primitives instead of introducing parallel button/field styles. Connect field hints and errors with `aria-describedby`, use explicit submit button types, and retain written status/provenance labels. Unknown metrics are not zero. Check keyboard focus, reduced motion, and desktop/mobile rendering after visual changes.
 
-For dashboard changes, follow the [Fleet & services target contract](UI-UX.md#fleet-services-dashboard-contract-target) and [staged data/security gates](ROADMAP.md#fleet-services-dashboard-delivery-planned). Root `DESIGN.md` separates implemented tokens/primitives from the target composition; do not treat the reference screenshot as proof of an API capability. Keep `.impeccable/design.json` narrative aligned when updating the shared design rules, and keep synthetic reference states separate from live data. Use the [planned acceptance scenarios](TESTING.md#fleet-services-dashboard-acceptance-planned) when implementing the target.
+For dashboard changes, follow the [Fleet & services target contract](UI-UX.md#fleet-services-dashboard-contract-target) and [staged data/security gates](ROADMAP.md#fleet-services-dashboard-delivery-planned). `docs/UI-UX.md` separates implemented tokens/primitives from the target composition; do not treat the reference screenshot as proof of an API capability. Use the [acceptance scenarios](TESTING.md#fleet-services-dashboard-acceptance-planned) when implementing the target.
 
 ## GitHub Actions, releases and packages
 

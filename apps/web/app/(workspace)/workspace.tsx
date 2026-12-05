@@ -188,7 +188,7 @@ export function Workspace({ children, onSignOut }: { children: ReactNode; onSign
       <WorkspaceShell pathname={pathname} onNavigate={navigate} onInspectHost={inspectHost} onOpenIncident={openIncident} hosts={data.fleet?.hosts ?? noHosts} incidents={data.incidents} openIncidents={data.openIncidents} incidentsStale={!!data.incidentsError} busy={signingOut} onSignOut={onSignOut ? signOut : undefined}>
         <main className="content" id="main-content" tabIndex={-1} ref={main}>
           {children}
-          <footer>OpsPilot starter · No automatic remediation · Read-only diagnostics only</footer>
+          <footer>OpsPilot · No automatic remediation · Read-only diagnostics only</footer>
         </main>
       </WorkspaceShell>
     </WorkspaceContext.Provider>

@@ -1,14 +1,26 @@
 import type {
   AlertCondition,
-  DiagnosticTool,
   Host,
-  HostList,
   HostMetric,
   HostThresholds,
   InvestigationMemoryAttribution,
   ProviderProtocol,
 } from "@opspilot/contracts";
 import { parseEnrollRequest, parseInvestigateRequest, parseMergeMemoryRequest, parseThresholdsUpdate, PRIVACY_CONSENT_REQUIRED } from "@opspilot/contracts";
+import {
+  escapeLike,
+  LIST_MAX_LIMIT,
+  MAX_OBSERVED_SERVICES,
+  parseHostListQuery,
+  parseListQuery,
+  parseResolveIncidentRequest,
+  planInvestigationTools,
+  RESOLUTION_MAX_LENGTH,
+  RESOLUTION_MIN_LENGTH,
+  type DiagnosticPlan,
+  type HostListPage,
+  type HostWithLifecycle,
+} from "@opspilot/contracts/host-lifecycle";
 import { decryptProviderKey, ProviderCredentialError, readProviderMasterKey } from "@opspilot/ai/credentials";
 import { scoreEvidenceRelevance } from "@opspilot/ai/evidence-scoring";
 import {
@@ -20,6 +32,7 @@ import {
   revokeAgent,
   rotateAgentCredential,
   socketClosed,
+  socketHeartbeat,
   socketMessage,
   socketOpened,
   type SocketData,
@@ -53,6 +66,7 @@ import { providerRoutes } from "./providers";
 import { privacyRoutes, PrivacyConsentError, requireAiEgressConsent } from "./privacy";
 import { serviceRoutes } from "./services";
 import { changeRoutes } from "./changes";
+import { hostLifecycleRoutes } from "./host-lifecycle";
 
 const port = Number(process.env.PORT || 3001);
 if (process.env.NODE_ENV === "production" && !process.env.ADMIN_PASSWORD_HASH) {
@@ -70,6 +84,8 @@ type HostRow = Omit<
   last_seen_at: Date | null;
   created_at: Date;
   sampled_at: Date | null;
+  revoked_at: Date | null;
+  last_rotated_at: Date | null;
 };
 
 type HostMetricRow = Omit<HostMetric, "sampled_at"> & { sampled_at: Date };
@@ -167,7 +183,7 @@ async function router(req: Request, remote?: RemoteInfo): Promise<Response> {
       return invalid("Invalid credentials", 401);
     }
     const session = createSession();
-    await storeSession(session, req);
+    await storeSession(session, req, remote);
     await audit("admin.login", null);
     const headers = new Headers({
       "Cache-Control": "no-store",
@@ -204,6 +220,8 @@ async function router(req: Request, remote?: RemoteInfo): Promise<Response> {
   if (changeResponse) return changeResponse;
   const privacyResponse = await privacyRoutes(req, path, method, db);
   if (privacyResponse) return privacyResponse;
+  const hostLifecycleResponse = await hostLifecycleRoutes(req, path, method);
+  if (hostLifecycleResponse) return hostLifecycleResponse;
 
 
   if (path === "/api/auth/me" && method === "GET") {
@@ -284,22 +302,34 @@ async function router(req: Request, remote?: RemoteInfo): Promise<Response> {
   }
 
   if (path === "/api/hosts" && method === "GET") {
-    const limit = 100;
-    const [fleet, rows] = await Promise.all([
+    const query = parseHostListQuery(new URL(req.url).searchParams);
+    if (!query) {
+      return apiError(`limit must be an integer between 1 and ${LIST_MAX_LIMIT}, offset a non-negative integer, q at most 100 characters`, "invalid_request");
+    }
+    const { limit, offset, q } = query;
+    const like = q === null ? null : `%${escapeLike(q)}%`;
+    const [countRows, fleet, rows] = await Promise.all([
+      db<{ count: string }[]>`SELECT COUNT(*)::text AS count FROM agents WHERE (${like}::text IS NULL OR hostname ILIKE ${like} ESCAPE '\\')`,
       db<{ id: string }[]>`SELECT id FROM agents`,
-      db<HostRow[]>`SELECT a.id,a.hostname,a.version,a.protocol_version,a.capabilities,a.last_seen_at,a.created_at, m.cpu_percent,m.memory_percent,m.disk_percent, m.sampled_at
-        FROM agents a LEFT JOIN LATERAL (SELECT cpu_percent,memory_percent,disk_percent,sampled_at FROM metric_samples WHERE agent_id=a.id ORDER BY sampled_at DESC LIMIT 1) m ON true ORDER BY a.created_at DESC,a.id LIMIT ${limit}`,
+      db<HostRow[]>`SELECT a.id,a.hostname,a.version,a.protocol_version,a.capabilities,a.last_seen_at,a.created_at,a.revoked_at,a.last_rotated_at, m.cpu_percent,m.memory_percent,m.disk_percent, m.sampled_at
+        FROM agents a LEFT JOIN LATERAL (SELECT cpu_percent,memory_percent,disk_percent,sampled_at FROM metric_samples WHERE agent_id=a.id ORDER BY sampled_at DESC LIMIT 1) m ON true
+        WHERE (${like}::text IS NULL OR a.hostname ILIKE ${like} ESCAPE '\\')
+        ORDER BY a.created_at DESC,a.id LIMIT ${limit} OFFSET ${offset}`,
     ]);
-    const hosts: Host[] = rows.map((row) => ({
+    const hosts: HostWithLifecycle[] = rows.map((row) => ({
       ...row,
       status: agentOnline(row.id) ? "online" : "offline",
       last_seen_at: row.last_seen_at?.toISOString() ?? null,
       created_at: row.created_at.toISOString(),
       sampled_at: row.sampled_at?.toISOString() ?? null,
+      revoked_at: row.revoked_at?.toISOString() ?? null,
+      last_rotated_at: row.last_rotated_at?.toISOString() ?? null,
     }));
-    const result: HostList = {
+    const total = Number(countRows[0]?.count ?? 0);
+    // Backwards-compatible HostList fields; offset/has_more/lifecycle timestamps are additive.
+    const result: HostListPage = {
       hosts,
-      total: fleet.length,
+      total,
       online: fleet.reduce(
         (count, host) => count + Number(agentOnline(host.id)),
         0,
@@ -308,6 +338,8 @@ async function router(req: Request, remote?: RemoteInfo): Promise<Response> {
       observed_at: new Date().toISOString(),
       stale_after_seconds: 60,
       thresholds: hostThresholds(),
+      offset,
+      has_more: offset + rows.length < total,
     };
     return j(result);
   }
@@ -416,13 +448,17 @@ async function router(req: Request, remote?: RemoteInfo): Promise<Response> {
           cooldown_until: Date | null;
           updated_at: Date;
         })[]>`SELECT agent_id,metric,state,consecutive,cooldown_until,incident_id,updated_at FROM alert_conditions WHERE agent_id=${hostId} ORDER BY metric`;
-      const payload: { thresholds: HostThresholds; conditions: AlertCondition[] } = {
+      const override =
+        await db<{ agent_id: string }[]>`SELECT agent_id FROM alert_thresholds WHERE agent_id=${hostId}`;
+      const payload = {
         thresholds,
         conditions: conditions.map((row) => ({
           ...row,
           cooldown_until: row.cooldown_until?.toISOString() ?? null,
           updated_at: row.updated_at.toISOString(),
         })),
+        defaults: hostThresholds(),
+        overridden: override.length > 0,
       };
       return j(payload);
     }
@@ -460,8 +496,13 @@ async function router(req: Request, remote?: RemoteInfo): Promise<Response> {
   }
 
   if (path === "/api/incidents" && method === "GET") {
+    const page = parseListQuery(new URL(req.url).searchParams);
+    if (!page) {
+      return apiError(`limit must be an integer between 1 and ${LIST_MAX_LIMIT} and offset a non-negative integer`, "invalid_request");
+    }
+    // Backwards-compatible array response, now with bounded pagination.
     return j(
-      await db`SELECT i.*,a.hostname FROM incidents i JOIN agents a ON a.id=i.agent_id ORDER BY i.created_at DESC LIMIT 100`,
+      await db`SELECT i.*,a.hostname FROM incidents i JOIN agents a ON a.id=i.agent_id ORDER BY i.created_at DESC LIMIT ${page.limit} OFFSET ${page.offset}`,
     );
   }
 
@@ -624,15 +665,12 @@ async function router(req: Request, remote?: RemoteInfo): Promise<Response> {
     if (active) {
       return j({ id: active.id, status: active.status, deduplicated: true, liveAgent: agentOnline(agentId) }, 202);
     }
-    const tools: Array<[DiagnosticTool, string?]> =
-      rows[0].category === "disk"
-        ? [["disk_usage"]]
-        : [
-            ["disk_usage"],
-            ["listening_ports"],
-            ["service_status", "nginx"],
-            ["docker_status"],
-          ];
+    // Plan diagnostics from the host's observed services instead of guessing a hardcoded
+    // unit: systemd units come from host_services, docker_status only when a docker
+    // workload was observed, and no service probe at all when nothing is known.
+    const observedServices =
+      await db<{ name: string; runtime: string }[]>`SELECT DISTINCT name,runtime FROM host_services WHERE agent_id=${agentId} ORDER BY runtime,name LIMIT ${MAX_OBSERVED_SERVICES}`;
+    const tools: DiagnosticPlan = planInvestigationTools(rows[0].category, observedServices);
     if (agentOnline(agentId)) {
       await Promise.allSettled(
         tools.map(([tool, service]) =>
@@ -688,15 +726,16 @@ async function router(req: Request, remote?: RemoteInfo): Promise<Response> {
     if (!urlUUID(match[1])) {
       return invalid("Invalid incident id");
     }
-    const data = await body(req);
-    const resolution = String(data.resolution || "").trim();
-    if (resolution.length < 8 || resolution.length > 3000) {
-      return invalid("Resolution must be 8-3000 characters");
+    // Strict contract parsing: rejects non-boolean embeddingConsent and unknown
+    // keys server-side, so consent can never arrive by accident or be coerced.
+    const parsed = parseResolveIncidentRequest(await body(req));
+    if (!parsed) {
+      return apiError(
+        `resolution must be a trimmed ${RESOLUTION_MIN_LENGTH}-${RESOLUTION_MAX_LENGTH} character string; embeddingConsent must be a boolean when present; unknown keys are not allowed`,
+        "invalid_request",
+      );
     }
-    // Embeddings are strictly opt-in: only a human-confirmed resolution may be
-    // embedded, and only when the operator explicitly consented for this memory
-    // (embeddingConsent === true; every other value defaults to false).
-    const embeddingConsent = data.embeddingConsent === true;
+    const { resolution, embeddingConsent } = parsed;
     // Resolve + memory dedup in one transaction: a repeat root cause merges into the
     // existing canonical memory (occurrence_count grows) with full source provenance.
     const result = await db.begin(async (tx) => {
@@ -820,6 +859,8 @@ const server = Bun.serve<SocketData>({
   },
   websocket: {
     maxPayloadLength: 64 * 1024,
+    // Periodic protocol-level pings keep idle agent sockets alive through proxies.
+    sendPings: true,
     open(ws) {
       socketOpened(ws);
     },
@@ -827,6 +868,12 @@ const server = Bun.serve<SocketData>({
       void socketMessage(ws, msg).catch((e) =>
         console.error("WS message failed", e),
       );
+    },
+    ping(ws) {
+      socketHeartbeat(ws);
+    },
+    pong(ws) {
+      socketHeartbeat(ws);
     },
     close(ws) {
       socketClosed(ws);
@@ -841,3 +888,20 @@ const httpsInstaller =
     : null;
 
 console.log(`OpsPilot Hub listening on http://localhost:${server.port}`);
+
+// Graceful shutdown: stop accepting connections, close the DB pool, then exit.
+let shuttingDown = false;
+async function shutdown(signal: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`OpsPilot Hub received ${signal}; shutting down`);
+  server.stop();
+  try {
+    await db.close();
+  } catch {
+    // Pool already closed; nothing to release.
+  }
+  process.exit(0);
+}
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("SIGINT", () => void shutdown("SIGINT"));

@@ -239,7 +239,7 @@ These scenarios gate the [target screen](UI-UX.md#fleet-services-dashboard-contr
 | SSRF attempts and hostile check responses | Reject prohibited schemes/credentials/addresses, DNS rebinding, redirects and unapproved private ranges; preserve TLS validation, enforce time/output/concurrency bounds and omit secrets/body content from persisted output. |
 | New inventory collector or agent wire fields | Positive collection and negative local-allowlist/permission/unsupported-tool cases; contracts/Go interoperability tests reject malformed payloads without generic shell execution. |
 
-Capture browser evidence for the real surface and separate backend/security/interoperability results. Do not mark roadmap gates complete from this checklist, the reference image or `/design-system` alone.
+Capture browser evidence for the real surface and separate backend/security/interoperability results. Do not mark roadmap gates complete from this checklist or the reference image alone.
 
 ## Incident benchmark fixture list (future)
 
@@ -265,7 +265,7 @@ Capture per fixture: expected cause, required evidence, allowed checks, unallowe
 - Installed workspace dependencies with Bun 1.4.2 (`bun.lock`) and downloaded the Go WebSocket dependency via `go mod tidy` (`agent/go.sum`).
 - `bun test`: 3 passed, 0 failed; `bun run typecheck`: Hub, Worker, and Web all passed; `bun run --cwd apps/web build`: Next.js 16.4.6 production build passed (`/` and `/design-system` prerendered).
 - Impeccable mechanical detector over the changed Web sources returned no findings.
-- Ran the Next.js development server and exercised `/design-system` in Chromium at 1440px and 390px: form errors and focus recovery, valid local preview, loading/finish/reset, slider keyboard bounds, unknown metrics, and evidence disclosure; observed no catalog API requests or horizontal overflow, verified visible keyboard focus and reduced-motion handling, and measured sampled default text contrast ratios of at least 8.22:1.
+- Ran the Next.js development server and exercised `/design-system` in Chromium at 1440px and 390px: form errors and focus recovery, valid local preview, loading/finish/reset, slider keyboard bounds, unknown metrics, and evidence disclosure; observed no catalog API requests or horizontal overflow, verified visible keyboard focus and reduced-motion handling, and measured sampled default text contrast ratios of at least 8.22:1. (Historical note: the `/design-system` catalog exercised here, and the packaged `/design-system` smoke in the 2026-11-18 entry above, was later removed; visual tokens and primitives live in `apps/web/app/tokens.css` and `apps/web/components/ui.tsx`.)
 - Exercised the migrated login/dashboard UI using temporary synthetic browser API responses (failed login, queued-investigation display, resolution, memory search); UI-only checks, not live integration evidence.
 - Still unverified in that pass: PostgreSQL initialization, live Hub/authentication, Linux agent enrollment and WSS, Docker image builds, Linux AMD64/ARM64 binaries, and external AI providers.
 

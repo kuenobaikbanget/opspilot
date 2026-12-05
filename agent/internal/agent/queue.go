@@ -209,6 +209,11 @@ func flushQueue(conn *safeConn, q *diskQueue) bool {
 	sent := 0
 	for _, t := range entries {
 		// Re-stamp at send time: the Hub bounds timestamp age, and queued samples keep order.
+		// The original collection time is preserved in sampledAt so the Hub can chart the
+		// sample at its true collection time (bounded to 24h) instead of the flush time.
+		if t.SampledAt == "" {
+			t.SampledAt = t.Timestamp
+		}
 		t.Timestamp = time.Now().UTC().Format(time.RFC3339)
 		if err := conn.send(t); err != nil {
 			log.Printf("queued telemetry send failed: %v", err)

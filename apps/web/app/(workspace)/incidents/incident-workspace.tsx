@@ -5,7 +5,7 @@ import { AsciiLoading } from "../../../components/ascii-card-reveal";
 import { IncidentTimeline } from "../../../components/incident-timeline";
 import { Badge, Button, Field, Input, Notice, Panel, Select, Textarea } from "../../../components/ui";
 import { WorkspaceIcon } from "../../../components/workspace-shell";
-import { api, ApiError, getIncidentDetail, type IncidentDetailResponse, type IncidentEvidence, type InvestigationUsage } from "../../../lib/api";
+import { api, ApiError, getIncidentDetail, resolveIncident, type IncidentDetailResponse, type IncidentEvidence, type InvestigationUsage } from "../../../lib/api";
 import { percent, resources } from "../../../lib/host-pressure";
 import { useWorkspace, type Incident } from "../workspace";
 import { WorkspaceHeader } from "../workspace-header";
@@ -70,6 +70,21 @@ const SIGNAL_LABELS: Record<string, string> = {
   source_priority: "priority source",
 };
 
+/** Opt-in consent checkbox; unchecked by default and only `true` when explicitly checked. */
+export function EmbeddingConsentCheckbox({ id, checked, onChange }: { id: string; checked: boolean; onChange: (checked: boolean) => void }) {
+  return (
+    <label className="embedding-consent" htmlFor={id}>
+      <input id={id} type="checkbox" checked={checked} onChange={e => onChange(e.target.checked)} />
+      <span>Allow vector embedding of this redacted resolution for hybrid memory search</span>
+    </label>
+  );
+}
+
+/** Builds the resolve request body; embedding consent is strictly opt-in (`true` only). */
+export function buildResolvePayload(resolution: string, embeddingConsent: boolean): { resolution: string; embeddingConsent: boolean } {
+  return { resolution, embeddingConsent: embeddingConsent === true };
+}
+
 export function IncidentWorkspace({ drift = false }: { drift?: boolean }) {
   const { fleet, fleetError, incidents, incidentsError, openIncidents, refresh, selection, consumeSelection } = useWorkspace();
   const { providers, encryptionConfigured, loading: providersLoading, error: providersError, refresh: refreshProviders } = useProviders();
@@ -86,6 +101,7 @@ export function IncidentWorkspace({ drift = false }: { drift?: boolean }) {
   const [title, setTitle] = useState("Manual service investigation");
   const [hostId, setHostId] = useState("");
   const [resolution, setResolution] = useState("");
+  const [embeddingConsent, setEmbeddingConsent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [evidenceSort, setEvidenceSort] = useState<EvidenceSort | null>(null);
@@ -152,6 +168,7 @@ export function IncidentWorkspace({ drift = false }: { drift?: boolean }) {
     setDetailError("");
     setSelected(id);
     setResolution("");
+    setEmbeddingConsent(false);
     scrollDetailOnMobile();
   }, [selected, scrollDetailOnMobile]);
 
@@ -396,10 +413,12 @@ export function IncidentWorkspace({ drift = false }: { drift?: boolean }) {
                 );
               })}
               {detail.incident.status === "open" ? (
-                <form className="resolution-form" onSubmit={e => { e.preventDefault(); void act(() => api(`/incidents/${detail.incident.id}/resolve`, "POST", { resolution })); }}>
+                <form className="resolution-form" onSubmit={e => { e.preventDefault(); void act(() => resolveIncident(detail.incident.id, buildResolvePayload(resolution, embeddingConsent))); }}>
                   <h3>Human-Confirmed Resolution</h3>
                   <p className="muted small">Only an operator-entered resolution is treated as confirmed; it is saved to incident memory.</p>
                   <Field id="incident-resolution" label="Confirmed resolution" hint="Describe what actually fixed this incident. Minimum 8 characters." required><Textarea id="incident-resolution" value={resolution} onChange={e => setResolution(e.target.value)} aria-describedby="incident-resolution-hint" rows={3} required minLength={8} /></Field>
+                  <EmbeddingConsentCheckbox id="incident-embedding-consent" checked={embeddingConsent} onChange={setEmbeddingConsent} />
+                  <p className="tiny muted" id="incident-embedding-consent-hint">Unchecked by default. When checked, the redacted resolution may be embedded for hybrid (vector + full-text) memory search; otherwise it is stored for full-text retrieval only.</p>
                   <Button type="submit" loading={busy} disabled={resolution.trim().length < 8}>Mark resolved</Button>
                 </form>
               ) : <Notice tone="success"><strong>Human-confirmed resolution</strong><p>{detail.incident.resolution}</p></Notice>}

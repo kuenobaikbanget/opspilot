@@ -137,11 +137,9 @@ The [Fleet & services dashboard plan](ROADMAP.md#fleet-services-dashboard-delive
 opspilot/
 ├── README.md
 ├── AGENTS.md                    # Coding-agent rules and invariants
-├── DESIGN.md                    # Implemented visual system; not backend design
 ├── package.json                 # Bun workspaces + developer scripts
 ├── bun.lock                     # Reproducible TS workspace dependencies
 ├── .gitattributes               # LF text files on Windows and Linux
-├── .impeccable/design.json      # Visual metadata and component previews
 ├── .env.example                 # No real secrets
 ├── compose.yaml                 # Local DB / optional full stack
 ├── apps/
@@ -153,10 +151,6 @@ opspilot/
 │   │   │   ├── globals.css      # Base stylesheet importing tokens and styles/
 │   │   │   ├── tokens.css       # Semantic runtime design tokens
 │   │   │   ├── styles/          # Modular CSS partials
-│   │   │   └── design-system/
-│   │   │       ├── page.tsx     # Public reference route and metadata
-│   │   │       ├── catalog.tsx  # Synthetic interactive component catalog
-│   │   │       └── design-system.module.css
 │   │   ├── components/
 │   │   │   ├── ui.tsx           # Shared native React controls
 │   │   │   ├── brand-mark.tsx   # Inline Horizon Gauge SVG brand mark
@@ -216,7 +210,7 @@ opspilot/
 ### Boundaries and ownership
 
 - `web` accepts a new provider key only in the admin editor and sends it to Hub; it never receives saved keys/envelopes, master keys, agent secrets or direct DB credentials. It requests `/api/*` through Next rewrite and never calls providers directly.
-- The public `/design-system` route uses only synthetic examples and local state, without `/api` requests. Visual changes belong in shared tokens/primitives; root `DESIGN.md` records their contract, while `docs/BACKEND-DESIGN.md` records backend implementation.
+- Visual changes belong in the shared tokens/primitives (`apps/web/app/tokens.css`, `apps/web/components/ui.tsx`); `docs/BACKEND-DESIGN.md` records backend implementation, while `docs/UI-UX.md` records the visual and behavior contract.
 - `hub` performs authentication, rate/size admission, agent identity validation and state mutation; it **does not** directly call the external LLM.
 - `worker` sequentially claims investigations and explicit synthetic provider tests, validates/decrypts their captured connection revision, and uses bounded public DNS-pinned HTTPS. It never has direct reachability to agent WS sessions.
 - `agent` uses fixed tools; no arbitrary command registry or plugin execution in starter.

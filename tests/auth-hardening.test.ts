@@ -141,3 +141,68 @@ test("csrf cookie helpers carry the double-submit token and clear it", () => {
   expect(auth.sessionCookie("abc")).toContain("HttpOnly");
   expect(auth.logoutCookie()).toContain("Max-Age=0");
 });
+
+test("clientIp ignores a spoofed X-Forwarded-For unless a trusted proxy matches", () => {
+  const spoofed = () =>
+    new Request("http://hub/api/auth/login", {
+      headers: { "x-forwarded-for": "198.51.100.42", "x-real-ip": "198.51.100.99" },
+    });
+
+  // No TRUSTED_PROXY_IPS configured: forwarded headers are never trusted.
+  delete process.env.TRUSTED_PROXY_IPS;
+  expect(auth.clientIp(spoofed())).toBeNull();
+
+  // Trusted proxies configured, but the direct peer (rightmost forwarded hop) is not one
+  // of them: the spoofed header must still be ignored.
+  process.env.TRUSTED_PROXY_IPS = "172.16.0.0/12,127.0.0.1";
+  expect(auth.clientIp(spoofed())).toBeNull();
+
+  // With socket info supplied, resolution delegates to resolveClientIp: an untrusted
+  // socket peer wins over the forwarded header.
+  expect(auth.clientIp(spoofed(), { remoteAddress: "203.0.113.5" })).toBe("203.0.113.5");
+  // A trusted socket peer walks X-Forwarded-For right-to-left across trusted hops only.
+  const chained = new Request("http://hub/", {
+    headers: { "x-forwarded-for": "198.51.100.1, 203.0.113.77, 172.18.0.3" },
+  });
+  expect(auth.clientIp(chained, { remoteAddress: "::ffff:172.18.0.2" })).toBe("203.0.113.77");
+  // Without socket info, a trusted rightmost hop unlocks the chain for the nearest
+  // untrusted hop to its left.
+  const viaProxy = new Request("http://hub/", {
+    headers: { "x-forwarded-for": "203.0.113.77, 172.18.0.3" },
+  });
+  expect(auth.clientIp(viaProxy)).toBe("203.0.113.77");
+  // Same request with trusted proxies unconfigured again: header ignored.
+  delete process.env.TRUSTED_PROXY_IPS;
+  expect(auth.clientIp(viaProxy)).toBeNull();
+  expect(auth.clientIp(spoofed(), { remoteAddress: null })).toBeNull();
+});
+
+test("pruneLastSeenTouch evicts idle entries and caps the map at a bounded size", () => {
+  const base = Date.now();
+  auth.lastSeenTouch.clear();
+  try {
+    // 50 entries older than the idle timeout + 20 fresh ones.
+    for (let i = 0; i < 50; i++) {
+      auth.lastSeenTouch.set(`stale-${i}`, base - auth.SESSION_IDLE_TIMEOUT_SECONDS * 1000 - 1_000 - i);
+    }
+    for (let i = 0; i < 20; i++) auth.lastSeenTouch.set(`fresh-${i}`, base - i);
+    expect(auth.lastSeenTouchCount()).toBe(70);
+    auth.pruneLastSeenTouch(base);
+    expect(auth.lastSeenTouchCount()).toBe(20);
+    expect(auth.lastSeenTouch.has("stale-0")).toBe(false);
+    expect(auth.lastSeenTouch.has("fresh-19")).toBe(true);
+
+    // Bounded size: more entries than the cap evicts the oldest first.
+    auth.lastSeenTouch.clear();
+    for (let i = 0; i < auth.LAST_SEEN_TOUCH_MAX_ENTRIES + 500; i++) {
+      auth.lastSeenTouch.set(`k${i}`, base - i);
+    }
+    auth.pruneLastSeenTouch(base);
+    expect(auth.lastSeenTouchCount()).toBe(auth.LAST_SEEN_TOUCH_MAX_ENTRIES);
+    // The oldest entries (smallest timestamps, here the highest indices) are evicted first.
+    expect(auth.lastSeenTouch.has(`k${auth.LAST_SEEN_TOUCH_MAX_ENTRIES + 499}`)).toBe(false);
+    expect(auth.lastSeenTouch.has("k0")).toBe(true);
+  } finally {
+    auth.lastSeenTouch.clear();
+  }
+});
