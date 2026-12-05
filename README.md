@@ -2,7 +2,7 @@
 
 **Independent, self-hosted Linux monitoring and evidence-first AI incident investigation.**
 
-> Stage: **development starter**, NOT production-ready. The repository is functional scaffolding with basic working flows, not a finished observability platform. See [Feature status](#feature-status) and [Security](docs/SECURITY.md).
+> Stage: **pre-release candidate** — Phases 1–4 are implemented, but this is NOT yet production-ready: it is pending an external security audit, remains single-admin/single-Hub, and ships no outbound alert notifications. See [Feature status](#feature-status) and [Security](docs/SECURITY.md).
 
 OpsPilot is a **Bun workspaces monorepo / modular monolith**, with separately deployed components:
 - **Web** — Next.js App Router dashboard, single-admin sign-in.
@@ -35,20 +35,11 @@ Open **http://localhost:3100**. Hub health: **http://localhost:3001/healthz**.
 
 Dependency locks (`bun.lock` and `agent/go.sum`) are committed. **CI — Tests & builds** runs Bun tests, workspace typechecks, the Next.js production build and Linux Go tests for branches and pull requests. Version tags run the same checks before release publication.
 
-### Design system preview — no backend required
+### Visual system
 
-```bash
-bun install --frozen-lockfile
-bun run dev:web
-```
+Visual tokens and shared UI primitives live in `apps/web/app/tokens.css` (imported once by `apps/web/app/globals.css`) and `apps/web/components/ui.tsx`; the live dashboard consumes the same primitives. Backend technical design remains in [docs/BACKEND-DESIGN.md](docs/BACKEND-DESIGN.md).
 
-Open **http://localhost:3100/design-system**. The catalog uses synthetic examples only; it needs no `.env`, PostgreSQL, Hub, admin login, or AI key. It includes semantic tokens, shared components, validation/loading/empty states, and evidence provenance patterns.
-
-If port 3100 is occupied, run `bun run --cwd apps/web dev --port 3200` and open **http://localhost:3200/design-system**.
-
-Visual authority: [Design system](DESIGN.md). Implementation: `apps/web/app/tokens.css` and `apps/web/components/ui.tsx`. The live dashboard consumes the same primitives. Backend technical design remains in [docs/BACKEND-DESIGN.md](docs/BACKEND-DESIGN.md).
-
-Dashboard direction: [Fleet & services contract](docs/UI-UX.md#fleet-services-dashboard-contract-target), based on the supplied reference. Host/service tables and a contextual inspector keep agent connectivity, process state and endpoint reachability distinct. Service inventory and HTTP monitoring are planned, not shipped; see the [delivery gates](docs/ROADMAP.md#fleet-services-dashboard-delivery-planned).
+Dashboard direction: [Fleet & services contract](docs/UI-UX.md#fleet-services-dashboard-contract-target), based on the supplied reference. Host/service tables and a contextual inspector keep agent connectivity, process state and endpoint reachability distinct; see the [delivery gates](docs/ROADMAP.md#fleet-services-dashboard-delivery-planned).
 
 ### Enroll a host
 
@@ -105,28 +96,30 @@ The container agent intentionally has narrower host visibility than a properly p
 
 Pushing a valid version tag such as `v0.1.0-rc.1` on a commit already in `main` runs **Release — Versioned binaries & images**. After CI passes, it builds Linux AMD64/ARM64 agent archives with systemd templates and SHA-256 checksums, publishes four multi-platform images through **Packages — Publish multi-platform GHCR images**, then creates a GitHub Release with generated notes.
 
-Images: `ghcr.io/kuenobaikbanget/opspilot-{hub,worker,web,agent}:<version-without-v>`. Prereleases never update `latest`; stable versions do. Packages start private, and no npm packages or automatic deployments are included. Artifacts are unsigned; the production-hardening and [license](LICENSE) requirements still apply.
+Images: `ghcr.io/kuenobaikbanget/opspilot-{hub,worker,web,agent}:<version-without-v>`. Prereleases never update `latest`; stable versions do. Packages start private, and no npm packages or automatic deployments are included. Release binaries are signed/attested with SHA-256 checksums and an SBOM; the production-hardening and [license](LICENSE) requirements still apply.
 
 See [publishing and package-access setup](docs/DEVELOPMENT.md#github-actions-releases-and-packages) and [using published artifacts](docs/DEPLOYMENT.md#published-release-assets-and-container-images). The workflows must first be merged/pushed; these instructions do not mean a release has already been published.
 
 ## Feature status
 
-| Capability | Starter status | Caveat |
+| Capability | Status | Caveat |
 | --- | --- | --- |
-| Single-admin login | Implemented baseline | Needs rate limiting / deployment hardening |
-| Agent enrollment + WSS | Implemented baseline | Needs credential rotation and revocation UI |
-| CPU / memory / disk / network | Implemented baseline | Linux `/proc` sampling; no TSDB |
-| Threshold incidents | Implemented baseline | 2-sample rule, 15-minute database cooldown |
-| Config drift | Implemented baseline | SHA-256 change detection only, not semantic diffs |
-| Diagnostic tool dispatch | Implemented baseline | 5 allowlisted tools; no arbitrary shell |
-| AI providers BYOK | Implemented baseline | env-based keys; model IDs configurable; live API not tested |
-| Structured diagnoses | Implemented baseline | schema check + evidence ID validation |
-| Incident memory | Implemented baseline | PostgreSQL FTS, not pgvector RAG yet |
-| Incident resolution | Implemented baseline | manual resolution, no auto-remediation |
-| Cross-server RCA / robust reconnect backfill | Planned | not implemented |
-| Metrics retention / downsampling | Planned | must be added before long-term use |
-| Fleet & services dashboard / workload inventory / HTTP checks | Host-only slice implemented; inventory/HTTP checks planned | typed host totals, searchable table, inspector and timestamped CPU history; no workload or endpoint collection |
-| Hardened production release | Not ready | see threat model |
+| Single-admin login | Implemented | Server-side sessions with CSRF protection and rate limiting |
+| Agent enrollment + WSS | Implemented | Includes agent credential revoke/rotate |
+| CPU / memory / disk / network | Implemented | Linux `/proc` sampling; no TSDB |
+| Threshold incidents | Implemented | 2-sample rule, 15-minute database cooldown |
+| Config drift | Implemented | SHA-256 baseline plus semantic diffs with regex-based redaction |
+| Diagnostic tool dispatch | Implemented | Allowlisted read-only tools; no arbitrary shell |
+| AI providers BYOK | Implemented | AES-GCM encrypted provider connections stored in DB; live provider API calls still not covered by automated tests |
+| Structured diagnoses | Implemented | schema check + evidence ID validation |
+| Incident memory | Implemented | Hybrid PostgreSQL FTS + pgvector retrieval (pgvector conditional, measured on eval set) |
+| Incident resolution | Implemented | manual resolution, no auto-remediation |
+| Metrics retention / downsampling | Implemented | raw + aggregate retention with downsampling |
+| Fleet & services dashboard / workload inventory / HTTP checks | Implemented | Workload inventory and independent HTTP endpoint monitoring with named probe location |
+| Releases | Implemented | Signed/attested binaries with SBOM and pinned images |
+| Outbound alert notifications | Planned | not implemented yet |
+| Cross-server RCA | Planned | not implemented |
+| Hardened production release | Pre-release candidate | pending external security audit; single-admin/single-Hub; regex-based redaction is not complete secret detection; see threat model |
 
 ## Repository documents
 
@@ -137,7 +130,7 @@ See [publishing and package-access setup](docs/DEVELOPMENT.md#github-actions-rel
 - [AI design](docs/AI-DESIGN.md) — providers, prompts, safety, evaluation, memory.
 - [Security](docs/SECURITY.md) — trust boundaries and shipping blockers.
 - [UI/UX](docs/UI-UX.md) — implemented screens, brand/logo guidelines, plus the approved Fleet & services target, reference image and behavior contract.
-- [Design system](DESIGN.md) — implemented UI tokens/component APIs and target dashboard composition; interactive primitive catalog at `/design-system`.
+- Visual system — semantic tokens in `apps/web/app/tokens.css` and shared primitives in `apps/web/components/ui.tsx`; target dashboard composition in [UI/UX](docs/UI-UX.md).
 - [Deployment](docs/DEPLOYMENT.md) — binary, Compose, reverse proxy.
 - [Development](docs/DEVELOPMENT.md) — day-to-day workflows and technology references.
 - [Testing](docs/TESTING.md) — tests, incident fixtures, verification history, validation checklist.
