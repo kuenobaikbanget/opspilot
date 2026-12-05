@@ -13,7 +13,10 @@ import {
   MAX_OBSERVED_SERVICES,
   parseHostListQuery,
   parseListQuery,
+  parseResolveIncidentRequest,
   planInvestigationTools,
+  RESOLUTION_MAX_LENGTH,
+  RESOLUTION_MIN_LENGTH,
   type DiagnosticPlan,
   type HostListPage,
   type HostWithLifecycle,
@@ -305,11 +308,11 @@ async function router(req: Request, remote?: RemoteInfo): Promise<Response> {
     const { limit, offset, q } = query;
     const like = q === null ? null : `%${escapeLike(q)}%`;
     const [countRows, fleet, rows] = await Promise.all([
-      db<{ count: string }[]>`SELECT COUNT(*)::text AS count FROM agents WHERE (${like}::text IS NULL OR hostname ILIKE ${like})`,
+      db<{ count: string }[]>`SELECT COUNT(*)::text AS count FROM agents WHERE (${like}::text IS NULL OR hostname ILIKE ${like} ESCAPE '\\')`,
       db<{ id: string }[]>`SELECT id FROM agents`,
       db<HostRow[]>`SELECT a.id,a.hostname,a.version,a.protocol_version,a.capabilities,a.last_seen_at,a.created_at,a.revoked_at,a.last_rotated_at, m.cpu_percent,m.memory_percent,m.disk_percent, m.sampled_at
         FROM agents a LEFT JOIN LATERAL (SELECT cpu_percent,memory_percent,disk_percent,sampled_at FROM metric_samples WHERE agent_id=a.id ORDER BY sampled_at DESC LIMIT 1) m ON true
-        WHERE (${like}::text IS NULL OR a.hostname ILIKE ${like})
+        WHERE (${like}::text IS NULL OR a.hostname ILIKE ${like} ESCAPE '\\')
         ORDER BY a.created_at DESC,a.id LIMIT ${limit} OFFSET ${offset}`,
     ]);
     const hosts: HostWithLifecycle[] = rows.map((row) => ({
@@ -722,15 +725,16 @@ async function router(req: Request, remote?: RemoteInfo): Promise<Response> {
     if (!urlUUID(match[1])) {
       return invalid("Invalid incident id");
     }
-    const data = await body(req);
-    const resolution = String(data.resolution || "").trim();
-    if (resolution.length < 8 || resolution.length > 3000) {
-      return invalid("Resolution must be 8-3000 characters");
+    // Strict contract parsing: rejects non-boolean embeddingConsent and unknown
+    // keys server-side, so consent can never arrive by accident or be coerced.
+    const parsed = parseResolveIncidentRequest(await body(req));
+    if (!parsed) {
+      return apiError(
+        `resolution must be a trimmed ${RESOLUTION_MIN_LENGTH}-${RESOLUTION_MAX_LENGTH} character string; embeddingConsent must be a boolean when present; unknown keys are not allowed`,
+        "invalid_request",
+      );
     }
-    // Embeddings are strictly opt-in: only a human-confirmed resolution may be
-    // embedded, and only when the operator explicitly consented for this memory
-    // (embeddingConsent === true; every other value defaults to false).
-    const embeddingConsent = data.embeddingConsent === true;
+    const { resolution, embeddingConsent } = parsed;
     // Resolve + memory dedup in one transaction: a repeat root cause merges into the
     // existing canonical memory (occurrence_count grows) with full source provenance.
     const result = await db.begin(async (tx) => {
