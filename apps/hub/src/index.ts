@@ -32,6 +32,7 @@ import {
   revokeAgent,
   rotateAgentCredential,
   socketClosed,
+  socketHeartbeat,
   socketMessage,
   socketOpened,
   type SocketData,
@@ -182,7 +183,7 @@ async function router(req: Request, remote?: RemoteInfo): Promise<Response> {
       return invalid("Invalid credentials", 401);
     }
     const session = createSession();
-    await storeSession(session, req);
+    await storeSession(session, req, remote);
     await audit("admin.login", null);
     const headers = new Headers({
       "Cache-Control": "no-store",
@@ -867,6 +868,12 @@ const server = Bun.serve<SocketData>({
       void socketMessage(ws, msg).catch((e) =>
         console.error("WS message failed", e),
       );
+    },
+    ping(ws) {
+      socketHeartbeat(ws);
+    },
+    pong(ws) {
+      socketHeartbeat(ws);
     },
     close(ws) {
       socketClosed(ws);
