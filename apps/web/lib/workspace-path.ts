@@ -1,1 +1,1 @@
-export type WorkspacePath = "/" | "/hosts" | "/services" | "/incidents" | "/drift" | "/memory" | "/providers" | "/connect" | "/new-monitor";
+export type WorkspacePath = "/" | "/hosts" | "/services" | "/incidents" | "/drift" | "/memory" | "/providers" | "/connect" | "/new-monitor" | "/sessions";

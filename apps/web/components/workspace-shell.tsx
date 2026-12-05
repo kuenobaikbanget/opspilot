@@ -82,6 +82,7 @@ export function WorkspaceShell({ pathname, onNavigate, onInspectHost, onOpenInci
               <div className="workspace-account-menu">
                 <ButtonLink href="/drift" variant="ghost" aria-current={pathname === "/drift" ? "page" : undefined} onNavigate={closeAccount}>Configuration drift</ButtonLink>
                 <ButtonLink href="/memory" variant="ghost" aria-current={pathname === "/memory" ? "page" : undefined} onNavigate={closeAccount}>Incident memory</ButtonLink>
+                <ButtonLink href="/sessions" variant="ghost" aria-current={pathname === "/sessions" ? "page" : undefined} onNavigate={closeAccount}>Sessions</ButtonLink>
                 {onSignOut && <Button variant="ghost" disabled={busy} onClick={() => { closeAccount(); onSignOut(); }}>Sign out</Button>}
               </div>
             </details>
