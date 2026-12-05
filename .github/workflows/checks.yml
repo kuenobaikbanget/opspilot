@@ -83,7 +83,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Set up Go from agent/go.mod
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.1
         with:
           go-version-file: agent/go.mod
           cache-dependency-path: agent/go.sum
@@ -92,4 +92,4 @@ jobs:
       - name: Static checks for the Go agent
         run: go vet -mod=readonly ./...
       - name: Dependency vulnerability scan (Go)
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+        run: go run -mod=readonly golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...

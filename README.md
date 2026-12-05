@@ -15,7 +15,7 @@ OpsPilot is a **Bun workspaces monorepo / modular monolith**, with separately de
 
 ## Quickstart — local development
 
-Requirements: Linux recommended, current stable **Bun** supporting `Bun.serve` and `Bun.SQL`, **Go 1.23+**, **Docker + Compose** for PostgreSQL, and optional Node.js 20.9+ if your local Next.js toolchain requires it.
+Requirements: Linux recommended, current stable **Bun** supporting `Bun.serve` and `Bun.SQL`, **Go 1.27.4+**, **Docker + Compose** for PostgreSQL, and optional Node.js 20.9+ if your local Next.js toolchain requires it.
 
 ```bash
 cp .env.example .env

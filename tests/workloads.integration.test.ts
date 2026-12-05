@@ -49,7 +49,8 @@ integration("Go wire, authenticated workload inventory frames and scoped reads i
       const binary = join(scratch, "opspilot-agent");
       const build = Bun.spawnSync(["go", "build", "-mod=readonly", "-o", binary, "./cmd/opspilot-agent"], {
         cwd: join(root, "agent"), timeout: 90_000,
-        env: { PATH: process.env.PATH ?? "", HOME: scratch, CGO_ENABLED: "0", GOTOOLCHAIN: "local",
+        env: { PATH: process.env.PATH ?? "", HOME: scratch, CGO_ENABLED: "0", GOTOOLCHAIN: process.env.GOTOOLCHAIN || "auto",
+          ...(process.env.GOPROXY ? { GOPROXY: process.env.GOPROXY } : {}),
           GOMODCACHE: process.env.GOMODCACHE || join(process.env.HOME ?? scratch, "go/pkg/mod"),
           GOCACHE: process.env.GOCACHE || join(scratch, "go-cache") },
       });
