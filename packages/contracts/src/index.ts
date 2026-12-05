@@ -18,6 +18,8 @@ export const CSRF_COOKIE = "opspilot_csrf";
 export const WS_CLOSE_SUPERSEDED = 4001;
 export const WS_CLOSE_CREDENTIAL_ROTATED = 4002;
 export const WS_CLOSE_AGENT_REVOKED = 4003;
+/** Hub closes sockets that stay unresponsive past the heartbeat window (silent TCP drop). */
+export const WS_CLOSE_LIVENESS_TIMEOUT = 4004;
 
 export type {
   MemoryEmbeddingStatus,
@@ -155,6 +157,13 @@ export type AgentInstallConfig = {
 export type AgentTelemetry = {
   type: "telemetry";
   timestamp: string;
+  /**
+   * Optional original collection time (UTC RFC 3339) for offline-queued samples that
+   * were re-stamped at flush time. Absent on live samples; validated like `timestamp`
+   * but against the 24h queued-sample window and never more than MAX_CLOCK_SKEW_MS
+   * ahead of `timestamp`.
+   */
+  sampledAt?: string;
   cpuPercent: number;
   memoryPercent: number;
   diskPercent: number;
@@ -167,6 +176,11 @@ export type AgentTelemetry = {
 export const MAX_TELEMETRY_AGE_MS = 120_000;
 /** Maximum future clock skew accepted on agent timestamps. */
 export const MAX_CLOCK_SKEW_MS = 5_000;
+/**
+ * Oldest `sampledAt` the Hub accepts on a backfilled (offline-queued) sample: 24 hours,
+ * matching the agent's durable queue max age (`OPSPILOT_QUEUE_MAX_AGE_SECONDS` default).
+ */
+export const MAX_QUEUED_TELEMETRY_AGE_MS = 86_400_000;
 /** Maximum config hash entries carried in one telemetry frame. */
 export const MAX_CONFIG_HASH_ENTRIES = 20;
 
@@ -209,17 +223,27 @@ const TELEMETRY_COUNTERS = ["networkRxBytes", "networkTxBytes", "uptimeSeconds"]
 /**
  * Accepts only the exact telemetry shape: finite percentages in [0, 100] (NaN/Inf rejected),
  * non-negative safe-integer counters, a bounded canonical timestamp and bounded config hashes.
+ * The frame carries exactly the 9 base keys, plus the optional `sampledAt` (10 keys) for
+ * offline-queued samples that were re-stamped at flush time: `sampledAt` must be a canonical
+ * UTC timestamp within `[now - MAX_QUEUED_TELEMETRY_AGE_MS, now + MAX_CLOCK_SKEW_MS]` and no
+ * more than `MAX_CLOCK_SKEW_MS` ahead of `timestamp`. Invalid or out-of-bounds values reject
+ * the whole frame.
  */
 export function parseTelemetry(value: unknown, now = Date.now()): AgentTelemetry | null {
+  if (!requestObject(value) || value.type !== "telemetry") return null;
+  const hasSampledAt = Object.hasOwn(value, "sampledAt");
   if (
-    !requestObject(value) ||
-    value.type !== "telemetry" ||
-    Object.keys(value).length !== TELEMETRY_KEYS.length ||
+    Object.keys(value).length !== TELEMETRY_KEYS.length + (hasSampledAt ? 1 : 0) ||
     !TELEMETRY_KEYS.every((key) => Object.hasOwn(value, key))
   ) {
     return null;
   }
-  if (parseAgentTimestamp(value.timestamp, now) === null) return null;
+  const timestampMs = parseAgentTimestamp(value.timestamp, now);
+  if (timestampMs === null) return null;
+  if (hasSampledAt) {
+    const sampledAtMs = parseAgentTimestamp(value.sampledAt, now, MAX_QUEUED_TELEMETRY_AGE_MS);
+    if (sampledAtMs === null || sampledAtMs > timestampMs + MAX_CLOCK_SKEW_MS) return null;
+  }
   for (const key of ["cpuPercent", "memoryPercent", "diskPercent"] as const) {
     if (!finitePercent(value[key])) return null;
   }

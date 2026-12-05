@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -371,7 +372,7 @@ func TestRunConnectionWaitsForHelloAckBeforeConfigSnapshot(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			runConnection(ws, cfg, newCPUSampler(cfg.ProcRoot), nil, nil)
+			runConnection(context.Background(), ws, cfg, newCPUSampler(cfg.ProcRoot), nil, nil)
 		}()
 		defer func() {
 			ws.Close()

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { AI_PROVIDER_PRESETS, PROTOCOL_VERSION, finitePercent, isProviderProtocol, negotiateCapabilities, parseAgentCapabilities, parseAgentHello, parseAgentTimestamp, parseCreateAiProviderRequest, parseEnrollRequest, parseInvestigateRequest, parseTelemetry, parseThresholdsUpdate, parseUpdateAiProviderRequest, safeTool } from "../packages/contracts/src/index";
+import { AI_PROVIDER_PRESETS, MAX_CLOCK_SKEW_MS, MAX_QUEUED_TELEMETRY_AGE_MS, MAX_TELEMETRY_AGE_MS, PROTOCOL_VERSION, finitePercent, isProviderProtocol, negotiateCapabilities, parseAgentCapabilities, parseAgentHello, parseAgentTimestamp, parseCreateAiProviderRequest, parseEnrollRequest, parseInvestigateRequest, parseTelemetry, parseThresholdsUpdate, parseUpdateAiProviderRequest, safeTool } from "../packages/contracts/src/index";
 import { redact } from "../packages/ai/src/index";
 
 test("only supported read-only diagnostics", () => {
@@ -143,6 +143,57 @@ test("agent timestamps are canonical UTC and bounded", () => {
   expect(parseAgentTimestamp("2026-13-01T00:00:00Z", now)).toBeNull();
   expect(parseAgentTimestamp("2026-11-26T00:00:00+01:00", now)).toBeNull();
   expect(parseAgentTimestamp(123, now)).toBeNull();
+});
+
+test("queued-sample bounds: telemetry age stays 120s, sampledAt window is 24h", () => {
+  expect(MAX_TELEMETRY_AGE_MS).toBe(120_000);
+  expect(MAX_QUEUED_TELEMETRY_AGE_MS).toBe(86_400_000);
+  expect(MAX_CLOCK_SKEW_MS).toBe(5_000);
+  const now = Date.now();
+  // sampledAt is validated against the 24h window, not the 120s live window.
+  expect(parseAgentTimestamp(new Date(now - 23 * 3_600_000).toISOString(), now, MAX_QUEUED_TELEMETRY_AGE_MS)).toBe(now - 23 * 3_600_000);
+  expect(parseAgentTimestamp(new Date(now - 25 * 3_600_000).toISOString(), now, MAX_QUEUED_TELEMETRY_AGE_MS)).toBeNull();
+  expect(parseAgentTimestamp(new Date(now + 6_000).toISOString(), now, MAX_QUEUED_TELEMETRY_AGE_MS)).toBeNull();
+});
+
+test("telemetry accepts optional sampledAt on backfilled queued samples", () => {
+  const now = Date.now();
+  const base = validTelemetry(now);
+  // sampledAt 2h old with a fresh re-stamped timestamp is a valid backfill frame (10 keys).
+  const backfilled = { ...base, sampledAt: new Date(now - 2 * 3_600_000).toISOString() };
+  expect(parseTelemetry(backfilled, now)).toEqual(backfilled);
+  // sampledAt equal to timestamp, and up to MAX_CLOCK_SKEW_MS ahead of it, are accepted.
+  const same = { ...base, sampledAt: base.timestamp };
+  expect(parseTelemetry(same, now)).toEqual(same);
+  const skewed = { ...base, sampledAt: new Date(now + MAX_CLOCK_SKEW_MS).toISOString() };
+  expect(parseTelemetry(skewed, now)).toEqual(skewed);
+  // 24h-old sampledAt is the boundary; exactly at the edge is accepted.
+  const edge = { ...base, sampledAt: new Date(now - MAX_QUEUED_TELEMETRY_AGE_MS).toISOString() };
+  expect(parseTelemetry(edge, now)).toEqual(edge);
+});
+
+test("telemetry rejects malformed, too-old, future or skewed sampledAt and wrong key counts", () => {
+  const now = Date.now();
+  const base = validTelemetry(now);
+  for (const bad of [
+    { ...base, sampledAt: "not-a-time" },
+    { ...base, sampledAt: "2026-02-30T00:00:00Z" },
+    { ...base, sampledAt: 123 },
+    { ...base, sampledAt: null },
+    { ...base, sampledAt: new Date(now - MAX_QUEUED_TELEMETRY_AGE_MS - 1_000).toISOString() }, // >24h old
+    { ...base, sampledAt: new Date(now + MAX_CLOCK_SKEW_MS + 1_000).toISOString() }, // future beyond skew
+    { ...base, sampledAt: new Date(now + MAX_CLOCK_SKEW_MS + 1).toISOString(), timestamp: new Date(now - 60_000).toISOString() }, // >5s ahead of timestamp
+    { ...base, sampledAt: new Date(now - 3_600_000).toISOString(), extra: true }, // 11 keys
+    { ...base, sampledAt: new Date(now - 3_600_000).toISOString(), timestamp: new Date(now - 121_000).toISOString() }, // stale timestamp still rejected
+  ]) {
+    expect(parseTelemetry(bad, now)).toBeNull();
+  }
+  // sampledAt present but a base key missing still rejects (10 keys required when sampledAt present).
+  const missing = { ...base, sampledAt: new Date(now - 60_000).toISOString() } as Record<string, unknown>;
+  delete missing.uptimeSeconds;
+  expect(parseTelemetry(missing, now)).toBeNull();
+  // Two extra keys reject.
+  expect(parseTelemetry({ ...base, sampledAt: new Date(now - 60_000).toISOString(), other: 1 }, now)).toBeNull();
 });
 
 test("hello requires supported protocol version and filters capabilities to the known set", () => {
