@@ -279,6 +279,16 @@ export function socketClosed(ws: ServerWebSocket<SocketData>) {
   }
 }
 
+/**
+ * Records WebSocket control-frame activity (`ping`/`pong` callbacks) as socket liveness,
+ * so agents whose telemetry interval exceeds the stale window are not swept while their
+ * connection is still exchanging heartbeats. Only the currently registered socket counts:
+ * heartbeats arriving on a superseded or stale connection are ignored.
+ */
+export function socketHeartbeat(ws: ServerWebSocket<SocketData>): void {
+  if (connections.get(ws.data.agentId) === ws) touchSocket(ws.data.agentId);
+}
+
 /** Processes bounded telemetry, systemd status, workload inventory, and diagnostic results from an agent WebSocket. */
 export async function socketMessage(
   ws: ServerWebSocket<SocketData>,

@@ -202,3 +202,44 @@ test("hub liveness: silent sockets are swept with 4004, idle-but-fresh ones only
   agents.touchSocket("00000000-0000-4000-8000-0000000000d4", now - agents.WS_HEARTBEAT_STALE_MS - 1);
   expect(agents.sweepStaleSockets(now)).toEqual([]);
 });
+
+test("hub liveness: socketHeartbeat (ping/pong) keeps the active socket alive past WS_HEARTBEAT_STALE_MS, superseded sockets are ignored", async () => {
+  const agents = await hubAgents();
+  const now = Date.now();
+  const closed: [string, number, string][] = [];
+  const pings: string[] = [];
+  const mkWs = (agentId: string) => ({
+    data: { agentId, sessionId: "s" },
+    close(code: number, reason: string) { closed.push([agentId, code, reason]); },
+    ping() { pings.push(agentId); },
+    send() {},
+  }) as never;
+  const hbId = "00000000-0000-4000-8000-000000000aa1"; // stays alive via pong heartbeats
+  const goneId = "00000000-0000-4000-8000-000000000bb2"; // superseded socket's heartbeats must not count
+  const active = mkWs(hbId);
+  const superseded = mkWs(goneId);
+  agents.socketOpened(active);
+  agents.socketOpened(superseded);
+  agents.socketOpened(mkWs(goneId)); // new session supersedes the old socket for goneId
+  // Last real inbound traffic for both agents was 60s ago: idle past one interval, inside the stale window.
+  agents.touchSocket(hbId, now - 60_000);
+  agents.touchSocket(goneId, now - 60_000);
+  expect(agents.sweepStaleSockets(now)).toEqual([]); // both only pinged, none closed yet
+  pings.length = 0;
+  closed.length = 0;
+  // A pong control frame arrives on the active socket: liveness is refreshed to real now.
+  agents.socketHeartbeat(active);
+  // A pong arrives on the superseded socket: ignored, connections.get(goneId) !== superseded.
+  agents.socketHeartbeat(superseded);
+  // 91s after the last real traffic: without the heartbeat hbId would be swept; the pong kept it alive.
+  const sweepAt = now - 60_000 + agents.WS_HEARTBEAT_STALE_MS + 1_000;
+  const swept = agents.sweepStaleSockets(sweepAt);
+  expect(swept).not.toContain(hbId);
+  expect(swept).toContain(goneId); // superseded pong was ignored, so it is still swept
+  expect(closed).toEqual([[goneId, WS_CLOSE_LIVENESS_TIMEOUT, "heartbeat timeout"]]);
+  expect(closed[0][1]).toBe(4004);
+  expect(pings).toEqual([hbId]); // alive but idle past one interval: pinged, never closed
+  // A heartbeat from an unregistered socket is ignored and never closed by the sweep.
+  agents.socketHeartbeat(mkWs("00000000-0000-4000-8000-000000000cc3"));
+  expect(agents.sweepStaleSockets(sweepAt + agents.WS_HEARTBEAT_STALE_MS)).not.toContain("00000000-0000-4000-8000-000000000cc3");
+});
