@@ -133,7 +133,7 @@ curl -X POST http://localhost:3001/api/agents/enroll \
 
 **Enrollment:** `POST /api/agents/enroll` requires short-lived one-use token, browser `Origin` disallowed. Body is `{token,hostname,version,protocolVersion?,capabilities?}`; `protocolVersion` must be an integer 1..2 (default 1) and `capabilities` a deduplicated subset of `telemetry`, `systemd_status`, `diagnostics`, `config_diffs` — unknown names reject the whole request with 400. Returns `agentId`, `agentSecret` (random secret stored only as hash in DB).
 
-`opspilot-agent enroll` is a finite local command using the same `{token,hostname,version,protocolVersion,capabilities}` / `{agentId,agentSecret}` contract, not a new HTTP operation. It requires an HTTPS origin, refuses redirects, validates returned credentials and atomically saves a 0600 identity. A valid existing identity avoids enrollment; a corrupt identity fails unchanged. No arguments retains the reconnecting monitor and local HTTP development compatibility. The running agent buffers telemetry durably in a bounded on-disk queue (`OPSPILOT_QUEUE_PATH`, default beside the identity file; caps `OPSPILOT_QUEUE_MAX_ENTRIES` default 2000 and `OPSPILOT_QUEUE_MAX_AGE_SECONDS` default 86400) and flushes it in order on reconnect.
+`opspilot-agent enroll` is a finite local command using the same `{token,hostname,version,protocolVersion,capabilities}` / `{agentId,agentSecret}` contract, not a new HTTP operation. It requires an HTTPS origin, refuses redirects, validates returned credentials and atomically saves a 0600 identity. A valid existing identity avoids enrollment; a corrupt identity fails unchanged. No arguments retains the reconnecting monitor and local HTTP development compatibility. The running agent buffers telemetry durably in a bounded on-disk queue (`OPSPILOT_QUEUE_PATH`, default beside the identity file; caps `OPSPILOT_QUEUE_MAX_ENTRIES` default 2000 and `OPSPILOT_QUEUE_MAX_AGE_SECONDS` default 86400) and flushes it in order on reconnect, re-stamping each frame's `timestamp` at send time while preserving the original collection time in `sampledAt` (see the telemetry section).
 
 **WebSocket handshake:** `GET /api/agents/connect` with headers:
 
@@ -171,6 +171,23 @@ Agents treat a missing ack (older Hub) as "all advertised capabilities supported
 }
 
 The Hub accepts only this exact shape (`parseTelemetry` in `packages/contracts`): `timestamp` must be canonical UTC RFC 3339 (`Z`, optional 1-3 digit fraction) at most 120 seconds old and 5 seconds ahead of Hub time; `cpuPercent`/`memoryPercent`/`diskPercent` must be finite numbers in [0, 100] (NaN/Inf rejected); `networkRxBytes`/`networkTxBytes`/`uptimeSeconds` must be non-negative safe integers; `configHashes` is an object of at most 20 entries mapping absolute paths (≤256 chars) to 64 lowercase hex characters. Any extra or missing key, or an out-of-bounds value, drops the whole frame silently. Queued agent samples are re-stamped at send time so reconnect flushes stay within the window.
+
+An offline-queued sample that was re-stamped at flush time additionally carries `sampledAt`, the original collection time:
+
+```json
+{"type":"telemetry","timestamp":"2026-11-15T07:10:00Z","sampledAt":"2026-11-15T06:40:00Z", "cpuPercent":17.2, ...}
+```
+
+The frame carries exactly the 9 base keys, plus `sampledAt` only as an optional 10th key. `sampledAt` (when present) must be canonical UTC RFC 3339 at most 24 hours old (`MAX_QUEUED_TELEMETRY_AGE_MS`, matching the agent queue max age `OPSPILOT_QUEUE_MAX_AGE_SECONDS`), at most 5 seconds ahead of Hub time, and no more than 5 seconds ahead of `timestamp` (`sampledAtMs <= timestampMs + MAX_CLOCK_SKEW_MS`); malformed, future or >24h-old values drop the whole frame silently. At flush time the agent sets `timestamp` to the send time and `sampledAt` to the original collection time, so reconnect flushes stay within the 120 s window while retaining their true collection time. The Hub persists each sample into `metric_samples` at `sampledAt ?? timestamp`, so backfilled samples chart at their actual collection time instead of clustering at `NOW()`. Live threshold evaluation (`checkThresholds`) runs only for fresh samples (`now - sampledAt <= MAX_TELEMETRY_AGE_MS`, 120 s), so draining hours of queued samples on reconnect is persisted but never opens live incidents; config-hash drift checks still run for every sample.
+
+### WebSocket liveness and agent reconnect behavior
+
+Both sides run WebSocket ping/pong heartbeats so a silently partitioned TCP connection is detected instead of hanging forever:
+
+- The agent sets a 60 s read deadline, extends it whenever a ping or pong arrives (`SetPingHandler`/`SetPongHandler`), and sends a ping every 25 s. If no frame arrives within the deadline the read fails and the agent reconnects.
+- The Hub tracks per-socket liveness (`lastSeenMs`, refreshed by every inbound message) and runs an unref'd 30 s heartbeat sweep: sockets idle for at least one interval are pinged, and sockets silent for more than 90 s are closed with close code `4004` (`WS_CLOSE_LIVENESS_TIMEOUT`) so `agents.status`/`agentOnline()` do not stay falsely `online` after a silent drop.
+- On disconnect the agent reconnects with bounded exponential backoff plus jitter: 2 s → 4 s → 8 s → 16 s → 32 s → 60 s cap, reset to 2 s after a successful handshake. If the Hub denies the upgrade with HTTP `401` (revoked or rotated credential), the agent logs that the credential was rejected and waits at least 60 s before retrying.
+- The agent shuts down gracefully on SIGINT/SIGTERM: the sampler, ping and connection loops stop, the WebSocket is closed cleanly and no reconnect is attempted.
 
 
 ### Agent → Hub systemd status v1

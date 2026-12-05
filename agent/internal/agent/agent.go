@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"os"
@@ -45,6 +46,7 @@ type diagnosticResult struct {
 type telemetry struct {
 	Type           string            `json:"type"`
 	Timestamp      string            `json:"timestamp"`
+	SampledAt      string            `json:"sampledAt,omitempty"`
 	CPUPercent     float64           `json:"cpuPercent"`
 	MemoryPercent  float64           `json:"memoryPercent"`
 	DiskPercent    float64           `json:"diskPercent"`
@@ -170,6 +172,74 @@ func (c *safeConn) send(v interface{}) error {
 	defer c.mu.Unlock()
 	_ = c.ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	return c.ws.WriteJSON(v)
+}
+
+// ping sends a WebSocket control ping under the same mutex as send, so concurrent
+// writers never interleave frames; the Hub answers with a pong automatically.
+func (c *safeConn) ping() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	deadline := time.Now().Add(5 * time.Second)
+	_ = c.ws.SetWriteDeadline(deadline)
+	return c.ws.WriteControl(websocket.PingMessage, nil, deadline)
+}
+
+// pong answers a Hub ping under the same mutex (gorilla's default ping handler does this;
+// once SetPingHandler is overridden the reply is our responsibility).
+func (c *safeConn) pong(appData string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	deadline := time.Now().Add(5 * time.Second)
+	_ = c.ws.SetWriteDeadline(deadline)
+	return c.ws.WriteControl(websocket.PongMessage, []byte(appData), deadline)
+}
+
+// WebSocket liveness tuning: the read deadline is extended whenever a pong (or ping)
+// arrives, and a ping is sent every pingPeriod so a silently partitioned TCP connection
+// is detected within roughly pongWait instead of hanging forever.
+var (
+	pongWait   = 60 * time.Second
+	pingPeriod = 25 * time.Second
+)
+
+// Reconnect backoff: bounded exponential growth from reconnectMinDelay to
+// reconnectMaxDelay with up to +50% jitter, reset after a successful handshake.
+const (
+	reconnectMinDelay = 2 * time.Second
+	reconnectMaxDelay = 60 * time.Second
+	// credentialRejectedDelay is the minimum wait after the Hub answers the upgrade
+	// with HTTP 401 (revoked or rotated credential) before trying again.
+	credentialRejectedDelay = 60 * time.Second
+)
+
+// nextReconnectDelay returns the base backoff for the given failed attempt count
+// (0-based): 2s, 4s, 8s, 16s, 32s, then capped at 60s.
+func nextReconnectDelay(attempt int) time.Duration {
+	if attempt < 0 {
+		attempt = 0
+	}
+	if attempt > 62 {
+		return reconnectMaxDelay
+	}
+	d := reconnectMinDelay << attempt
+	if d <= 0 || d > reconnectMaxDelay {
+		return reconnectMaxDelay
+	}
+	return d
+}
+
+// reconnectDelay computes the actual wait before the next dial: base backoff plus
+// up to +50% jitter. A credential rejection (HTTP 401) always waits at least 60s.
+func reconnectDelay(attempt int, httpStatus int, jitter func() float64) time.Duration {
+	base := nextReconnectDelay(attempt)
+	delay := base
+	if jitter != nil {
+		delay += time.Duration(jitter() * float64(base/2))
+	}
+	if httpStatus == http.StatusUnauthorized && delay < credentialRejectedDelay {
+		delay = credentialRejectedDelay
+	}
+	return delay
 }
 func env(k, fallback string) string {
 	if v := os.Getenv(k); v != "" {
@@ -364,6 +434,12 @@ func startTelemetrySampler(ctx context.Context, cfg config, sampler *cpuSampler,
 }
 
 func Run() error {
+	return RunContext(context.Background())
+}
+
+// RunContext runs the reconnecting monitor until ctx is cancelled (SIGINT/SIGTERM),
+// then shuts the sampler, connection and ping loops down cleanly and returns nil.
+func RunContext(ctx context.Context) error {
 	cfg := readConfig()
 	id, err := loadOrEnroll(cfg)
 	if err != nil {
@@ -383,38 +459,111 @@ func Run() error {
 	var notify chan struct{}
 	if queue != nil {
 		notify = make(chan struct{}, 1)
-		startTelemetrySampler(context.Background(), cfg, sampler, queue, notify)
+		startTelemetrySampler(ctx, cfg, sampler, queue, notify)
 	}
 	dialer, err := websocketDialer()
 	if err != nil {
 		return err
 	}
 	log.Printf("OpsPilot agent starting; hub=%s interval=%s", cfg.HubURL, cfg.Interval)
+	attempt := 0
 	for {
+		if ctx.Err() != nil {
+			log.Print("Shutdown signal received; agent stopping")
+			return nil
+		}
 		header := http.Header{}
 		header.Set("Authorization", "Bearer "+id.AgentSecret)
 		header.Set("X-OpsPilot-Agent-ID", id.AgentID)
 		conn, response, err := dialer.Dial(endpoint, header)
+		status := 0
+		if response != nil {
+			status = response.StatusCode
+		}
 		if err != nil {
-			if response != nil {
-				log.Printf("websocket denied: HTTP %d", response.StatusCode)
+			if status == http.StatusUnauthorized {
+				log.Printf("credential rejected: HTTP 401 (agent secret revoked or rotated); waiting %s before retry", credentialRejectedDelay)
+			} else if response != nil {
+				log.Printf("websocket denied: HTTP %d", status)
 			}
-			log.Printf("connection failed: %v; retrying", err)
-			time.Sleep(5 * time.Second)
+			delay := reconnectDelay(attempt, status, rand.Float64)
+			log.Printf("connection failed: %v; retrying in %s", err, delay.Round(time.Millisecond))
+			if !sleepContext(ctx, delay) {
+				log.Print("Shutdown signal received; agent stopping")
+				return nil
+			}
+			attempt++
 			continue
 		}
+		// Handshake completed: reset the backoff so the next outage starts from the minimum delay.
+		attempt = 0
 		log.Print("Connected to OpsPilot Hub")
-		runConnection(conn, cfg, sampler, queue, notify)
-		log.Print("Disconnected; retrying")
-		time.Sleep(5 * time.Second)
+		runConnection(ctx, conn, cfg, sampler, queue, notify)
+		if ctx.Err() != nil {
+			log.Print("Shutdown signal received; agent stopping")
+			return nil
+		}
+		delay := reconnectDelay(attempt, 0, rand.Float64)
+		log.Printf("Disconnected; retrying in %s", delay.Round(time.Millisecond))
+		if !sleepContext(ctx, delay) {
+			log.Print("Shutdown signal received; agent stopping")
+			return nil
+		}
+		attempt++
 	}
 }
-func runConnection(ws *websocket.Conn, cfg config, sampler *cpuSampler, queue *diskQueue, notify <-chan struct{}) {
+
+// sleepContext waits for d or until ctx is done; returns false when ctx finished first.
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, sampler *cpuSampler, queue *diskQueue, notify <-chan struct{}) {
 	defer ws.Close()
 	conn := &safeConn{ws: ws}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// Graceful shutdown: closing the socket unblocks the read loop and stops all tickers.
+	stopOnDone := context.AfterFunc(ctx, func() { _ = ws.Close() })
+	defer stopOnDone()
 	caps := newCapabilitySet(capabilitiesFor(cfg)...)
+
+	// Liveness: any inbound frame (hello_ack, diagnostic requests, and the Hub's pings,
+	// which gorilla answers and surfaces to the ping handler) extends the read deadline.
+	ws.SetReadLimit(64 * 1024)
+	_ = ws.SetReadDeadline(time.Now().Add(pongWait))
+	ws.SetPingHandler(func(appData string) error {
+		_ = ws.SetReadDeadline(time.Now().Add(pongWait))
+		return conn.pong(appData)
+	})
+	ws.SetPongHandler(func(appData string) error {
+		return ws.SetReadDeadline(time.Now().Add(pongWait))
+	})
+	// Send pings on a ticker so a silent partition fails the read deadline within ~pongWait.
+	go func() {
+		tick := time.NewTicker(pingPeriod)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				if err := conn.ping(); err != nil {
+					log.Printf("ping failed: %v", err)
+					cancel()
+					_ = ws.Close() // unblock the read loop
+					return
+				}
+			}
+		}
+	}()
 
 	// Report wire protocol version and capabilities first; the Hub answers with hello_ack.
 	if err := conn.send(helloMessage{Type: "hello", ProtocolVersion: protocolVersion, AgentVersion: agentVersion, Capabilities: capabilitiesFor(cfg)}); err != nil {
@@ -520,7 +669,6 @@ func runConnection(ws *websocket.Conn, cfg config, sampler *cpuSampler, queue *d
 			}
 		}
 	}()
-	ws.SetReadLimit(64 * 1024)
 	for {
 		var envelope struct {
 			Type            string   `json:"type"`
