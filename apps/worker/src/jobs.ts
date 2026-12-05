@@ -506,6 +506,73 @@ function retentionConfig() {
   };
 }
 
+/** Retention days clamped to 7..3650; non-numeric or missing values fall back. Exported for tests. */
+export function retentionDays(name: string, fallback: number): number {
+  const raw = Number(process.env[name]);
+  if (!Number.isFinite(raw)) return fallback;
+  return Math.min(3650, Math.max(7, Math.trunc(raw)));
+}
+
+/** Operational-table retention windows (env-tunable, clamped). Exported for tests. */
+export function operationalRetentionConfig() {
+  return {
+    auditDays: retentionDays("AUDIT_RETENTION_DAYS", 90),
+    configSnapshotDays: retentionDays("CONFIG_SNAPSHOT_RETENTION_DAYS", 90),
+  };
+}
+
+/**
+ * Operational DB retention pass (sessions, audit trail, config snapshots). Runs are
+ * idempotent and each statement is a single bounded DELETE:
+ *  - `sessions`: revoked sessions and expired sessions older than 30 days are removed.
+ *  - `audit_events`: rows older than AUDIT_RETENTION_DAYS (default 90, clamped 7..3650).
+ *  - `config_snapshots`: rows older than CONFIG_SNAPSHOT_RETENTION_DAYS (default 90,
+ *    clamped 7..3650) EXCEPT the latest snapshot per (agent_id, file_path), any snapshot
+ *    tied to an incident (incident_id IS NOT NULL) and any snapshot referenced by
+ *    incident_change_links.config_snapshot_id — those are kept for timeline evidence.
+ */
+export async function runOperationalRetention(db: SQL): Promise<boolean> {
+  const { auditDays, configSnapshotDays } = operationalRetentionConfig();
+
+  // Single bounded statements; counts come from CTEs so no row payloads are materialized.
+  const [sessions] = await db<{ n: number }[]>`WITH deleted AS (
+      DELETE FROM sessions
+      WHERE (revoked_at IS NOT NULL AND revoked_at < NOW() - INTERVAL '30 days')
+         OR expires_at < NOW() - INTERVAL '30 days'
+      RETURNING 1
+    ) SELECT COUNT(*)::int AS n FROM deleted`;
+  const [audit] = await db<{ n: number }[]>`WITH deleted AS (
+      DELETE FROM audit_events
+      WHERE created_at < NOW() - make_interval(days => ${auditDays})
+      RETURNING 1
+    ) SELECT COUNT(*)::int AS n FROM deleted`;
+  const [snapshots] = await db<{ n: number }[]>`WITH deleted AS (
+      DELETE FROM config_snapshots cs
+      WHERE cs.captured_at < NOW() - make_interval(days => ${configSnapshotDays})
+        AND cs.incident_id IS NULL
+        AND NOT EXISTS (SELECT 1 FROM incident_change_links l WHERE l.config_snapshot_id = cs.id)
+        -- Only superseded snapshots are pruned: the latest per (agent_id, file_path) is kept.
+        AND EXISTS (
+          SELECT 1 FROM config_snapshots newer
+          WHERE newer.agent_id = cs.agent_id AND newer.file_path = cs.file_path
+            AND (newer.captured_at > cs.captured_at
+              OR (newer.captured_at = cs.captured_at AND newer.id > cs.id))
+        )
+      RETURNING 1
+    ) SELECT COUNT(*)::int AS n FROM deleted`;
+
+  const removed = (sessions?.n ?? 0) + (audit?.n ?? 0) + (snapshots?.n ?? 0);
+  if (removed > 0) {
+    console.log(
+      "Operational retention pruned",
+      sessions?.n ?? 0, "sessions,",
+      audit?.n ?? 0, "audit events,",
+      snapshots?.n ?? 0, "config snapshots",
+    );
+  }
+  return removed > 0;
+}
+
 /**
  * Bounded retention pass: expires old hourly rollups and spent enrollment tokens, then
  * rolls up and deletes one 6-hour window of raw samples that left the raw retention

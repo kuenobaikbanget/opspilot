@@ -4,7 +4,8 @@
 #
 # This overlay publishes ONLY the reverse proxy (443/80) on the host. Hub, Web, Worker and
 # Postgres keep their loopback/internal bindings from compose.yaml and are reachable solely
-# through the proxy on the internal network. It does not change any base image or digest.
+# through the proxy on the internal network. The proxy base image is pinned to an immutable
+# @sha256: digest (enforced by tests/release-hardening.test.ts), like every other image.
 #
 # Before bringing this up:
 #   1. Place TLS cert/key at infra/proxy/certs/fullchain.pem and privkey.pem
@@ -17,7 +18,7 @@
 
 services:
   proxy:
-    image: caddy:2-alpine
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     profiles: ["full"]
     restart: unless-stopped
     ports:
@@ -39,10 +40,15 @@ services:
   # With the TLS overlay, the Hub must issue Secure cookies and must not publish its port
   # beyond loopback (compose.yaml already binds 127.0.0.1). These are documentation-grade
   # overrides: set COOKIE_SECURE=true in .env as well so env_file consumers see it.
+  #
+  # TRUSTED_PROXY_IPS tells the Hub which direct peers may set X-Forwarded-For; the
+  # default covers the private Docker ranges plus loopback. NARROW THIS to the exact proxy
+  # subnet in production (see docs/SECURITY.md) — an over-broad list lets any container in
+  # that range spoof client IPs for rate limiting and session records.
   hub:
     environment:
       COOKIE_SECURE: "true"
-      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-}
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-172.16.0.0/12,10.0.0.0/8,127.0.0.1}
 
 volumes:
   proxy_data:
