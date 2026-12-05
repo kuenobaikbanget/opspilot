@@ -71,14 +71,18 @@ test("an offline agent keeps its own historical state while its endpoint stays i
   expect(inspected.pageText).not.toMatch(causalityClaims);
 });
 
-test("not-configured, confirmed empty and unavailable endpoint lists stay distinct", async () => {
+test("not-configured host keeps its distinct empty-state wording", async () => {
   const notConfigured = await scenario("not-configured");
   expect(notConfigured.endpointPanel).toContain("No endpoint monitors are configured for backup-01");
   expect(notConfigured.endpointPanel).not.toContain("No endpoint monitors configured.");
+});
 
+test("confirmed empty endpoint list uses the generic empty wording", async () => {
   const empty = await scenario("empty");
   expect(empty.endpointPanel).toContain("No endpoint monitors configured.");
+});
 
+test("unavailable endpoint list stays distinct from empty and recovers", async () => {
   const { failed, recovered } = await scenario("error");
   expect(failed.endpointPanel).toContain("Endpoint monitors are unavailable");
   expect(failed.endpointPanel).toContain("Fixture endpoints outage");

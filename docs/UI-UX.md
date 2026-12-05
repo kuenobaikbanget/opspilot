@@ -9,23 +9,19 @@
 
 ## Implemented visual system
 
-The canonical visual reference is [root DESIGN.md](../DESIGN.md), extracted from `apps/web/app/tokens.css` and the native React primitives in `apps/web/components/ui.tsx`. Global styling lives in `apps/web/app/globals.css`; `.impeccable/design.json` contains preview and metadata extensions, not a second runtime theme. The backend architecture remains in [docs/BACKEND-DESIGN.md](BACKEND-DESIGN.md).
+The canonical visual reference is `apps/web/app/tokens.css` plus the native React primitives in `apps/web/components/ui.tsx`. Global styling lives in `apps/web/app/globals.css` with modular partials in `apps/web/app/styles/`. The backend architecture remains in [docs/BACKEND-DESIGN.md](BACKEND-DESIGN.md).
 
-Color tokens, typography, radii, quarter-rem spacing steps, and layout dimensions are defined in [root DESIGN.md](../DESIGN.md) rather than duplicated here.
+Color tokens, typography, radii, quarter-rem spacing steps, and layout dimensions are defined in `apps/web/app/tokens.css` rather than duplicated here. (The standalone `/design-system` catalog that used to preview these primitives was removed; the tokens and components remain the source of truth.)
 
-### Public component catalog
+Shared controls use native labels and inputs, visible 2px keyboard focus, attributed errors, disabled/busy feedback and reduced-motion overrides. The workspace has a skip link; navigation wraps on narrow screens.
 
-`/design-system` is available without signing in, including while the Hub is unavailable. Links appear on the loading and login surfaces. Its native controls, swatches, meter slider, form and evidence disclosure use only synthetic examples; the catalog makes no API calls and saves no settings.
-
-Shared controls use native labels and inputs, visible 2px keyboard focus, attributed errors, disabled/busy feedback and reduced-motion overrides. The catalog has a skip link; its section index wraps at 720px and the palette reflows at 1000px and 720px.
-
-The catalog and dashboard preserve the distinction between measured records, advisory AI hypotheses and human-confirmed resolution. A missing/non-finite measurement is unavailable, not a zero-value bar. Status text accompanies semantic color.
+The dashboard preserves the distinction between measured records, advisory AI hypotheses and human-confirmed resolution. A missing/non-finite measurement is unavailable, not a zero-value bar. Status text accompanies semantic color.
 
 <a id="fleet-services-dashboard-contract-target"></a>
 
 ## Monochrome workspace and service monitoring boundary
 
-The supplied Pencil design replaces the earlier rail composition. Layout and typography follow [DESIGN.md](../DESIGN.md). Example devices, endpoints, probe periods and organization data from the reference are not embedded in live views.
+The supplied Pencil design replaces the earlier rail composition. Layout and typography follow the shared tokens and primitives in `apps/web/app/tokens.css` and `apps/web/components/ui.tsx`. Example devices, endpoints, probe periods and organization data from the reference are not embedded in live views.
 
 1. **Overview:** threshold pressure is at or above the limit, within 5 percentage points below it, or within measured limits. Rank by smallest resource headroom; assessment covers only loaded hosts with comparable current readings. Fleet agent counts use the full-fleet totals, and the offline shortcut shows only offline rows among loaded devices. The watchlist and inspector show measured usage directly beside its configured limit (for example, CPU usage 96.9%, Limit 95%). The ruler plots both on a 0–100% usage scale and hatches only the portion past the limit. Selecting a device also shows the sample time and host history action. Selecting an endpoint in the separate reachability card uses the same inspector for its target, probe location, expected response and latest check, without starting a probe.
 2. **Hosts:** the summary counts connected and enrolled agents. The table supports query and status filtering, displays CPU/memory/disk and last contact, and gives a separate resource-risk status. Historical readings stay readable and do not receive live risk color. Host details retain the existing raw resource history, metadata, and related incident link.
@@ -133,7 +129,7 @@ The complete Fleet & services target remains planned until its workload/endpoint
 
 ## Brand & Logo Assets
 
-OpsPilot uses the **Horizon Gauge** mark: a cockpit attitude bezel bridged by a 45° horizon chevron representing baseline stability and deterministic system drift (*"Evidence before inference"*). Color values follow [root DESIGN.md](../DESIGN.md#colors).
+OpsPilot uses the **Horizon Gauge** mark: a cockpit attitude bezel bridged by a 45° horizon chevron representing baseline stability and deterministic system drift (*"Evidence before inference"*). Color values follow the palette tokens in `apps/web/app/tokens.css`.
 
 | Asset / Surface | Location | Purpose |
 | --- | --- | --- |
@@ -146,5 +142,5 @@ OpsPilot uses the **Horizon Gauge** mark: a cockpit attitude bezel bridged by a 
 
 - **Clear space:** keep a minimum clear zone of **1 × bezel wall width** (¼ of symbol width) around the logo on all sides.
 - **Minimum sizes:** **16 px** for the symbol/favicon (`favicon.ico` / `favicon.svg`), **112 px wide** for the horizontal lockup.
-- **Light-background contrast:** never place `#52D9B7` mint directly on white (`~1.75:1` contrast); use Deep Mint `#0E8A6D` (`~4.28:1`) for the light-mode/print horizon chevron while keeping the rest of the palette aligned with [root DESIGN.md](../DESIGN.md#colors).
+- **Light-background contrast:** never place `#52D9B7` mint directly on white (`~1.75:1` contrast); use Deep Mint `#0E8A6D` (`~4.28:1`) for the light-mode/print horizon chevron while keeping the rest of the palette aligned with the tokens in `apps/web/app/tokens.css`.
 - **Don'ts:** do not stretch, squash, rotate, or alter the 45° horizon angle; do not recolour outside the navy/mint/monochrome palette or add shadows, glows, or gradients; do not rearrange or resize the symbol relative to the `OpsPilot` wordmark, or retype the wordmark in a stock font.
