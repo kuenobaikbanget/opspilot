@@ -159,15 +159,17 @@ const dbStatements: string[] = [];
 const socketClosures: { id: string; code: number; reason: string }[] = [];
 let hostRow: { id: string; hostname: string } | null = { id: VALID_ID, hostname: "web-01" };
 
+const events: string[] = [];
+
 const fakeDb = Object.assign(
-  (strings: TemplateStringsArray, ...values: unknown[]) => {
+  (strings: TemplateStringsArray, ..._values: unknown[]) => {
     const sql = strings.join("?");
     dbStatements.push(sql);
-    if (/SELECT id,hostname FROM agents WHERE id=/.test(sql)) {
-      return Promise.resolve(hostRow ? [{ ...hostRow }] : []);
-    }
-    if (/DELETE FROM agents WHERE id=/.test(sql)) {
-      return Promise.resolve([]);
+    events.push(`db:${sql.trim().split(/\s+/)[0]}`);
+    if (/DELETE FROM agents WHERE id=/.test(sql) && /RETURNING/i.test(sql)) {
+      const deleted = hostRow ? [{ ...hostRow }] : [];
+      hostRow = null;
+      return Promise.resolve(deleted);
     }
     return Promise.resolve([]);
   },
@@ -177,12 +179,14 @@ const fakeDb = Object.assign(
 mock.module(`${HUB}db.ts`, () => ({
   db: fakeDb,
   audit: async (action: string, targetId: string | null, data: object = {}) => {
+    events.push(`audit:${action}`);
     auditCalls.push({ action, targetId, data });
   },
   hashSecret: (s: string) => `hashed:${s}`,
 }));
 mock.module(`${HUB}agents.ts`, () => ({
   closeAgentSocket: (id: string, code: number, reason: string) => {
+    events.push("closeAgentSocket");
     socketClosures.push({ id, code, reason });
     return true;
   },
@@ -226,25 +230,44 @@ test("DELETE /api/hosts/:id rejects bad origin (403) and bad UUID (400) before t
 test("DELETE /api/hosts/:id returns 404 for an unknown host", async () => {
   hostRow = null;
   dbStatements.length = 0;
+  socketClosures.length = 0;
+  auditCalls.length = 0;
   const res = await hostLifecycleRoutes(deleteRequest(VALID_ID, process.env.ALLOWED_ORIGIN!), `/api/hosts/${VALID_ID}`, "DELETE");
   expect(res?.status).toBe(404);
-  expect(dbStatements.some(sql => /DELETE FROM agents/.test(sql))).toBe(false);
+  expect(dbStatements.some(sql => /DELETE FROM agents/.test(sql))).toBe(true);
   expect(socketClosures).toEqual([]);
+  expect(auditCalls).toEqual([]);
 });
 
-test("DELETE /api/hosts/:id closes the socket, deletes the agent row and audits without secrets", async () => {
+test("DELETE /api/hosts/:id atomically deletes first, then closes the socket and audits without secrets", async () => {
   hostRow = { id: VALID_ID, hostname: "web-01" };
   dbStatements.length = 0;
   socketClosures.length = 0;
   auditCalls.length = 0;
+  events.length = 0;
   const res = await hostLifecycleRoutes(deleteRequest(VALID_ID, process.env.ALLOWED_ORIGIN!), `/api/hosts/${VALID_ID}`, "DELETE");
   expect(res?.status).toBe(200);
   expect(await res!.json()).toEqual({ ok: true, id: VALID_ID });
+  expect(events).toEqual(["db:DELETE", "closeAgentSocket", "audit:host.deleted"]);
   expect(socketClosures).toEqual([{ id: VALID_ID, code: WS_CLOSE_AGENT_REVOKED, reason: "Host deleted" }]);
-  expect(dbStatements.some(sql => /DELETE FROM agents WHERE id=/.test(sql))).toBe(true);
+  expect(dbStatements.some(sql => /DELETE FROM agents WHERE id=/.test(sql) && /RETURNING/i.test(sql))).toBe(true);
   expect(auditCalls).toEqual([{ action: "host.deleted", targetId: VALID_ID, data: { hostname: "web-01" } }]);
   // The audit payload must stay non-secret.
   expect(JSON.stringify(auditCalls[0].data)).not.toMatch(/secret|token|password/i);
+});
+
+test("DELETE /api/hosts/:id concurrent requests only succeed and audit once", async () => {
+  hostRow = { id: VALID_ID, hostname: "web-01" };
+  dbStatements.length = 0;
+  socketClosures.length = 0;
+  auditCalls.length = 0;
+  const [r1, r2] = await Promise.all([
+    hostLifecycleRoutes(deleteRequest(VALID_ID, process.env.ALLOWED_ORIGIN!), `/api/hosts/${VALID_ID}`, "DELETE"),
+    hostLifecycleRoutes(deleteRequest(VALID_ID, process.env.ALLOWED_ORIGIN!), `/api/hosts/${VALID_ID}`, "DELETE"),
+  ]);
+  expect([r1?.status, r2?.status].sort()).toEqual([200, 404]);
+  expect(socketClosures).toHaveLength(1);
+  expect(auditCalls).toHaveLength(1);
 });
 
 // ---------------------------------------------------------------------------

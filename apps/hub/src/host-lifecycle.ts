@@ -20,8 +20,9 @@ export function guardDeleteHost(req: Request, id: string): Response | null {
 
 /**
  * Host/agent lifecycle routes; called only behind the admin auth + CSRF guards.
- * `DELETE /api/hosts/:id` closes any active agent WebSocket, deletes the agent row
- * (cascading to its dependent rows) and writes a non-secret audit event.
+ * `DELETE /api/hosts/:id` atomically deletes the agent row first (so concurrent
+ * deletes or in-flight WebSocket reconnects cannot race), then closes any active
+ * WebSocket and writes a non-secret audit event.
  */
 export async function hostLifecycleRoutes(req: Request, path: string, method: string): Promise<Response | null> {
   const match = path.match(/^\/api\/hosts\/([^/]+)$/);
@@ -29,13 +30,12 @@ export async function hostLifecycleRoutes(req: Request, path: string, method: st
     const id = match[1];
     const guard = guardDeleteHost(req, id);
     if (guard) return guard;
-    const host = await db<{ id: string; hostname: string }[]>`SELECT id,hostname FROM agents WHERE id=${id}`;
-    if (!host.length) {
+    const deleted = await db<{ id: string; hostname: string }[]>`DELETE FROM agents WHERE id=${id} RETURNING id,hostname`;
+    if (!deleted.length) {
       return invalid("Host not found", 404);
     }
     closeAgentSocket(id, WS_CLOSE_AGENT_REVOKED, "Host deleted");
-    await db`DELETE FROM agents WHERE id=${id}`;
-    await audit("host.deleted", id, { hostname: host[0].hostname });
+    await audit("host.deleted", id, { hostname: deleted[0].hostname });
     const response: DeleteHostResponse = { ok: true, id };
     return j(response, 200);
   }

@@ -243,3 +243,32 @@ test("hub liveness: socketHeartbeat (ping/pong) keeps the active socket alive pa
   agents.socketHeartbeat(mkWs("00000000-0000-4000-8000-000000000cc3"));
   expect(agents.sweepStaleSockets(sweepAt + agents.WS_HEARTBEAT_STALE_MS)).not.toContain("00000000-0000-4000-8000-000000000cc3");
 });
+
+test("hub liveness: sweepStaleSockets forces offline cleanup and terminate() even if close() throws or never fires close", async () => {
+  const agents = await hubAgents();
+  const now = Date.now();
+  const droppedId = "00000000-0000-4000-8000-000000000dd4";
+  let terminated = false;
+  const throwingWs = {
+    data: { agentId: droppedId, sessionId: "s" },
+    close() {
+      throw new Error("broken pipe");
+    },
+    terminate() {
+      terminated = true;
+    },
+    ping() {},
+    send() {},
+  } as never;
+
+  agents.socketOpened(throwingWs);
+  expect(agents.agentOnline(droppedId)).toBe(true);
+  agents.touchSocket(droppedId, now - agents.WS_HEARTBEAT_STALE_MS - 1_000);
+
+  expect(agents.sweepStaleSockets(now)).toEqual([droppedId]);
+  expect(terminated).toBe(true);
+  // Synchronous unregistering via socketClosed(ws) clears connections even though close() threw.
+  expect(agents.agentOnline(droppedId)).toBe(false);
+  expect(agents.sweepStaleSockets(now + 1)).toEqual([]);
+  expect(agents.closeAgentSocket(droppedId, 4004, "again")).toBe(false);
+});

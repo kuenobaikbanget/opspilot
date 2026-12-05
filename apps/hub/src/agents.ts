@@ -74,11 +74,35 @@ export function isSocketStale(lastSeenMs: number, now = Date.now(), staleMs = WS
 }
 
 /**
+ * Closes a socket (optionally forcing TCP teardown via `terminate()`), and
+ * synchronously unregisters it via `socketClosed(ws)` so `connections`,
+ * `liveness`, and DB status never stay stale on silent drops or throw errors.
+ */
+function closeAndUnregisterSocket(
+  ws: ServerWebSocket<SocketData>,
+  code: number,
+  reason: string,
+  forceTerminate = false,
+): void {
+  try {
+    ws.close(code, reason);
+  } catch {
+    // already closed
+  }
+  if (forceTerminate) {
+    try {
+      (ws as { terminate?: () => void }).terminate?.();
+    } catch {
+      // already terminated
+    }
+  }
+  socketClosed(ws);
+}
+
+/**
  * One heartbeat sweep: pings sockets that have been idle for at least one interval and
- * closes sockets that stayed unresponsive past the stale window, so `agentOnline()` and
- * `agents.status` never remain falsely online after a silent partition. Returns the
- * agentIds whose sockets were closed. Closing fires the `close` handler, which removes
- * the registry entry and marks the agent offline in the DB.
+ * forcefully tears down + unregisters sockets silent past the stale window, so `agentOnline()`
+ * and `agents.status` never remain falsely online after a silent partition or close error.
  */
 export function sweepStaleSockets(now = Date.now()): string[] {
   const closed: string[] = [];
@@ -89,12 +113,7 @@ export function sweepStaleSockets(now = Date.now()): string[] {
       continue;
     }
     if (isSocketStale(lv.lastSeenMs, now)) {
-      liveness.delete(agentId);
-      try {
-        ws.close(WS_CLOSE_LIVENESS_TIMEOUT, "heartbeat timeout");
-      } catch {
-        // already closed
-      }
+      closeAndUnregisterSocket(ws, WS_CLOSE_LIVENESS_TIMEOUT, "heartbeat timeout", true);
       closed.push(agentId);
     } else if (now - lv.lastSeenMs > WS_HEARTBEAT_INTERVAL_MS) {
       lv.pingsSent++;
@@ -203,15 +222,11 @@ export async function authenticateAgent(req: Request): Promise<string | null> {
   return row.id;
 }
 
-/** Immediately closes the active WebSocket for an agent, if any. */
+/** Immediately closes and unregisters the active WebSocket for an agent, if any. */
 export function closeAgentSocket(agentId: string, code: number, reason: string): boolean {
   const socket = connections.get(agentId);
   if (!socket) return false;
-  try {
-    socket.close(code, reason);
-  } catch {
-    // already closed
-  }
+  closeAndUnregisterSocket(socket, code, reason, false);
   return true;
 }
 
@@ -257,13 +272,21 @@ export async function createEnrollmentToken() {
 /** Registers an active agent WebSocket and marks the agent online. */
 export function socketOpened(ws: ServerWebSocket<SocketData>) {
   const existing = connections.get(ws.data.agentId);
-  if (existing && existing !== ws) {
-    existing.close(WS_CLOSE_SUPERSEDED, "Superseded by new session");
-  }
   connections.set(ws.data.agentId, ws);
   touchSocket(ws.data.agentId);
-  void db`UPDATE agents SET status='online',last_seen_at=NOW() WHERE id=${ws.data.agentId}`
-    .execute()
+  if (existing && existing !== ws) {
+    try {
+      existing.close(WS_CLOSE_SUPERSEDED, "Superseded by new session");
+    } catch {
+      // already closed
+    }
+  }
+  void db<{ id: string }[]>`UPDATE agents SET status='online',last_seen_at=NOW() WHERE id=${ws.data.agentId} AND revoked_at IS NULL RETURNING id`
+    .then((rows) => {
+      if (rows.length === 0 && connections.get(ws.data.agentId) === ws) {
+        closeAndUnregisterSocket(ws, WS_CLOSE_AGENT_REVOKED, "Agent revoked or deleted", true);
+      }
+    })
     .catch(console.error);
 }
 
