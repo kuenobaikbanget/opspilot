@@ -1,17 +1,31 @@
 import type {
+  AlertCondition,
   ChangeEvent,
   CreateChangeEventRequest,
   DriftDetailResponse,
   DriftTimelineResponse,
   EvidenceRelevance,
+  HostThresholds,
   IncidentMemoryRecord,
   IncidentTimelineResponse,
   InvestigationMemoryAttribution,
   LinkIncidentChangeRequest,
   PrivacyConsentSettings,
   ProviderProtocol,
+  UpdateHostThresholdsRequest,
   UpdatePrivacyConsentRequest,
 } from "@opspilot/contracts";
+import type {
+  AuthSession,
+  DeleteHostResponse,
+  HostThresholdsResponse,
+  HostThresholdsUpdateResponse,
+  LogoutAllResponse,
+  ResolveIncidentRequest,
+  ResolveIncidentResponse,
+  RevokeAgentResponse,
+  RotateAgentCredentialResponse,
+} from "@opspilot/contracts/host-lifecycle";
 
 export type { DriftDetailResponse, DriftTimelineEntry, DriftTimelineResponse, SemanticDiffChange, SemanticDiffResult } from "@opspilot/contracts";
 export type { IncidentMemoryRecord, InvestigationMemoryAttribution, MemorySourceProvenance } from "@opspilot/contracts";
@@ -143,6 +157,74 @@ export async function getPrivacyConsent(signal?: AbortSignal): Promise<PrivacyCo
 export async function updatePrivacyConsent(update: UpdatePrivacyConsentRequest): Promise<PrivacyConsentSettings> {
   const data = await api("/privacy/consent", "PUT", update) as { consent: PrivacyConsentSettings };
   return data.consent;
+}
+
+/** Per-host alert thresholds read (`GET /api/hosts/:id/thresholds`). */
+export type HostThresholdsPayload = {
+  thresholds: HostThresholds;
+  conditions: AlertCondition[];
+  defaults?: HostThresholds;
+  overridden?: boolean;
+};
+
+/** Reads the effective thresholds and persisted alert-condition state for one host. */
+export async function getHostThresholds(hostId: string, signal?: AbortSignal): Promise<HostThresholdsPayload> {
+  return api(`/hosts/${encodeURIComponent(hostId)}/thresholds`, "GET", undefined, signal) as Promise<HostThresholdsPayload>;
+}
+
+/** Saves per-host threshold overrides (`PUT /api/hosts/:id/thresholds`). */
+export async function updateHostThresholds(hostId: string, payload: UpdateHostThresholdsRequest): Promise<HostThresholdsUpdateResponse> {
+  return api(`/hosts/${encodeURIComponent(hostId)}/thresholds`, "PUT", payload) as Promise<HostThresholdsUpdateResponse>;
+}
+
+/** Removes per-host overrides, restoring the workspace defaults (`DELETE /api/hosts/:id/thresholds`). */
+export async function resetHostThresholds(hostId: string): Promise<HostThresholdsUpdateResponse> {
+  return api(`/hosts/${encodeURIComponent(hostId)}/thresholds`, "DELETE") as Promise<HostThresholdsUpdateResponse>;
+}
+
+/**
+ * Rotates the agent credential (`POST /api/agents/:id/rotate`). The returned
+ * `agentSecret` is one-time: keep it in memory only, never in storage or URLs.
+ */
+export async function rotateAgentCredential(hostId: string): Promise<RotateAgentCredentialResponse> {
+  return api(`/agents/${encodeURIComponent(hostId)}/rotate`, "POST") as Promise<RotateAgentCredentialResponse>;
+}
+
+/** Revokes the agent credential (`POST /api/agents/:id/revoke`); the agent can no longer connect. */
+export async function revokeAgent(hostId: string): Promise<RevokeAgentResponse> {
+  return api(`/agents/${encodeURIComponent(hostId)}/revoke`, "POST") as Promise<RevokeAgentResponse>;
+}
+
+/** Permanently deletes a host and its agent (`DELETE /api/hosts/:id`). */
+export async function deleteHost(hostId: string): Promise<DeleteHostResponse> {
+  return api(`/hosts/${encodeURIComponent(hostId)}`, "DELETE") as Promise<DeleteHostResponse>;
+}
+
+export type { AuthSession };
+
+/** Lists admin auth sessions, active and revoked (`GET /api/auth/sessions`). */
+export async function listAuthSessions(signal?: AbortSignal): Promise<AuthSession[]> {
+  const data = await api("/auth/sessions", "GET", undefined, signal) as { sessions: AuthSession[] };
+  return data.sessions;
+}
+
+/** Revokes one admin session (`DELETE /api/auth/sessions/:id`). */
+export async function revokeAuthSession(id: string): Promise<{ ok: boolean }> {
+  return api(`/auth/sessions/${encodeURIComponent(id)}`, "DELETE") as Promise<{ ok: boolean }>;
+}
+
+/** Revokes every admin session except the current one (`POST /api/auth/logout-all`). */
+export async function logoutAllOtherSessions(): Promise<LogoutAllResponse> {
+  return api("/auth/logout-all", "POST") as Promise<LogoutAllResponse>;
+}
+
+/**
+ * Records a human-confirmed resolution (`POST /api/incidents/:id/resolve`).
+ * `embeddingConsent` is strictly opt-in: only `true` allows the redacted resolution
+ * to be vector-embedded for hybrid memory search.
+ */
+export async function resolveIncident(id: string, payload: ResolveIncidentRequest): Promise<ResolveIncidentResponse> {
+  return api(`/incidents/${encodeURIComponent(id)}/resolve`, "POST", { resolution: payload.resolution, embeddingConsent: payload.embeddingConsent === true }) as Promise<ResolveIncidentResponse>;
 }
 
 export class ApiError extends Error {

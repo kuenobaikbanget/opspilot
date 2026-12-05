@@ -1,15 +1,34 @@
 "use client";
 
-import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import type { Host, HostList, HostMetric } from "@opspilot/contracts";
 import { AsciiLoading } from "./ascii-card-reveal";
-import { Badge, Button, ButtonLink, Input, Notice, Panel } from "./ui";
+import { Badge, Button, ButtonLink, Field, Input, Notice, Panel } from "./ui";
 import { hasFreshSample, percent, pressure, resourcePressure, resources, type Resource } from "../lib/host-pressure";
 import { WorkspaceIcon } from "./workspace-shell";
 import { HostSystemd } from "./host-systemd";
 import { deriveNetworkRates, type NetworkRatePoint } from "../lib/host-network";
-import { api, ApiError } from "../lib/api";
+import { api, ApiError, deleteHost, getHostThresholds, resetHostThresholds, revokeAgent, rotateAgentCredential, updateHostThresholds, type HostThresholdsPayload } from "../lib/api";
+
+/** Host row as returned by the Hub: base host fields plus lifecycle timestamps. */
+export type HostRow = Host & { revoked_at?: string | null; last_rotated_at?: string | null };
+
+/**
+ * Parses one threshold input: empty disables the limit (null); otherwise a finite
+ * number in 0-100 is required. Returns the parsed value or a validation error.
+ */
+export function parseThresholdField(raw: string): { value: number | null } | { error: string } {
+  const trimmed = raw.trim();
+  if (trimmed === "") return { value: null };
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100) {
+    return { error: "Enter a whole or decimal number between 0 and 100, or leave empty to disable the limit." };
+  }
+  return { value: parsed };
+}
+
+const conditionTone = { ok: "success", breaching: "warning", breached: "danger", cooldown: "info" } as const;
 
 type FleetIncident = {
   id: string;
@@ -789,9 +808,246 @@ function NetworkHistory({ samples, maxInterval, current, cached, now }: {
   );
 }
 
+type HostControlsProps = {
+  host: HostRow;
+  defaults: HostThresholdsPayload["thresholds"];
+  onFleetRefresh: () => Promise<void>;
+  onHostDeleted: () => void;
+};
+
+/**
+ * Per-host threshold overrides and agent/host lifecycle controls. Destructive actions
+ * always require an inline confirmation first; the rotated agent secret is held in
+ * memory only and cleared on dismiss, host switch (remount via key), unmount, or an
+ * `opspilot-unauthorized` event.
+ */
+export function HostControls({ host, defaults, onFleetRefresh, onHostDeleted }: HostControlsProps) {
+  const [thresholds, setThresholds] = useState<HostThresholdsPayload | null>(null);
+  const [thresholdsError, setThresholdsError] = useState("");
+  const [draft, setDraft] = useState({ cpu_percent: "", memory_percent: "", disk_percent: "" });
+  const [fieldError, setFieldError] = useState("");
+  const [thresholdBusy, setThresholdBusy] = useState(false);
+  const [thresholdNotice, setThresholdNotice] = useState("");
+  const [confirm, setConfirm] = useState<"rotate" | "revoke" | "delete" | null>(null);
+  const [lifecycleBusy, setLifecycleBusy] = useState(false);
+  const [lifecycleError, setLifecycleError] = useState("");
+  const [rotatedSecret, setRotatedSecret] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  const loadThresholds = useCallback(async (hostId: string, signal?: AbortSignal) => {
+    try {
+      const payload = await getHostThresholds(hostId, signal);
+      if (signal?.aborted) return;
+      setThresholds(payload);
+      setThresholdsError("");
+      setDraft({
+        cpu_percent: payload.thresholds.cpu_percent === null ? "" : String(payload.thresholds.cpu_percent),
+        memory_percent: payload.thresholds.memory_percent === null ? "" : String(payload.thresholds.memory_percent),
+        disk_percent: payload.thresholds.disk_percent === null ? "" : String(payload.thresholds.disk_percent),
+      });
+    } catch (cause) {
+      if (!signal?.aborted && !(cause instanceof ApiError && cause.status === 401)) {
+        setThresholdsError(cause instanceof Error ? cause.message : "Thresholds could not be loaded.");
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setThresholds(null);
+    setThresholdsError("");
+    setThresholdNotice("");
+    setFieldError("");
+    setConfirm(null);
+    setRotatedSecret(null);
+    void loadThresholds(host.id, controller.signal);
+    return () => controller.abort();
+  }, [host.id, loadThresholds]);
+
+  // The one-time rotated secret must never survive an auth failure.
+  useEffect(() => {
+    const clear = () => setRotatedSecret(null);
+    window.addEventListener("opspilot-unauthorized", clear);
+    return () => window.removeEventListener("opspilot-unauthorized", clear);
+  }, []);
+
+  async function saveThresholds() {
+    const parsed = (Object.keys(draft) as (keyof typeof draft)[]).map(key => ({ key, result: parseThresholdField(draft[key]) }));
+    const invalid = parsed.find(entry => "error" in entry.result);
+    if (invalid) {
+      setFieldError(`${invalid.key === "cpu_percent" ? "CPU" : invalid.key === "memory_percent" ? "Memory" : "Disk"}: ${"error" in invalid.result ? invalid.result.error : ""}`);
+      return;
+    }
+    setFieldError("");
+    setThresholdBusy(true);
+    setThresholdNotice("");
+    try {
+      await updateHostThresholds(host.id, {
+        cpu_percent: (parsed.find(p => p.key === "cpu_percent")!.result as { value: number | null }).value,
+        memory_percent: (parsed.find(p => p.key === "memory_percent")!.result as { value: number | null }).value,
+        disk_percent: (parsed.find(p => p.key === "disk_percent")!.result as { value: number | null }).value,
+      });
+      setThresholdNotice("Per-host threshold overrides saved.");
+      await loadThresholds(host.id);
+    } catch (cause) {
+      if (!(cause instanceof ApiError && cause.status === 401)) {
+        setThresholdsError(cause instanceof Error ? cause.message : "Thresholds could not be saved.");
+      }
+    } finally {
+      setThresholdBusy(false);
+    }
+  }
+
+  async function resetThresholds() {
+    setThresholdBusy(true);
+    setThresholdNotice("");
+    setThresholdsError("");
+    try {
+      await resetHostThresholds(host.id);
+      setThresholdNotice("Overrides removed; workspace defaults apply again.");
+      await loadThresholds(host.id);
+    } catch (cause) {
+      if (!(cause instanceof ApiError && cause.status === 401)) {
+        setThresholdsError(cause instanceof Error ? cause.message : "Thresholds could not be reset.");
+      }
+    } finally {
+      setThresholdBusy(false);
+    }
+  }
+
+  async function runLifecycle(action: "rotate" | "revoke" | "delete") {
+    setLifecycleBusy(true);
+    setLifecycleError("");
+    try {
+      if (action === "rotate") {
+        const result = await rotateAgentCredential(host.id);
+        // One-time secret: memory only, never storage/URL; cleared on dismiss/host change/unmount/unauthorized.
+        setRotatedSecret(result.agentSecret);
+        setCopied(false);
+      } else if (action === "revoke") {
+        await revokeAgent(host.id);
+        await onFleetRefresh();
+      } else {
+        await deleteHost(host.id);
+        onHostDeleted();
+        return;
+      }
+      setConfirm(null);
+    } catch (cause) {
+      if (!(cause instanceof ApiError && cause.status === 401)) {
+        setLifecycleError(cause instanceof Error ? cause.message : "The lifecycle action failed.");
+      }
+    } finally {
+      setLifecycleBusy(false);
+    }
+  }
+
+  async function copySecret() {
+    if (!rotatedSecret) return;
+    try {
+      await navigator.clipboard?.writeText(rotatedSecret);
+      setCopied(true);
+    } catch {
+      setCopied(false);
+    }
+  }
+
+  const overridden = thresholds?.overridden ?? false;
+  const conditions = thresholds?.conditions ?? [];
+
+  return (
+    <section className="inspector-lifecycle" aria-labelledby="host-controls-title">
+      <h3 id="host-controls-title">Host controls &amp; thresholds</h3>
+
+      <div className="threshold-editor">
+        <div className="threshold-editor-head">
+          <h4>Alert thresholds</h4>
+          <Badge tone={overridden ? "warning" : "neutral"}>{overridden ? "Per-host override active" : "Workspace defaults"}</Badge>
+        </div>
+        <p className="tiny muted">
+          Effective limits in percent (empty = disabled). Workspace defaults: CPU {percent(defaults.cpu_percent ?? null)} · Memory {percent(defaults.memory_percent ?? null)} · Disk {percent(defaults.disk_percent ?? null)}.
+        </p>
+        {conditions.length > 0 && (
+          <p className="threshold-conditions" aria-label="Persisted alert condition states">
+            {conditions.map(condition => (
+              <Badge key={condition.metric} tone={conditionTone[condition.state] ?? "neutral"}>
+                {condition.metric}: {condition.state}{condition.consecutive > 0 ? ` ×${condition.consecutive}` : ""}
+              </Badge>
+            ))}
+          </p>
+        )}
+        {thresholdsError && <Notice tone="warning" role="alert">{thresholdsError}</Notice>}
+        {thresholdNotice && <Notice tone="success" role="status">{thresholdNotice}</Notice>}
+        {fieldError && <Notice tone="danger" role="alert">{fieldError}</Notice>}
+        {!thresholds && !thresholdsError ? <AsciiLoading label="Loading thresholds…" lines={2} widths={["90%", "70%"]} />
+          : (
+            <div className="threshold-fields">
+              {(["cpu_percent", "memory_percent", "disk_percent"] as const).map(key => (
+                <Field key={key} id={`threshold-${key}`} label={`${key === "cpu_percent" ? "CPU" : key === "memory_percent" ? "Memory" : "Disk"} limit (%)`} hint={key === "cpu_percent" ? `Default ${percent(defaults.cpu_percent ?? null)}` : key === "memory_percent" ? `Default ${percent(defaults.memory_percent ?? null)}` : `Default ${percent(defaults.disk_percent ?? null)}`}>
+                  <Input id={`threshold-${key}`} type="text" inputMode="decimal" value={draft[key]} disabled={thresholdBusy} placeholder="Disabled"
+                    aria-label={`${key === "cpu_percent" ? "CPU" : key === "memory_percent" ? "Memory" : "Disk"} threshold percent, empty to disable`}
+                    onChange={e => setDraft(current => ({ ...current, [key]: e.target.value }))} />
+                </Field>
+              ))}
+              <div className="threshold-actions">
+                <Button size="sm" variant="primary" loading={thresholdBusy} disabled={!thresholds} onClick={() => void saveThresholds()}>Save overrides</Button>
+                <Button size="sm" variant="secondary" loading={thresholdBusy} disabled={!thresholds || !overridden} onClick={() => void resetThresholds()}>Reset to defaults</Button>
+              </div>
+            </div>
+          )}
+      </div>
+
+      <div className="host-lifecycle-controls">
+        <h4>Agent &amp; host lifecycle</h4>
+        {lifecycleError && <Notice tone="danger" role="alert">{lifecycleError}</Notice>}
+        <p className="tiny muted">These actions are audited server-side and take effect immediately.</p>
+        <div className="lifecycle-actions">
+          {confirm === "rotate" ? (
+            <div className="lifecycle-confirm">
+              <span id="rotate-confirm">Rotate the agent credential? The old secret stops working immediately.</span>
+              <Button size="sm" variant="danger" loading={lifecycleBusy} aria-describedby="rotate-confirm" onClick={() => void runLifecycle("rotate")}>Confirm rotate</Button>
+              <Button size="sm" variant="secondary" disabled={lifecycleBusy} onClick={() => setConfirm(null)}>Cancel</Button>
+            </div>
+          ) : (
+            <Button size="sm" variant="secondary" disabled={lifecycleBusy || !!host.revoked_at} onClick={() => { setConfirm("rotate"); setLifecycleError(""); }}>Rotate credential</Button>
+          )}
+          {confirm === "revoke" ? (
+            <div className="lifecycle-confirm">
+              <span id="revoke-confirm">Revoke this agent? It can no longer connect until re-enrolled.</span>
+              <Button size="sm" variant="danger" loading={lifecycleBusy} aria-describedby="revoke-confirm" onClick={() => void runLifecycle("revoke")}>Confirm revoke</Button>
+              <Button size="sm" variant="secondary" disabled={lifecycleBusy} onClick={() => setConfirm(null)}>Cancel</Button>
+            </div>
+          ) : (
+            <Button size="sm" variant="danger" disabled={lifecycleBusy || !!host.revoked_at} onClick={() => { setConfirm("revoke"); setLifecycleError(""); }}>Revoke agent</Button>
+          )}
+          {confirm === "delete" ? (
+            <div className="lifecycle-confirm">
+              <span id="delete-confirm">Delete this host permanently? Its agent, metrics, incidents and evidence are removed.</span>
+              <Button size="sm" variant="danger" loading={lifecycleBusy} aria-describedby="delete-confirm" onClick={() => void runLifecycle("delete")}>Confirm delete</Button>
+              <Button size="sm" variant="secondary" disabled={lifecycleBusy} onClick={() => setConfirm(null)}>Cancel</Button>
+            </div>
+          ) : (
+            <Button size="sm" variant="danger" disabled={lifecycleBusy} onClick={() => { setConfirm("delete"); setLifecycleError(""); }}>Delete host</Button>
+          )}
+        </div>
+        {rotatedSecret && (
+          <div className="rotated-secret" role="alert">
+            <p><strong>New agent credential — shown once.</strong> Copy it now; it cannot be retrieved again and is never stored by this page.</p>
+            <code className="rotated-secret-value" aria-label="One-time agent secret">{rotatedSecret}</code>
+            <div className="lifecycle-actions">
+              <Button size="sm" variant="secondary" onClick={() => void copySecret()}>{copied ? "Copied" : "Copy"}</Button>
+              <Button size="sm" variant="ghost" onClick={() => setRotatedSecret(null)}>Dismiss</Button>
+            </div>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
 export function HostWorkspace({
   refreshKey,
-  fleet,
+  fleet: fleetProp,
   failure,
   openIncidents,
   incidentsStale,
@@ -811,8 +1067,13 @@ export function HostWorkspace({
   const [resource, setResource] = useState<HistoryMode>("all");
   const [now, setNow] = useState(Date.now());
   const inspectorHeading = useRef<HTMLHeadingElement>(null);
+  // Local fleet override so lifecycle actions (delete/revoke) refresh immediately;
+  // cleared whenever the parent's polled fleet prop changes.
+  const [fleetOverride, setFleetOverride] = useState<HostList | null>(null);
+  useEffect(() => { setFleetOverride(null); }, [fleetProp]);
+  const fleet = fleetOverride ?? fleetProp;
 
-  const hosts = fleet?.hosts ?? [];
+  const hosts = (fleet?.hosts ?? []) as HostRow[];
   const rows = hosts.map(host => ({ host, risk: fleet && !failure ? pressure(host, fleet, now) : null }));
   rows.sort((a, b) => (a.risk?.headroom ?? Infinity) - (b.risk?.headroom ?? Infinity));
 
@@ -923,6 +1184,17 @@ export function HostWorkspace({
     scrollInspectorOnNarrow();
   }
 
+  async function refreshFleetLocal() {
+    const next = await api("/hosts", "GET") as HostList;
+    setFleetOverride(next);
+  }
+
+  function handleHostDeleted() {
+    setSelected(null);
+    setSelectionNotice("Host deleted and removed from the fleet.");
+    void refreshFleetLocal().catch(() => { /* the next fleet poll refreshes anyway */ });
+  }
+
   return (
     <section aria-labelledby="fleet-title" className="fleet-section">
       <div className="host-inventory-summary">
@@ -1024,6 +1296,7 @@ export function HostWorkspace({
                         )}
                       </th>
                       <td data-cell="agent">
+                        {h.revoked_at && <span className="measurement--danger">Revoked</span>}
                         <span
                           className={
                             failure
@@ -1097,10 +1370,12 @@ export function HostWorkspace({
             <h2 id="host-inspector-title" ref={inspectorHeading} tabIndex={-1}>{host ? host.hostname : "Host inspector"}</h2>
             <div className="host-inspector-head-actions">
               {host && (
-                <Badge tone={host.status === "online" && !failure ? "success" : "warning"}>
-                  {host.status === "online" ? "Online" : "Offline"}
-                  {failure ? " (cached)" : ""}
-                </Badge>
+                host.revoked_at
+                  ? <Badge tone="danger">Revoked</Badge>
+                  : <Badge tone={host.status === "online" && !failure ? "success" : "warning"}>
+                      {host.status === "online" ? "Online" : "Offline"}
+                      {failure ? " (cached)" : ""}
+                    </Badge>
               )}
               <a className="mobile-pane-jump" href="#host-inventory-list">↑ Hosts</a>
             </div>
@@ -1212,6 +1487,13 @@ export function HostWorkspace({
                   {incidentsStale && openIncidents !== null && <p className="tiny">Cached incident records; the latest refresh failed.</p>}
                   <p className="tiny">Measured signals only. No root cause inferred.</p>
                 </section>
+                <HostControls
+                  key={`controls-${host.id}`}
+                  host={host}
+                  defaults={fleet?.thresholds ?? { cpu_percent: null, memory_percent: null, disk_percent: null }}
+                  onFleetRefresh={refreshFleetLocal}
+                  onHostDeleted={handleHostDeleted}
+                />
                 <details className="host-metadata">
                   <summary>Host identity &amp; last contact</summary>
                   <p className="tiny">OS and capacity unavailable · Uptime: Not collected</p>
@@ -1222,6 +1504,13 @@ export function HostWorkspace({
                     <dd>{host.version || "Unavailable"}{host.protocol_version ? ` · protocol v${host.protocol_version}` : " · legacy (no hello)"}</dd>
                     <dt>Negotiated capabilities</dt>
                     <dd>{host.capabilities.length ? host.capabilities.join(", ") : "None reported"}</dd>
+                    <dt>Credential status</dt>
+                    <dd>
+                      {host.revoked_at
+                        ? <>Revoked <time dateTime={host.revoked_at}>{stamp(host.revoked_at)}</time></>
+                        : "Active"}
+                      {host.last_rotated_at ? <> · last rotated <time dateTime={host.last_rotated_at}>{stamp(host.last_rotated_at)}</time></> : ""}
+                    </dd>
                     <dt>Last agent contact</dt>
                     <dd>
                       {stamp(host.last_seen_at)} · {age(host.last_seen_at, now)}
