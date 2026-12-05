@@ -1,6 +1,7 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { CSRF_COOKIE, CSRF_HEADER } from "@opspilot/contracts";
 import { db, hashSecret } from "./db";
+import { resolveClientIp } from "./ratelimit";
 
 export { CSRF_COOKIE, CSRF_HEADER };
 
@@ -134,7 +135,35 @@ type SessionRow = {
 };
 
 // Throttle last_seen_at writes: at most one UPDATE per session per 30s.
-const lastSeenTouch = new Map<string, number>();
+// Exported (read-only use) so tests can seed and inspect the map; pruning is done by
+// pruneLastSeenTouch below so the map can never leak unbounded memory.
+export const lastSeenTouch = new Map<string, number>();
+
+/** Hard bound on the in-memory lastSeenTouch map so it can never grow without limit. */
+export const LAST_SEEN_TOUCH_MAX_ENTRIES = 10_000;
+
+/**
+ * Evicts lastSeenTouch entries older than the idle timeout, then (when the map still
+ * exceeds the bounded size) evicts the oldest entries until it is back within the cap.
+ * Exported for tests; called on every authenticated request.
+ */
+export function pruneLastSeenTouch(now: number = Date.now()): void {
+  const maxAge = SESSION_IDLE_TIMEOUT_SECONDS * 1000;
+  for (const [key, at] of lastSeenTouch) {
+    if (now - at > maxAge) lastSeenTouch.delete(key);
+  }
+  if (lastSeenTouch.size > LAST_SEEN_TOUCH_MAX_ENTRIES) {
+    const oldest = [...lastSeenTouch.entries()].sort((a, b) => a[1] - b[1]);
+    for (let i = 0; i < oldest.length - LAST_SEEN_TOUCH_MAX_ENTRIES; i++) {
+      lastSeenTouch.delete(oldest[i][0]);
+    }
+  }
+}
+
+/** Current number of tracked last_seen touches (test/observability hook). */
+export function lastSeenTouchCount(): number {
+  return lastSeenTouch.size;
+}
 
 /**
  * Full server-side session validation: HMAC + exp, then the PostgreSQL row must
@@ -163,6 +192,7 @@ export async function authenticateRequest(
   if (now - row.last_seen_at.getTime() > SESSION_IDLE_TIMEOUT_SECONDS * 1000) return null;
 
   const lastTouch = lastSeenTouch.get(sessionHash) ?? 0;
+  pruneLastSeenTouch(now);
   if (now - lastTouch > 30_000) {
     lastSeenTouch.set(sessionHash, now);
     void db`UPDATE sessions SET last_seen_at=NOW() WHERE session_hash=${sessionHash}`
@@ -177,10 +207,14 @@ export async function isAuthed(req: Request): Promise<boolean> {
   return (await authenticateRequest(req)) !== null;
 }
 
-/** Persists a freshly issued session row. */
-export async function storeSession(session: IssuedSession, req?: Request): Promise<void> {
+/** Persists a freshly issued session row. `remote` is the Bun server socket info, when available. */
+export async function storeSession(
+  session: IssuedSession,
+  req?: Request,
+  remote?: { remoteAddress?: string | null },
+): Promise<void> {
   await db`INSERT INTO sessions(session_hash,csrf_hash,expires_at,user_agent,ip)
-    VALUES(${session.sessionHash},${session.csrfHash},${session.expiresAt},${req?.headers.get("user-agent")?.slice(0, 200) ?? null},${req ? (clientIp(req) ?? null) : null})`;
+    VALUES(${session.sessionHash},${session.csrfHash},${session.expiresAt},${req?.headers.get("user-agent")?.slice(0, 200) ?? null},${req ? clientIp(req, remote) : null})`;
 }
 
 /** Marks the session matching this raw token revoked (logout). */
@@ -256,14 +290,31 @@ export function checkCsrfToken(req: Request, session: AdminSession): boolean {
   return expected.length === actual.length && timingSafeEqual(expected, actual);
 }
 
-/** Best-effort client IP for session records/rate limits; Bun exposes it on the server info. */
-export function clientIp(req: Request): string | null {
-  const forwarded = req.headers.get("x-forwarded-for");
-  if (forwarded) {
-    const first = forwarded.split(",")[0]?.trim();
-    if (first && first.length <= 45) return first;
+/**
+ * Best-effort client IP for session records. `X-Forwarded-For` is NEVER trusted blindly:
+ * - When the socket `info` is supplied, the resolution is delegated to
+ *   `resolveClientIp` (trusted-proxy right-to-left walk) from `./ratelimit`.
+ * - When `info` is omitted, the forwarded header is only honored when
+ *   `TRUSTED_PROXY_IPS` is explicitly configured AND the direct peer (the rightmost
+ *   forwarded hop) matches it; otherwise `null` is returned so a spoofed
+ *   `X-Forwarded-For` from an untrusted direct peer is ignored.
+ */
+export function clientIp(req: Request, info?: { remoteAddress?: string | null }): string | null {
+  if (info) {
+    const resolved = resolveClientIp(req, info);
+    return resolved === "unknown" ? null : resolved;
   }
-  return null;
+  const trusted = (process.env.TRUSTED_PROXY_IPS ?? "").trim();
+  if (!trusted) return null;
+  const forwarded = req.headers.get("x-forwarded-for");
+  if (!forwarded) return null;
+  const hops = forwarded.split(",").map((hop) => hop.trim()).filter(Boolean);
+  const peer = hops[hops.length - 1];
+  if (!peer) return null;
+  const resolved = resolveClientIp(req, { remoteAddress: peer }, trusted);
+  // The presumed direct peer did not match a trusted proxy: the header is not trustworthy.
+  if (resolved === peer || resolved === "unknown") return null;
+  return resolved.length <= 45 ? resolved : null;
 }
 
 const attrs = (maxAge: number) =>

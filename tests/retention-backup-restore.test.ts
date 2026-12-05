@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runMetricRetention } from "../apps/worker/src/jobs";
+import { runMetricRetention, runOperationalRetention, operationalRetentionConfig, retentionDays } from "../apps/worker/src/jobs";
 import { compareDatabases, verifyArchive, verifyChecksumSidecar } from "../tools/validate-backup-restore";
 import { providerTestDatabaseAvailable, withProviderTestDb } from "./helpers/provider-test-db";
 
@@ -129,6 +129,111 @@ integration("retention prunes raw samples into hourly rollups and preserves roll
     await runMetricRetention(db);
     const stale = await db<{ n: number }[]>`SELECT COUNT(*)::int AS n FROM metric_samples_hourly WHERE hour < NOW() - INTERVAL '90 days'`;
     expect(stale[0].n).toBe(0);
+  });
+});
+
+// --- Operational DB retention (sessions / audit_events / config_snapshots) ---
+
+test("operational retention windows default to 90d and clamp to 7..3650", () => {
+  delete process.env.AUDIT_RETENTION_DAYS;
+  delete process.env.CONFIG_SNAPSHOT_RETENTION_DAYS;
+  expect(retentionDays("AUDIT_RETENTION_DAYS", 90)).toBe(90);
+  expect(operationalRetentionConfig()).toEqual({ auditDays: 90, configSnapshotDays: 90 });
+  process.env.AUDIT_RETENTION_DAYS = "not-a-number";
+  expect(retentionDays("AUDIT_RETENTION_DAYS", 90)).toBe(90);
+  process.env.AUDIT_RETENTION_DAYS = "1";
+  expect(retentionDays("AUDIT_RETENTION_DAYS", 90)).toBe(7); // clamped up to the minimum
+  process.env.AUDIT_RETENTION_DAYS = "999999";
+  expect(retentionDays("AUDIT_RETENTION_DAYS", 90)).toBe(3650); // clamped down to the maximum
+  process.env.AUDIT_RETENTION_DAYS = "45";
+  process.env.CONFIG_SNAPSHOT_RETENTION_DAYS = "60";
+  expect(operationalRetentionConfig()).toEqual({ auditDays: 45, configSnapshotDays: 60 });
+  delete process.env.AUDIT_RETENTION_DAYS;
+  delete process.env.CONFIG_SNAPSHOT_RETENTION_DAYS;
+});
+
+integration("operational retention prunes sessions, audit events and superseded config snapshots but keeps protected rows", async () => {
+  await withProviderTestDb(async (db, databaseUrl) => {
+    await migrate(databaseUrl);
+    const [agent] = await db<{ id: string }[]>`INSERT INTO agents (hostname, token_hash) VALUES ('ops-retention-host', 'hash') RETURNING id`;
+    const [incident] = await db<{ id: string }[]>`INSERT INTO incidents (agent_id, title, category) VALUES (${agent.id}, 'retention incident', 'disk') RETURNING id`;
+
+    const DAY = 86_400_000;
+    const now = Date.now();
+    const insertSession = (hash: string, expiresAt: Date, revokedAt: Date | null) =>
+      db`INSERT INTO sessions (session_hash, csrf_hash, expires_at, revoked_at)
+        VALUES (${hash}, ${`${hash}-csrf`}, ${expiresAt}, ${revokedAt})`;
+    await insertSession("live", new Date(now + DAY), null);                          // kept
+    await insertSession("expired-old", new Date(now - 40 * DAY), null);              // deleted (expired > 30d ago)
+    await insertSession("revoked-old", new Date(now + DAY), new Date(now - 40 * DAY)); // deleted (revoked > 30d ago)
+    await insertSession("revoked-recent", new Date(now + DAY), new Date(now - DAY));  // kept (revoked < 30d ago)
+
+    const audit = (action: string, createdAt: Date) =>
+      db`INSERT INTO audit_events (action, target_id, data, created_at) VALUES (${action}, NULL, ${{}}::jsonb, ${createdAt})`;
+    await audit("audit-old", new Date(now - 100 * DAY)); // deleted (default 90d window)
+    await audit("audit-recent", new Date(now - DAY));     // kept
+
+    const snap = (file: string, capturedAt: Date, incidentId: string | null = null) =>
+      db<{ id: string }[]>`INSERT INTO config_snapshots (agent_id, file_path, checksum_sha256, captured_at, incident_id)
+        VALUES (${agent.id}, ${file}, 'sha256', ${capturedAt}, ${incidentId}) RETURNING id`;
+    await snap("/etc/a.conf", new Date(now - 100 * DAY));                          // superseded -> deleted
+    await snap("/etc/a.conf", new Date(now - 10 * DAY));                           // latest per (agent,file) -> kept
+    await snap("/etc/b.conf", new Date(now - 100 * DAY));                          // latest per (agent,file) -> kept
+    await snap("/etc/c.conf", new Date(now - 100 * DAY), incident.id);             // incident-linked -> kept
+    const [linked] = await snap("/etc/d.conf", new Date(now - 100 * DAY));         // referenced by a change link -> kept
+    await db`INSERT INTO incident_change_links (incident_id, config_snapshot_id, status) VALUES (${incident.id}, ${linked.id}, 'linked')`;
+
+    expect(await runOperationalRetention(db)).toBe(true);
+
+    const sessionsLeft = await db<{ session_hash: string }[]>`SELECT session_hash FROM sessions ORDER BY session_hash`;
+    expect(sessionsLeft.map((r) => r.session_hash)).toEqual(["live", "revoked-recent"]);
+    const auditLeft = await db<{ action: string }[]>`SELECT action FROM audit_events ORDER BY action`;
+    expect(auditLeft.map((r) => r.action)).toEqual(["audit-recent"]);
+    const snapsLeft = await db<{ file_path: string }[]>`SELECT file_path FROM config_snapshots ORDER BY file_path`;
+    expect(snapsLeft.map((r) => r.file_path)).toEqual(["/etc/a.conf", "/etc/b.conf", "/etc/c.conf", "/etc/d.conf"]);
+
+    // Idempotent: a second run removes nothing.
+    expect(await runOperationalRetention(db)).toBe(false);
+
+    // Env override: AUDIT_RETENTION_DAYS=7 also prunes a 10-day-old audit row.
+    await audit("audit-10d", new Date(now - 10 * DAY));
+    process.env.AUDIT_RETENTION_DAYS = "7";
+    try {
+      expect(await runOperationalRetention(db)).toBe(true);
+    } finally {
+      delete process.env.AUDIT_RETENTION_DAYS;
+    }
+    const auditLeft2 = await db<{ action: string }[]>`SELECT action FROM audit_events ORDER BY action`;
+    expect(auditLeft2.map((r) => r.action)).toEqual(["audit-recent"]);
+  });
+});
+
+integration("worker exits 0 on SIGTERM after finishing its current tick", async () => {
+  await withProviderTestDb(async (_db, databaseUrl) => {
+    await migrate(databaseUrl);
+    const child = Bun.spawn([process.execPath, "--no-env-file", "apps/worker/src/index.ts"], {
+      cwd: root,
+      env: {
+        PATH: process.env.PATH || "",
+        DATABASE_URL: databaseUrl,
+        NODE_ENV: "development",
+        INVESTIGATION_POLL_MS: "500",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    try {
+      await Bun.sleep(1_500); // let it start and run at least one tick
+      child.kill("SIGTERM");
+      const code = await Promise.race([child.exited, Bun.sleep(10_000).then(() => null)]);
+      expect(code).toBe(0);
+      const output = `${await new Response(child.stdout).text()}\n${await new Response(child.stderr).text()}`;
+      expect(output).toContain("OpsPilot worker started");
+      expect(output).toContain("Worker stopped cleanly");
+    } finally {
+      if (child.exitCode === null) child.kill("SIGKILL");
+      await child.exited;
+    }
   });
 });
 

@@ -9,5 +9,8 @@ COPY packages/contracts/package.json packages/contracts/package.json
 RUN bun install --frozen-lockfile
 COPY apps/worker apps/worker
 COPY packages packages
+# Run as the unprivileged bun user; hand ownership of the workspace to it.
+RUN chown -R bun:bun /workspace
+USER bun
 ENV NODE_ENV=production
 CMD ["bun","apps/worker/src/index.ts"]

@@ -5,7 +5,7 @@ services:
     environment:
       POSTGRES_DB: opspilot
       POSTGRES_USER: opspilot
-      POSTGRES_PASSWORD: opspilot_dev
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-opspilot_dev}
     ports:
       - "127.0.0.1:5433:5432"
     volumes:
@@ -23,7 +23,7 @@ services:
       dockerfile: infra/docker/Dockerfile.hub
     command: ["bun", "--no-env-file", "tools/migrate.ts"]
     environment:
-      DATABASE_URL: postgres://opspilot:opspilot_dev@db:5432/opspilot
+      DATABASE_URL: postgres://opspilot:${POSTGRES_PASSWORD:-opspilot_dev}@db:5432/opspilot
     depends_on:
       db:
         condition: service_healthy
@@ -35,7 +35,7 @@ services:
       dockerfile: infra/docker/Dockerfile.hub
     env_file: .env
     environment:
-      DATABASE_URL: postgres://opspilot:opspilot_dev@db:5432/opspilot
+      DATABASE_URL: postgres://opspilot:${POSTGRES_PASSWORD:-opspilot_dev}@db:5432/opspilot
       NODE_ENV: production
       PORT: 3001
     ports:
@@ -45,6 +45,12 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "bun", "-e", "fetch('http://127.0.0.1:3001/healthz').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
     restart: unless-stopped
   worker:
     profiles: ["full"]
@@ -53,13 +59,19 @@ services:
       dockerfile: infra/docker/Dockerfile.worker
     env_file: .env
     environment:
-      DATABASE_URL: postgres://opspilot:opspilot_dev@db:5432/opspilot
+      DATABASE_URL: postgres://opspilot:${POSTGRES_PASSWORD:-opspilot_dev}@db:5432/opspilot
       NODE_ENV: production
     depends_on:
       db:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "bun", "-e", "(async()=>{try{const {SQL}=await import('bun');const db=new SQL(process.env.DATABASE_URL);await db.unsafe('select 1');await db.close();process.exit(0)}catch{process.exit(1)}})()"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
     restart: unless-stopped
   web:
     profiles: ["full"]
@@ -71,6 +83,12 @@ services:
     ports:
       - "127.0.0.1:3000:3000"
     depends_on: [hub]
+    healthcheck:
+      test: ["CMD", "bun", "-e", "fetch('http://127.0.0.1:3000/').then((r)=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
     restart: unless-stopped
   agent:
     profiles: ["agent"]

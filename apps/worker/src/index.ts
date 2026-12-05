@@ -1,7 +1,7 @@
 import { SQL } from "bun";
 import { readProviderMasterKey } from "@opspilot/ai/credentials";
 import { runDueEndpointChecks } from "./endpoint-scheduler";
-import { runMetricRetention, runOneInvestigation, runOneProviderTest, type WorkerReliabilityOptions } from "./jobs";
+import { runMetricRetention, runOperationalRetention, runOneInvestigation, runOneProviderTest, type WorkerReliabilityOptions } from "./jobs";
 import { indexPendingMemoryEmbeddings } from "./memory-embeddings";
 
 if (!process.env.DATABASE_URL) {
@@ -39,18 +39,43 @@ if (!masterKey) {
   console.error("AI provider encryption is unavailable; AI jobs are paused. Configure AI_PROVIDER_ENCRYPTION_KEY.");
 }
 
+// Graceful shutdown: on SIGINT/SIGTERM finish the current tick cleanly, close the DB
+// pool and exit 0 instead of being killed mid-write.
+let shuttingDown = false;
+let wake: (() => void) | null = null;
+const sleepUntilNextTick = () =>
+  Promise.race([
+    Bun.sleep(interval),
+    new Promise<void>((resolve) => {
+      wake = resolve;
+    }),
+  ]);
+const requestShutdown = (signal: string) => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`Worker received ${signal}; finishing current tick and shutting down`);
+  wake?.();
+};
+process.on("SIGINT", () => requestShutdown("SIGINT"));
+process.on("SIGTERM", () => requestShutdown("SIGTERM"));
+
 // Never overlap polls in one worker; DB SKIP LOCKED protects multiple workers.
-while (true) {
+while (!shuttingDown) {
   try {
     await runOneInvestigation(db, masterKey, undefined, reliability);
     await runOneProviderTest(db, masterKey);
     await runDueEndpointChecks(db);
     await runMetricRetention(db);
+    await runOperationalRetention(db);
     // Opt-in embedding indexer: no-op unless OPSPILOT_MEMORY_EMBEDDINGS_ENABLED=true,
     // a master key exists and an embedding-capable provider is configured.
     await indexPendingMemoryEmbeddings(db, masterKey);
   } catch {
     console.error("Worker poll failed");
   }
-  await Bun.sleep(interval);
+  if (shuttingDown) break;
+  await sleepUntilNextTick();
 }
+await db.close();
+console.log("Worker stopped cleanly");
+process.exit(0);
