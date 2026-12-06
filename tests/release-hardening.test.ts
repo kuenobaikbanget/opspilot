@@ -408,6 +408,10 @@ test("release-pr.yml is SHA-pinned, least-privilege and never creates the GitHub
   // Release Please config: simple strategy keeps package.json / workspace versions / bun.lock intact.
   const config = JSON.parse(read("release-please-config.json"));
   expect(config["skip-github-release"]).toBe(true);
+  // Start scanning after the origin/main PR #43 merge (no v0.1.0 tag exists yet),
+  // so Release Please does not re-walk all pre-0.1.0 history.
+  expect(config["bootstrap-sha"]).toBe("0bd76e92ed2b87a86ad53e67d4ae6b8a35022792");
+  expect(SHA1_RE.test(config["bootstrap-sha"])).toBe(true);
   expect(config.packages["."].releaseType ?? config.packages["."]["release-type"]).toBe("simple");
   expect(config.packages["."]["skip-github-release"]).toBe(true);
   expect(JSON.stringify(config)).not.toContain('"node"');
