@@ -197,6 +197,32 @@ test("release.yml builds amd64 and arm64, ships SHA256SUMS, signs, attests and g
   expect(release.includes("*.spdx.json")).toBe(true);
 });
 
+/** Check whether a release publish job scans tarball archives using sbom-action `file:` rather than `path:`. */
+function sbomActionsUseFileForTarballs(publishBlock: string): boolean {
+  const sbomBlocks = publishBlock.match(/uses:\s*anchore\/sbom-action@[\s\S]*?(?=\n\s+- name:|\n*$)/g) ?? [];
+  if (sbomBlocks.length === 0) return false;
+  return sbomBlocks.every(
+    (block) => /\n\s+file:\s+[^\n]+\.tar\.gz(?:\s|$)/.test(block) && !/\n\s+path:\s+[^\n]+\.tar\.gz(?:\s|$)/.test(block),
+  );
+}
+
+test("release.yml publish job configures sbom-action file input, attestations permission, and cosign legacy outputs", () => {
+  const publish = jobBlock(read(".github/workflows/release.yml"), "publish");
+  expect(publish).toContain("attestations: write");
+  expect(sbomActionsUseFileForTarballs(publish)).toBe(true);
+  expect(publish).toContain("--new-bundle-format=false");
+  expect(publish).toContain("--output-signature");
+  expect(publish).toContain("--output-certificate");
+
+  // Negative checks: path: on a .tar.gz fails syft scan dir:, even if another step uses file:.
+  expect(
+    sbomActionsUseFileForTarballs(
+      `      - name: Generate SPDX SBOM amd64\n        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56\n        with:\n          file: \${{ runner.temp }}/release/opspilot-agent_0.1.0_linux_amd64.tar.gz\n          format: spdx-json\n      - name: Generate SPDX SBOM arm64\n        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56\n        with:\n          path: \${{ runner.temp }}/release/opspilot-agent_0.1.0_linux_arm64.tar.gz\n          format: spdx-json`,
+    ),
+  ).toBe(false);
+  expect(sbomActionsUseFileForTarballs("      - name: No SBOM step")).toBe(false);
+});
+
 test("packages.yml publishes amd64+arm64, embeds and attests SBOMs", () => {
   const packages = read(".github/workflows/packages.yml");
   expect(packages.includes("linux/amd64,linux/arm64")).toBe(true);
