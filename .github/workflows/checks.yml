@@ -131,7 +131,16 @@ jobs:
           ref: ${{ inputs.ref || github.ref }}
           persist-credentials: false
       - name: Validate the full compose configuration (all profiles)
-        run: docker compose -f compose.yaml -f compose.tls.yaml --profile full --profile agent config --quiet
+        shell: bash
+        run: |
+          set -euo pipefail
+          created_env=0
+          if [[ ! -f .env ]]; then
+            cp .env.example .env
+            created_env=1
+          fi
+          trap 'if (( created_env )); then rm -f .env; fi' EXIT
+          docker compose -f compose.yaml -f compose.tls.yaml --profile full --profile agent config --quiet
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Build the hub image locally (never pushed)

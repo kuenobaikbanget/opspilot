@@ -287,7 +287,8 @@ test("checks.yml docker-smoke validates compose config, builds all 4 Dockerfiles
   expect(job.slice(permAt, permAt + 200)).toContain("contents: read");
   expect(job.slice(permAt, permAt + 200)).not.toMatch(/(packages|id-token|contents:\s*write)/);
   expect(job).toContain("persist-credentials: false");
-  // Compose configuration is validated with every profile enabled.
+  // Compose configuration is validated with every profile enabled (and seeded from .env.example when .env is absent on CI).
+  expect(job).toContain(".env.example");
   expect(job).toContain(
     "docker compose -f compose.yaml -f compose.tls.yaml --profile full --profile agent config --quiet",
   );
