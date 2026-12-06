@@ -21,6 +21,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      commit: ${{ steps.version.outputs.commit }}
       version: ${{ steps.version.outputs.version }}
       major: ${{ steps.version.outputs.major }}
       minor: ${{ steps.version.outputs.minor }}
@@ -28,11 +30,17 @@ jobs:
       major-alias: ${{ steps.version.outputs.major-alias }}
       repository: ${{ steps.version.outputs.repository }}
     steps:
+      - name: Check out the repository with full history and tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - name: Validate tag and derive safe image metadata
         id: version
         shell: bash
         env:
           RELEASE_TAG: ${{ inputs.version }}
+          DISPATCHED_TAG: ${{ github.event.inputs.tag || '' }}
         run: |
           set -euo pipefail
           number='(0|[1-9][0-9]*)'
@@ -47,8 +55,34 @@ jobs:
             echo '::error::Version exceeds the Docker tag limit of 128 characters.'
             exit 1
           fi
-          if [[ "$GITHUB_EVENT_NAME" != push || "$GITHUB_REF" != "refs/tags/$RELEASE_TAG" ]]; then
-            echo '::error::Container publishing requires the matching version tag push.'
+          # The tag must exist in this repository and point at a commit contained in origin/main.
+          tag_commit="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}" 2>/dev/null)" || {
+            echo "::error::Tag '${RELEASE_TAG}' does not exist in the repository."
+            exit 1
+          }
+          case "$GITHUB_EVENT_NAME" in
+            push)
+              # Tag-push runs publish only on the exact matching tag ref.
+              if [[ "$GITHUB_REF" != "refs/tags/$RELEASE_TAG" ]]; then
+                echo '::error::Container publishing requires the matching version tag push.'
+                exit 1
+              fi
+              ;;
+            workflow_dispatch)
+              # Manual runs publish only the tag that was actually dispatched (validated by the caller).
+              if [[ -z "$DISPATCHED_TAG" || "$DISPATCHED_TAG" != "$RELEASE_TAG" ]]; then
+                echo '::error::workflow_dispatch publishing requires inputs.version to equal the dispatched tag input.'
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::Unsupported event '${GITHUB_EVENT_NAME}' for container publishing."
+              exit 1
+              ;;
+          esac
+          git show-ref --verify refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$tag_commit" refs/remotes/origin/main; then
+            echo '::error::Release tags must point to a commit contained in origin/main.'
             exit 1
           fi
           core="${version%%-*}"
@@ -62,6 +96,8 @@ jobs:
             major_alias=false
           fi
           {
+            echo "tag=$RELEASE_TAG"
+            echo "commit=$tag_commit"
             echo "version=$version"
             echo "major=$major"
             echo "minor=$minor"
@@ -84,9 +120,10 @@ jobs:
       matrix:
         component: [hub, worker, web, agent]
     steps:
-      - name: Check out release source
+      - name: Check out the validated release tag commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.validate.outputs.commit }}
           persist-credentials: false
       - name: Set up ARM64 emulation
         uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
@@ -114,7 +151,7 @@ jobs:
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.version=${{ needs.validate.outputs.version }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ needs.validate.outputs.commit }}
       - name: Build and publish both Linux architectures
         id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6

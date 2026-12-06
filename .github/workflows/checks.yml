@@ -5,6 +5,12 @@ on:
     branches: ["**"]
   pull_request:
   workflow_call:
+    inputs:
+      ref:
+        description: "Optional commit SHA / branch / tag to check out in jobs (defaults to the triggering ref)"
+        required: false
+        type: string
+        default: ""
   workflow_dispatch:
 
 permissions:
@@ -39,6 +45,7 @@ jobs:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref || github.ref }}
           persist-credentials: false
       - name: Set up Bun 1.4.2
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -81,6 +88,7 @@ jobs:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref || github.ref }}
           persist-credentials: false
       - name: Set up Go from agent/go.mod
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.1
@@ -91,5 +99,173 @@ jobs:
         run: go test -mod=readonly ./...
       - name: Static checks for the Go agent
         run: go vet -mod=readonly ./...
+      - name: Cross-compile static Linux binaries for amd64 and arm64
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            out="$RUNNER_TEMP/opspilot-agent-linux-$arch"
+            mkdir -p "$out"
+            GOARCH="$arch" go build -mod=readonly -trimpath -ldflags='-s -w' -o "$out/opspilot-agent" ./cmd/opspilot-agent
+            test -x "$out/opspilot-agent"
+            test -s "$out/opspilot-agent"
+            echo "built static linux/$arch binary: $out/opspilot-agent ($(wc -c <"$out/opspilot-agent") bytes)"
+          done
+          ls -la "$RUNNER_TEMP"/opspilot-agent-linux-*/
       - name: Dependency vulnerability scan (Go)
         run: go run -mod=readonly golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+
+  docker-smoke:
+    name: Docker — compose config, local image builds & startup smoke tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+      - name: Validate the full compose configuration (all profiles)
+        shell: bash
+        run: |
+          set -euo pipefail
+          created_env=0
+          if [[ ! -f .env ]]; then
+            cp .env.example .env
+            created_env=1
+          fi
+          trap 'if (( created_env )); then rm -f .env; fi' EXIT
+          docker compose -f compose.yaml -f compose.tls.yaml --profile full --profile agent config --quiet
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build the hub image locally (never pushed)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: infra/docker/Dockerfile.hub
+          load: true
+          push: false
+          provenance: false
+          tags: opspilot-smoke-hub:latest
+      - name: Build the worker image locally (never pushed)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: infra/docker/Dockerfile.worker
+          load: true
+          push: false
+          provenance: false
+          tags: opspilot-smoke-worker:latest
+      - name: Build the web image locally (never pushed)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: infra/docker/Dockerfile.web
+          load: true
+          push: false
+          provenance: false
+          tags: opspilot-smoke-web:latest
+      - name: Build the agent image locally (never pushed)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: infra/docker/Dockerfile.agent
+          load: true
+          push: false
+          provenance: false
+          tags: opspilot-smoke-agent:latest
+      - name: Smoke — worker fails fast without DATABASE_URL and has every module bundled
+        shell: bash
+        run: |
+          set -uo pipefail
+          out="$(docker run --rm opspilot-smoke-worker:latest 2>&1)" && rc=0 || rc=$?
+          echo "$out"
+          echo "worker exit code: $rc"
+          echo "$out" | grep -q 'DATABASE_URL missing' || {
+            echo '::error::worker must fail with "DATABASE_URL missing" when DATABASE_URL is unset'
+            exit 1
+          }
+          if echo "$out" | grep -q 'Cannot find module'; then
+            echo '::error::worker image is missing bundled cross-app imports (../../hub/src/*)'
+            exit 1
+          fi
+      - name: Smoke — hub starts with dummy env and logs its listening line
+        shell: bash
+        run: |
+          set -euo pipefail
+          cid="$(docker run --rm -d --name opspilot-smoke-hub \
+            --env DATABASE_URL='postgres://opspilot:opspilot@127.0.0.1:5432/opspilot' \
+            --env NODE_ENV=production \
+            --env ADMIN_PASSWORD_HASH='$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQ$ZmFrZWZha2VoYXNoZm9yc21va2U' \
+            --env SESSION_SECRET='smoke-test-session-secret-0123456789abcdef' \
+            --publish 127.0.0.1:3001:3001 \
+            opspilot-smoke-hub:latest)"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            if docker logs "$cid" 2>&1 | grep -q 'OpsPilot Hub listening'; then break; fi
+            if ! docker inspect --format='{{.State.Running}}' "$cid" 2>/dev/null | grep -q true; then
+              echo '::error::hub container exited before it started listening'
+              docker logs "$cid" || true
+              exit 1
+            fi
+            sleep 1
+          done
+          logs="$(docker logs "$cid" 2>&1)"
+          echo "$logs"
+          echo "$logs" | grep -q 'OpsPilot Hub listening' || {
+            echo '::error::hub did not log "OpsPilot Hub listening"'
+            exit 1
+          }
+          if echo "$logs" | grep -q 'Cannot find module'; then
+            echo '::error::hub image has unbundled module imports'
+            exit 1
+          fi
+      - name: Smoke — web starts via next start and serves HTTP < 500
+        shell: bash
+        run: |
+          set -uo pipefail
+          cid="$(docker run --rm -d --name opspilot-smoke-web \
+            --publish 127.0.0.1:3000:3000 \
+            opspilot-smoke-web:latest)"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          ready=""
+          for _ in $(seq 1 60); do
+            logs="$(docker logs "$cid" 2>&1 || true)"
+            if echo "$logs" | grep -q 'Ready in'; then ready="log"; break; fi
+            code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:3000/ 2>/dev/null || true)"
+            if [[ "$code" =~ ^[1-4][0-9][0-9]$ ]]; then ready="http $code"; break; fi
+            if ! docker inspect --format='{{.State.Running}}' "$cid" 2>/dev/null | grep -q true; then
+              echo '::error::web container exited before becoming ready'
+              echo "$logs"
+              exit 1
+            fi
+            sleep 2
+          done
+          logs="$(docker logs "$cid" 2>&1 || true)"
+          echo "$logs"
+          code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:3000/ 2>/dev/null || true)"
+          echo "GET http://127.0.0.1:3000/ -> HTTP ${code:-unreachable}"
+          if [[ -z "$ready" && ! "$code" =~ ^[1-4][0-9][0-9]$ ]]; then
+            echo '::error::web neither printed "Ready in" nor answered HTTP < 500 on http://127.0.0.1:3000/'
+            exit 1
+          fi
+          if echo "$logs" | grep -q 'Cannot find module'; then
+            echo '::error::web image has unbundled module imports'
+            exit 1
+          fi
+      - name: Smoke — agent binary executes in the non-root Alpine image and prints usage
+        shell: bash
+        run: |
+          set -uo pipefail
+          out="$(docker run --rm opspilot-smoke-agent:latest --help 2>&1)" && rc=0 || rc=$?
+          echo "$out"
+          echo "agent --help exit code: $rc"
+          echo "$out" | grep -q 'Usage: opspilot-agent \[enroll\]' || {
+            echo '::error::agent --help must print "Usage: opspilot-agent [enroll]"'
+            exit 1
+          }

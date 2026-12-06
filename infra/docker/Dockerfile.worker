@@ -8,6 +8,8 @@ COPY packages/ai/package.json packages/ai/package.json
 COPY packages/contracts/package.json packages/contracts/package.json
 RUN bun install --frozen-lockfile
 COPY apps/worker apps/worker
+# Worker imports shared privacy, memory-retrieval, and memory-dedup modules from Hub.
+COPY apps/hub/src apps/hub/src
 COPY packages packages
 # Run as the unprivileged bun user; hand ownership of the workspace to it.
 RUN chown -R bun:bun /workspace

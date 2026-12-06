@@ -1,0 +1,51 @@
+name: Release PR — changelog & SemVer version bump
+
+# Release Please maintains the changelog and the version in
+# .release-please-manifest.json via a Release PR on main. With
+# skip-github-release: true (release-please-action v5 skips
+# manifest.createReleases() entirely), merging a Release PR creates NEITHER the
+# v* git tag NOR the GitHub Release: release.yml stays the single
+# builder/publisher/signer for every version, and no tag exists automatically
+# after the merge.
+#
+# After merging a Release PR, create and push the v* tag yourself (that push
+# triggers release.yml). If a v* tag already exists for the version — e.g.
+# created by a workflow using the built-in GITHUB_TOKEN, which does NOT
+# trigger `on: push: tags` — run release.yml via workflow_dispatch with that
+# tag instead.
+#
+# If you later want Release Please itself to auto-create tags that trigger
+# release.yml, BOTH of these are required: remove/disable
+# skip-github-release: true AND supply a scoped Release App/PAT secret (the
+# built-in GITHUB_TOKEN cannot create a tag that triggers `on: push: tags`).
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write # push the release-please branch
+  pull-requests: write # open/update the Release PR
+
+concurrency:
+  group: release-pr-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-pr:
+    name: Create or update the Release PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out main with full history and tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Create or update the Release PR (changelog + version only; no tag, no GitHub Release)
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+          skip-github-release: true

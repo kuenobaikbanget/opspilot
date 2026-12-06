@@ -1,0 +1,13 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "skip-github-release": true,
+  "bootstrap-sha": "0bd76e92ed2b87a86ad53e67d4ae6b8a35022792",
+  "packages": {
+    ".": {
+      "release-type": "simple",
+      "component": "opspilot",
+      "skip-github-release": true,
+      "changelog-path": "CHANGELOG.md"
+    }
+  }
+}

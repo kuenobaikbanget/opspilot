@@ -98,6 +98,7 @@ services:
     environment:
       OPSPILOT_HUB_URL: http://hub:3001
       OPSPILOT_AGENT_STATE_PATH: /data/identity.json
+      OPSPILOT_QUEUE_PATH: /data/queue.jsonl
       OPSPILOT_ENROLL_TOKEN: ${OPSPILOT_ENROLL_TOKEN:-}
       OPSPILOT_PROC_ROOT: /host/proc
       OPSPILOT_DISK_PATH: /
