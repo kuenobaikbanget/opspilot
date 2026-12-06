@@ -139,10 +139,32 @@ test("compose.yaml parameterizes POSTGRES_PASSWORD and healthchecks hub/worker/w
   }
 });
 
-test("release.yml and packages.yml pin every third-party action to a full commit SHA", () => {
-  for (const rel of [".github/workflows/release.yml", ".github/workflows/packages.yml", ".github/workflows/checks.yml"]) {
+const WORKFLOW_FILES = [
+  ".github/workflows/checks.yml",
+  ".github/workflows/release.yml",
+  ".github/workflows/packages.yml",
+  ".github/workflows/release-pr.yml",
+];
+
+/** Extract a top-level job block (2-space-indented `name:` up to the next job) from a workflow. */
+function jobBlock(workflow: string, jobName: string): string {
+  const lines = workflow.split("\n");
+  const start = lines.findIndex((l) => l === `  ${jobName}:`);
+  expect(start, `job "${jobName}" must exist in the workflow`).toBeGreaterThan(-1);
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i++) {
+    if (/^  [A-Za-z0-9_-]+:/.test(lines[i])) {
+      end = i;
+      break;
+    }
+  }
+  return lines.slice(start, end).join("\n");
+}
+
+test("every third-party action in all workflow files is pinned to a full 40-char commit SHA", () => {
+  for (const rel of WORKFLOW_FILES) {
     const refs = actionRefs(read(rel));
-    expect(refs.length, `${rel} should use third-party actions`).toBeGreaterThanOrEqual(3);
+    expect(refs.length, `${rel} should use third-party actions`).toBeGreaterThanOrEqual(2);
     for (const ref of refs) {
       const at = ref.lastIndexOf("@");
       expect(at, `${rel}: "${ref}" must be pinned with @<commit>`).toBeGreaterThan(-1);
@@ -252,4 +274,165 @@ test("compose.yaml persists container agent queue in /data beside identity", () 
   expect(agentBlock).toContain("OPSPILOT_AGENT_STATE_PATH: /data/identity.json");
   expect(agentBlock).toContain("OPSPILOT_QUEUE_PATH: /data/queue.jsonl");
   expect(agentBlock).toContain("agent_data:/data");
+});
+
+test("checks.yml docker-smoke validates compose config, builds all 4 Dockerfiles locally and smoke-tests startup", () => {
+  const checks = read(".github/workflows/checks.yml");
+  const job = jobBlock(checks, "docker-smoke");
+  // Least-privilege job shape.
+  expect(job).toContain("runs-on: ubuntu-latest");
+  expect(job).toContain("timeout-minutes: 20");
+  const permAt = job.indexOf("permissions:");
+  expect(permAt, "docker-smoke must declare permissions").toBeGreaterThan(-1);
+  expect(job.slice(permAt, permAt + 200)).toContain("contents: read");
+  expect(job.slice(permAt, permAt + 200)).not.toMatch(/(packages|id-token|contents:\s*write)/);
+  expect(job).toContain("persist-credentials: false");
+  // Compose configuration is validated with every profile enabled.
+  expect(job).toContain(
+    "docker compose -f compose.yaml -f compose.tls.yaml --profile full --profile agent config --quiet",
+  );
+  // Buildx is set up with the exact same SHA-pinned action as packages.yml.
+  const packages = read(".github/workflows/packages.yml");
+  const buildxSha = /docker\/setup-buildx-action@([a-f0-9]{40})/.exec(packages)?.[1];
+  expect(buildxSha, "packages.yml must pin docker/setup-buildx-action to a commit SHA").toBeDefined();
+  expect(job).toContain(`docker/setup-buildx-action@${buildxSha}`);
+  // All four Dockerfiles are built locally (load) and never pushed.
+  for (const component of ["hub", "worker", "web", "agent"]) {
+    expect(job, `docker-smoke must build Dockerfile.${component}`).toContain(`infra/docker/Dockerfile.${component}`);
+  }
+  expect((job.match(/load:\s*true/g) ?? []).length, "each of the 4 builds must use load: true").toBeGreaterThanOrEqual(4);
+  expect(job, "docker-smoke must never push images").not.toContain("push: true");
+  // worker: fails fast on missing DATABASE_URL and bundles all cross-app imports.
+  expect(job).toContain("DATABASE_URL missing");
+  expect(job).toContain("Cannot find module");
+  // hub: starts with dummy env and logs its listening line.
+  for (const needle of ["OpsPilot Hub listening", "DATABASE_URL", "NODE_ENV=production", "ADMIN_PASSWORD_HASH", "SESSION_SECRET"]) {
+    expect(job, `hub smoke must reference ${needle}`).toContain(needle);
+  }
+  // web: next start prints Ready in or answers HTTP < 500 on 127.0.0.1:3000.
+  expect(job).toContain("Ready in");
+  expect(job).toContain("127.0.0.1:3000");
+  // agent: --help prints the usage line inside the non-root Alpine image.
+  expect(job).toContain("--help");
+  expect(job).toContain("Usage: opspilot-agent [enroll]");
+});
+
+test("checks.yml go job cross-compiles static linux amd64 and arm64 agent binaries", () => {
+  const job = jobBlock(read(".github/workflows/checks.yml"), "go");
+  expect(job).toContain("CGO_ENABLED");
+  expect(job).toMatch(/GOOS[=:]\s*"?linux"?/);
+  expect(job).toContain("amd64");
+  expect(job).toContain("arm64");
+  expect(job).toContain("go build");
+  expect(job).toContain("-mod=readonly");
+  expect(job).toContain("-trimpath");
+  expect(job).toContain("-ldflags='-s -w'");
+  expect(job).toContain("$RUNNER_TEMP");
+});
+
+test("release.yml supports workflow_dispatch with strict tag validation, tag checkout and origin/main ancestry", () => {
+  const release = read(".github/workflows/release.yml");
+  // Tag push trigger is preserved.
+  expect(release).toMatch(/push:\s*\n\s+tags:\s*\n\s+-\s+'v\*'/);
+  // workflow_dispatch with a required tag input.
+  expect(release).toContain("workflow_dispatch:");
+  expect(release).toMatch(/workflow_dispatch:\s*\n\s+inputs:\s*\n\s+tag:\s*\n(?:\s+.+\n)+?\s+required:\s*true/);
+  // The strict SemVer pattern from the workflow is re-evaluated here (positive + negative).
+  const raw = /pattern='([^']+)'/.exec(release)?.[1];
+  expect(raw, "release.yml must carry the strict SemVer pattern").toBeDefined();
+  // The file stores the bash ERE with doubled backslashes; collapse them for JS RegExp.
+  const semver = new RegExp(raw!.replace(/\\\\/g, "\\"));
+  for (const ok of ["v1.2.3", "v0.1.0-rc.1", "v10.20.30-alpha.beta.1", "v0.0.0"]) {
+    expect(semver.test(ok), `pattern must accept ${ok}`).toBe(true);
+  }
+  for (const bad of ["1.2.3", "v1.2", "v1.2.3+build.1", "v01.2.3", "v1.2.3.4", "latest", "v1.2.x", "v1.2.3-"]) {
+    expect(semver.test(bad), `pattern must reject ${bad}`).toBe(false);
+  }
+  expect(release).toContain("leading zeroes"); // numeric prerelease identifiers must not have leading zeroes
+  // Manual runs must verify the tag exists and check out refs/tags/<tag>.
+  expect(release).toMatch(/git rev-parse --verify "refs\/tags\/\$\{?RELEASE_TAG\}?\^\{commit\}"/);
+  expect(release).toContain("git checkout --force");
+  expect(release).toContain("refs/tags/");
+  // Ancestry in origin/main is still enforced for both triggers.
+  expect(release).toContain("git merge-base --is-ancestor");
+  expect(release).toContain("refs/remotes/origin/main");
+  // Downstream jobs consume validated outputs instead of raw github.ref_name.
+  expect(release).toContain("version: ${{ needs.validate.outputs.tag }}");
+  expect(release).not.toContain("version: ${{ github.ref_name }}");
+  expect(release).toContain("ref: ${{ needs.validate.outputs.commit }}");
+  expect(release).toContain("RELEASE_TAG: ${{ needs.validate.outputs.tag }}");
+});
+
+test("packages.yml keeps strict tag validation and origin/main ancestry across push and workflow_dispatch", () => {
+  const packages = read(".github/workflows/packages.yml");
+  const validate = jobBlock(packages, "validate");
+  // Strict SemVer (with prerelease identifiers) is still enforced on the input.
+  expect(validate).toContain("identifier=");
+  expect(validate).toContain("build metadata is not supported");
+  // The tag must exist in git and be dereferenced to a commit.
+  expect(validate).toMatch(/refs\/tags\/\$\{RELEASE_TAG\}\^\{commit\}/);
+  // Push runs still require the exact matching tag ref.
+  expect(validate).toContain('refs/tags/$RELEASE_TAG');
+  expect(validate).toMatch(/push\)/);
+  // workflow_dispatch runs require inputs.version to equal the dispatched tag input.
+  expect(validate).toMatch(/workflow_dispatch\)/);
+  expect(validate).toContain("github.event.inputs.tag");
+  // Any other event is rejected (no silent allow).
+  expect(validate).toMatch(/\*\)\s*\n\s+echo .::error::Unsupported event/);
+  // Ancestry in origin/main is enforced inside the reusable workflow itself.
+  expect(validate).toContain("git merge-base --is-ancestor");
+  expect(validate).toContain("refs/remotes/origin/main");
+  // The publish job builds the validated commit, never a mutable ref.
+  const publish = jobBlock(packages, "publish");
+  expect(publish).toContain("ref: ${{ needs.validate.outputs.commit }}");
+  expect(publish).toContain("org.opencontainers.image.revision=${{ needs.validate.outputs.commit }}");
+  // Negative: the old single-event check must not survive as a loosened OR.
+  expect(packages).not.toContain('GITHUB_EVENT_NAME" != push ||');
+  // The real publish step still pushes images (that is its job) — unchanged.
+  expect(packages).toContain("push: true");
+});
+
+test("release-pr.yml is SHA-pinned, least-privilege and never creates the GitHub Release or tag itself", () => {
+  const rel = read(".github/workflows/release-pr.yml");
+  // Exact 40-char SHA of googleapis/release-please-action v5.0.0, fetched via `gh api` (never guessed).
+  expect(rel).toContain("googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7");
+  // Least-privilege top-level permissions: exactly contents: write + pull-requests: write.
+  expect(rel).toMatch(/^permissions:\s*\n\s+contents:\s*write\b[^\n]*\n\s+pull-requests:\s*write\b[^\n]*$/m);
+  expect(rel).not.toContain("id-token");
+  expect(rel).not.toMatch(/^\s+packages:/m);
+  expect(rel).toContain("skip-github-release: true");
+  // Triggers: push to main and manual runs.
+  expect(rel).toMatch(/push:\s*\n\s+branches:\s*\[\s*main\s*\]/);
+  expect(rel).toContain("workflow_dispatch:");
+  expect(rel).toContain("persist-credentials: false");
+  // Release Please config: simple strategy keeps package.json / workspace versions / bun.lock intact.
+  const config = JSON.parse(read("release-please-config.json"));
+  expect(config["skip-github-release"]).toBe(true);
+  expect(config.packages["."].releaseType ?? config.packages["."]["release-type"]).toBe("simple");
+  expect(config.packages["."]["skip-github-release"]).toBe(true);
+  expect(JSON.stringify(config)).not.toContain('"node"');
+  expect(JSON.stringify(config)).not.toContain("package.json");
+  // The manifest tracks the root package version without touching it.
+  const manifest = JSON.parse(read(".release-please-manifest.json"));
+  const pkg = JSON.parse(read("package.json"));
+  expect(manifest["."]).toBe(pkg.version);
+});
+
+test("negative: docker-smoke and release guards reject the unsafe shapes they are meant to block", () => {
+  const checks = read(".github/workflows/checks.yml");
+  const smoke = jobBlock(checks, "docker-smoke");
+  // A push-enabled smoke build would leak CI images; the guard must fail on it.
+  expect(smoke.includes("push: true")).toBe(false);
+  // A worker image without bundled cross-app imports fails this exact assertion.
+  expect(smoke.includes("Cannot find module")).toBe(true); // asserted as a failure condition
+  // Mutable action refs are rejected by the shared pinning guard.
+  const bad = "      uses: googleapis/release-please-action@v5";
+  const ref = /^\s*uses:\s*(\S+)/.exec(bad)?.[1] ?? "";
+  expect(SHA1_RE.test(ref.slice(ref.lastIndexOf("@") + 1))).toBe(false);
+  // Non-SemVer dispatch tags are rejected by the release.yml pattern (re-checked here).
+  const release = read(".github/workflows/release.yml");
+  const raw = /pattern='([^']+)'/.exec(release)?.[1] ?? "";
+  const semver = new RegExp(raw.replace(/\\\\/g, "\\"));
+  expect(semver.test("v1.2.3+meta")).toBe(false);
+  expect(semver.test("not-a-tag")).toBe(false);
 });

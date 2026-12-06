@@ -1,0 +1,43 @@
+name: Release PR — changelog & SemVer version bump
+
+# Release Please maintains the changelog and the version in
+# .release-please-manifest.json via a Release PR on main. It never creates the
+# GitHub Release or the v* tag itself (skip-github-release: true): release.yml
+# stays the single builder/publisher/signer for every version.
+#
+# Note: tags created with the built-in GITHUB_TOKEN do not trigger `on: push:
+# tags` workflows. After merging a Release PR, either push the v* tag yourself
+# (which triggers release.yml), trigger release.yml via workflow_dispatch for
+# that tag, or configure a scoped Release App/PAT secret if you want
+# release-please to create tags that trigger the release automatically.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write # push the release-please branch
+  pull-requests: write # open/update the Release PR
+
+concurrency:
+  group: release-pr-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-pr:
+    name: Create or update the Release PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out main with full history and tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Create or update the Release PR (changelog + version only; no tag, no GitHub Release)
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+          skip-github-release: true

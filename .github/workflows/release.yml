@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish; must already exist in git (e.g. v1.2.3 or v1.2.3-rc.1) and point to a commit contained in origin/main"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -18,13 +24,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
       prerelease: ${{ steps.version.outputs.prerelease }}
+      commit: ${{ steps.ancestry.outputs.commit }}
     steps:
       - name: Require a strict v-prefixed SemVer tag
         id: version
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}
         shell: bash
         run: |
           set -euo pipefail
@@ -45,15 +53,29 @@ jobs:
               fi
             done
           fi
-          printf 'version=%s\nprerelease=%s\n' "$version" "$prerelease" >> "$GITHUB_OUTPUT"
+          printf 'tag=%s\nversion=%s\nprerelease=%s\n' "$RELEASE_TAG" "$version" "$prerelease" >> "$GITHUB_OUTPUT"
       - name: Check out tag and complete branch history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Require the tag commit to be contained in origin/main
+      - name: Manual run — verify the requested tag exists and check out refs/tags/<tag>
+        if: ${{ github.event_name == 'workflow_dispatch' }}
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ github.event.inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag_commit="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}" 2>/dev/null)" || {
+            echo "::error::Tag '${RELEASE_TAG}' does not exist in the repository; create the tag on a commit contained in origin/main first."
+            exit 1
+          }
+          git checkout --force "refs/tags/${RELEASE_TAG}"
+          echo "checked out refs/tags/${RELEASE_TAG} at ${tag_commit}"
+      - name: Require the tag commit to be contained in origin/main
+        id: ancestry
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}
         shell: bash
         run: |
           set -euo pipefail
@@ -64,11 +86,14 @@ jobs:
             echo '::error::Release tags must point to a commit contained in origin/main.'
             exit 1
           fi
+          printf 'commit=%s\n' "$tag_commit" >> "$GITHUB_OUTPUT"
 
   checks:
     name: Run release quality gate
     needs: validate
     uses: ./.github/workflows/checks.yml
+    with:
+      ref: ${{ needs.validate.outputs.commit }}
 
   binaries:
     name: Build Linux ${{ matrix.arch }} agent archive
@@ -83,6 +108,7 @@ jobs:
       - name: Check out validated release tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.validate.outputs.commit }}
           persist-credentials: false
       - name: Set up Go from the agent module
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -123,7 +149,7 @@ jobs:
       id-token: write # OIDC token for Sigstore keyless cosign attestation in packages.yml
     uses: ./.github/workflows/packages.yml
     with:
-      version: ${{ github.ref_name }}
+      version: ${{ needs.validate.outputs.tag }}
 
   publish:
     name: Sign, attest, SBOM and publish the GitHub Release
@@ -208,7 +234,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
           PRERELEASE: ${{ needs.validate.outputs.prerelease }}
         shell: bash
         run: |
