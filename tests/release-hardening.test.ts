@@ -211,3 +211,45 @@ test("negative: unpinned tags and mutable references are rejected by the same ch
   const sha = ref.slice(ref.lastIndexOf("@") + 1);
   expect(SHA1_RE.test(sha)).toBe(false);
 });
+
+/** Returns top-level `apps/<name>/src` dependencies referenced via relative `../../<name>/src/...` imports. */
+function crossAppSrcImports(appDir: string): string[] {
+  const deps = new Set<string>();
+  const srcRoot = join(ROOT, "apps", appDir, "src");
+  for (const name of readdirSync(srcRoot)) {
+    if (!name.endsWith(".ts") && !name.endsWith(".tsx")) continue;
+    const text = read(`apps/${appDir}/src/${name}`);
+    for (const match of text.matchAll(/from\s+["']\.\.\/\.\.\/([a-z0-9_-]+)\/src\//g)) {
+      if (match[1] !== appDir) deps.add(match[1]);
+    }
+  }
+  return [...deps];
+}
+
+function dockerfileCopiesAppSrc(dockerfile: string, depApp: string): boolean {
+  const copyRe = new RegExp(`^COPY\\s+(?:--[^\\s]+\\s+)*apps/${depApp}(?:/src)?\\s`, "m");
+  return copyRe.test(dockerfile);
+}
+
+test("Dockerfile.worker copies all cross-app sources imported by worker", () => {
+  const workerDockerfile = read("infra/docker/Dockerfile.worker");
+  const deps = crossAppSrcImports("worker");
+  expect(deps).toContain("hub");
+  for (const dep of deps) {
+    expect(dockerfileCopiesAppSrc(workerDockerfile, dep), `Dockerfile.worker must COPY apps/${dep}/src`).toBe(true);
+  }
+  // Negative check: copying only package.json must fail the check.
+  expect(dockerfileCopiesAppSrc("COPY apps/hub/package.json apps/hub/package.json\nCOPY apps/worker apps/worker", "hub")).toBe(false);
+});
+
+test("compose.yaml persists container agent queue in /data beside identity", () => {
+  const compose = read("compose.yaml");
+  const start = compose.indexOf("\n  agent:");
+  expect(start).toBeGreaterThan(-1);
+  const end = compose.indexOf("\nvolumes:", start);
+  expect(end).toBeGreaterThan(start);
+  const agentBlock = compose.slice(start, end);
+  expect(agentBlock).toContain("OPSPILOT_AGENT_STATE_PATH: /data/identity.json");
+  expect(agentBlock).toContain("OPSPILOT_QUEUE_PATH: /data/queue.jsonl");
+  expect(agentBlock).toContain("agent_data:/data");
+});
