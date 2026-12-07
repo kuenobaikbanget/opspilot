@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -257,6 +258,34 @@ func negotiatedCaps(names ...string) *capabilitySet {
 	return caps
 }
 
+func TestDriftTrackerRetriesWhenSendFails(t *testing.T) {
+	dir := t.TempDir()
+	p := writeFile(t, dir, "app.env", "A=1\n")
+	cfg := config{ConfigDiffs: true, ConfigFiles: []string{p}}
+	caps := negotiatedCaps("config_diffs")
+	sender := &recordingSender{err: errors.New("reset")}
+	d := newDriftTracker()
+	if d.sync(sender, cfg, caps) {
+		t.Fatal("send error must fail the sync")
+	}
+	if len(sender.frames) != 1 {
+		t.Fatalf("failed send still attempted the frame, got %d", len(sender.frames))
+	}
+	sender.err = nil
+	if !d.sync(sender, cfg, caps) {
+		t.Fatal("retry after a failed send should succeed")
+	}
+	if len(sender.frames) != 2 {
+		t.Fatalf("unchanged bytes must be retried after a failed send, got %d frames", len(sender.frames))
+	}
+	if !d.sync(sender, cfg, caps) {
+		t.Fatal("sync after a recorded send should succeed")
+	}
+	if len(sender.frames) != 2 {
+		t.Fatalf("a successful send must not be repeated until the bytes change, got %d", len(sender.frames))
+	}
+}
+
 func TestDriftTrackerSendsOnConnectThenOnlyOnChange(t *testing.T) {
 	dir := t.TempDir()
 	p := writeFile(t, dir, "app.env", "A=1\n")
@@ -372,7 +401,7 @@ func TestRunConnectionWaitsForHelloAckBeforeConfigSnapshot(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			runConnection(context.Background(), ws, cfg, newCPUSampler(cfg.ProcRoot), nil, nil)
+			runConnection(context.Background(), ws, cfg, nil, nil)
 		}()
 		defer func() {
 			ws.Close()
@@ -467,6 +496,11 @@ func TestRedactExpandedPatterns(t *testing.T) {
 		"Authorization: Bearer tok123":                                       "Authorization: Bearer [REDACTED]",
 		"Authorization: Basic dXNlcjpwYXNz":                                  "Authorization: Basic [REDACTED]",
 		"Authorization: Digest abc":                                          "Authorization: Digest [REDACTED]",
+		"Authorization: OAuth secret-token":                                  "Authorization: OAuth [REDACTED]",
+		"Cookie: session=abc; token=xyz":                                     "Cookie: [REDACTED_COOKIE]",
+		"Set-Cookie: id=supersecret; HttpOnly":                               "Set-Cookie: [REDACTED_COOKIE]",
+		"stripe sk_live_51HabcDEF1234567890":                                 "stripe [REDACTED_STRIPE_KEY]",
+		"stripe sk_test_51HabcDEF1234567890":                                 "stripe [REDACTED_STRIPE_KEY]",
 		"passwd: s3cret":                                                     "passwd: [REDACTED]",
 		"DB_PASSWORD=hunter2":                                                "DB_PASSWORD=[REDACTED]",
 		"api_key: sk-abcdefghijklmnopqrstuv":                                 "api_key: [REDACTED]",

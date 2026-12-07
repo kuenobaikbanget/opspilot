@@ -69,25 +69,36 @@ export async function runDueEndpointChecks(
   const probe = options.probe ?? probeEndpointTarget;
   const env = options.env ?? process.env;
 
+  // Reserve each due row inside the locking transaction so a second worker cannot
+  // select it before this probe finishes. last_checked_at is the reservation;
+  // recordEndpointProbe still writes the measured result.
   const claimed = await db.begin(async (tx) => {
-    return tx<DueMonitor[]>`SELECT id,target_url,expected_status,probe_location,check_interval_seconds
-      FROM endpoint_monitors
-      WHERE enabled
-        AND (last_checked_at IS NULL
-          OR last_checked_at + (check_interval_seconds || ' seconds')::interval <= NOW())
-      ORDER BY last_checked_at NULLS FIRST, created_at
-      LIMIT ${batch} FOR UPDATE SKIP LOCKED`;
+    return tx<DueMonitor[]>`UPDATE endpoint_monitors AS m
+      SET last_checked_at = NOW()
+      FROM (
+        SELECT id
+        FROM endpoint_monitors
+        WHERE enabled
+          AND (last_checked_at IS NULL
+            OR last_checked_at + (check_interval_seconds || ' seconds')::interval <= NOW())
+        ORDER BY last_checked_at NULLS FIRST, created_at
+        LIMIT ${batch}
+        FOR UPDATE SKIP LOCKED
+      ) AS due
+      WHERE m.id = due.id
+      RETURNING m.id, m.target_url, m.expected_status, m.probe_location, m.check_interval_seconds`;
   });
 
-  for (const monitor of claimed) {
+  // Distinct monitors may be probed together. Each row has one writer.
+  await Promise.all(claimed.map(async (monitor) => {
     const startedAt = new Date();
-    const result = await probe(monitor.target_url, monitor.expected_status, env);
-    const finishedAt = new Date();
     try {
+      const result = await probe(monitor.target_url, monitor.expected_status, env);
+      const finishedAt = new Date();
       await recordEndpointProbe(db, monitor, monitor.probe_location, result, startedAt, finishedAt);
     } catch (error: unknown) {
       console.error("Endpoint probe persist failed", monitor.id, error);
     }
-  }
+  }));
   return claimed.length;
 }

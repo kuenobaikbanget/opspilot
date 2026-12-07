@@ -13,8 +13,8 @@ const scenario = process.argv[2];
 let sessionStatus = scenario === "unauthorized" || scenario === "deep-link-login" ? 401 : scenario === "session-recovery" ? 503 : 200;
 let incidentStatus = scenario === "cold-failure" || scenario === "recovery" ? 503 : 200;
 const requests: string[] = [];
-const hostOnline = scenario === "overview-services" || scenario === "overview-services-error" || scenario === "ascii-loading-transition";
-const currentSample = scenario === "host-network-history" || scenario === "host-network-dense" || scenario === "host-resource-history" || hostOnline || scenario === "investigation-unavailable" || scenario === "unrelated-investigation";
+const hostOnline = scenario === "overview-services" || scenario === "overview-services-error" || scenario === "overview-services-stale-timer" || scenario === "ascii-loading-transition";
+const currentSample = scenario === "host-network-history" || scenario === "host-network-dense" || scenario === "host-resource-history" || scenario === "host-resource-autofollow" || hostOnline || scenario === "investigation-unavailable" || scenario === "unrelated-investigation";
 const deferredHosts = scenario === "ascii-loading-transition" ? Promise.withResolvers<Response>() : null;
 const deferredServices = scenario === "ascii-loading-transition" ? Promise.withResolvers<Response>() : null;
 const deferredHostServices = scenario === "ascii-loading-transition" ? Promise.withResolvers<Response>() : null;
@@ -25,6 +25,7 @@ const deferredMemory = scenario === "ascii-memory" ? [
 let memoryRequests = 0;
 const timestamp = "2026-11-18T00:00:00.000Z";
 const sampleTime = currentSample ? new Date().toISOString() : timestamp;
+let metricPollCount = 0;
 let historyAborted = false;
 let failHistory = false;
 let deferHistory = false;
@@ -99,6 +100,19 @@ const fixtureFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
         }, { once: true });
         return promise;
       }
+      if (scenario === "host-resource-autofollow") {
+        const endMs = Date.parse(sampleTime);
+        metricPollCount++;
+        const samples = [
+          { sampled_at: new Date(endMs - 30_000).toISOString(), cpu_percent: 42, memory_percent: 40, disk_percent: 25, network_rx_bytes: null, network_tx_bytes: null },
+          { sampled_at: new Date(endMs - 15_000).toISOString(), cpu_percent: 55, memory_percent: 40, disk_percent: 25, network_rx_bytes: null, network_tx_bytes: null },
+        ];
+        if (metricPollCount > 1) {
+          samples.unshift({ sampled_at: new Date(endMs).toISOString(), cpu_percent: 88, memory_percent: 40, disk_percent: 25, network_rx_bytes: null, network_tx_bytes: null });
+        }
+        value = samples;
+        break;
+      }
       if (scenario === "host-resource-history" || scenario === "host-network-dense") {
         const endMs = Date.parse(sampleTime);
         value = Array.from({ length: 120 }, (_, i) => {
@@ -134,12 +148,15 @@ const fixtureFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
         value = { error: "Fixture systemd outage" };
         break;
       }
+      const observedAt = scenario === "overview-services-stale-timer"
+        ? new Date(Date.now() - 59_850).toISOString()
+        : sampleTime;
       value = hostOnline
         ? {
             agent_id: hostId,
             online: true,
             checked_at: sampleTime,
-            report: { status: "observed", observed_at: sampleTime, current: true },
+            report: { status: "observed", observed_at: observedAt, current: true },
             service: {
               id: "d0000000-0000-4000-8000-000000000003",
               agent_id: hostId,
@@ -147,7 +164,7 @@ const fixtureFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
               runtime: "systemd",
               source: "agent_systemd",
               state: "running",
-              observed_at: sampleTime,
+              observed_at: observedAt,
               freshness: "fresh",
             },
           }
@@ -303,6 +320,18 @@ try {
         inspectorSystemd: document.querySelector(".overview-inspector .host-systemd")?.textContent,
       }));
       break;
+    case "overview-services-stale-timer": {
+      const initialRisk = document.querySelector(".overview-risk-services")?.textContent;
+      const initialInspector = document.querySelector(".overview-inspector .host-systemd")?.textContent;
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 250)); });
+      console.log(JSON.stringify({
+        initialRisk,
+        initialInspector,
+        afterRisk: document.querySelector(".overview-risk-services")?.textContent,
+        afterInspector: document.querySelector(".overview-inspector .host-systemd")?.textContent,
+      }));
+      break;
+    }
     case "investigation-unavailable":
     case "unrelated-investigation":
       console.log(JSON.stringify({ advisory: document.querySelector('[aria-label="Advisory AI analysis"]')?.textContent, requests }));
@@ -499,6 +528,26 @@ try {
         beforeKey,
         afterKey,
       }));
+      break;
+    }
+    case "host-resource-autofollow": {
+      await follow("/hosts");
+      const cpuButton = [...document.querySelectorAll<HTMLButtonElement>(".inspector-resources button")].find(
+        button => button.querySelector(".resource-label")?.textContent === "CPU",
+      );
+      await act(async () => { cpuButton?.click(); });
+      const plot = document.querySelector<HTMLElement>(".history-plot");
+      await act(async () => {
+        plot?.dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+      });
+      const prevSelected = document.querySelector(".history-observation")?.textContent;
+      await act(async () => {
+        plot?.dispatchEvent(new window.KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+      });
+      const latestSelected = document.querySelector(".history-observation")?.textContent;
+      await click("Refresh");
+      const afterNewSample = document.querySelector(".history-observation")?.textContent;
+      console.log(JSON.stringify({ prevSelected, latestSelected, afterNewSample }));
       break;
     }
     case "host-network-dense": {

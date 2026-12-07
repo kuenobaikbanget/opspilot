@@ -231,11 +231,14 @@ func newDriftTracker() *driftTracker {
 }
 
 // sync sends a bounded config_snapshot frame for every allowlisted path whose SHA-256
-// changed since the last send (all of them on the first sync after connect). It only acts
-// when controlled diffs are enabled locally AND the Hub negotiated "config_diffs".
-func (d *driftTracker) sync(sender snapshotSender, cfg config, caps *capabilitySet) {
+// changed since the last successful send (all of them on the first sync after connect).
+// It only acts when controlled diffs are enabled locally AND the Hub negotiated
+// "config_diffs". lastSent is recorded only after send returns nil; a write error leaves
+// the previous hash so the file is retried, and the walk stops because the socket is
+// no longer usable. It returns false when a send fails.
+func (d *driftTracker) sync(sender snapshotSender, cfg config, caps *capabilitySet) bool {
 	if !cfg.ConfigDiffs || !caps.has("config_diffs") {
-		return
+		return true
 	}
 	seen := map[string]bool{}
 	for _, p := range cfg.ConfigFiles {
@@ -252,16 +255,17 @@ func (d *driftTracker) sync(sender snapshotSender, cfg config, caps *capabilityS
 		}
 		d.mu.Lock()
 		changed := d.lastSent[p] != hash
-		if changed {
-			d.lastSent[p] = hash
-		}
 		d.mu.Unlock()
 		if !changed {
 			continue
 		}
 		if err := sender.send(frame); err != nil {
 			log.Printf("config snapshot send failed: %v", err)
-			return
+			return false
 		}
+		d.mu.Lock()
+		d.lastSent[p] = hash
+		d.mu.Unlock()
 	}
+	return true
 }

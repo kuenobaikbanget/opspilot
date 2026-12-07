@@ -3,13 +3,12 @@
 import type { AgentInstallConfig, HostList } from "@opspilot/contracts";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { buildAgentInstallCommand } from "../lib/agent-install";
-import { csrfTokenFromCookie } from "../lib/api";
+import { api, ApiError } from "../lib/api";
 import { AsciiCardSkeleton, AsciiLoading, usePrefersReducedMotion } from "./ascii-card-reveal";
 import { Button, ButtonLink, Field, Notice, Select } from "./ui";
 
 type Props = {
   onBack: () => void;
-  onUnauthorized: () => void;
   fleet: HostList | null;
   fleetError: string;
   onRefresh: () => void;
@@ -29,27 +28,6 @@ const steps = [
   { title: "Install agent", summary: "Run the one-time command on your server" },
   { title: "Verify connection", summary: "Check agent connectivity and recent telemetry" },
 ] as const;
-
-class UnauthorizedError extends Error {}
-
-async function request<T>(path: string, signal: AbortSignal, method = "GET"): Promise<T> {
-  const headers: Record<string, string> = {};
-  if (method !== "GET" && method !== "HEAD") {
-    const csrf = csrfTokenFromCookie();
-    if (csrf) headers["x-opspilot-csrf"] = csrf;
-  }
-  const response = await fetch(`/api/agents/${path}`, {
-    credentials: "same-origin",
-    cache: "no-store",
-    signal,
-    method,
-    headers,
-  });
-  if (response.status === 401) throw new UnauthorizedError();
-  const result = await response.json();
-  if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
-  return result;
-}
 
 function Icon({ name }: { name: "left" | "right" | "check" | "complete" | "lock" | "copy" }) {
   return (
@@ -86,7 +64,7 @@ function BrailleSpinner() {
   );
 }
 
-export function ServerOnboarding({ onBack, onUnauthorized, fleet, fleetError, onRefresh }: Props) {
+export function ServerOnboarding({ onBack, fleet, fleetError, onRefresh }: Props) {
   const [step, setStep] = useState<Step>(0);
   const [installConfig, setInstallConfig] = useState<InstallConfig>({ status: "loading" });
   const [configRetry, setConfigRetry] = useState(0);
@@ -105,8 +83,6 @@ export function ServerOnboarding({ onBack, onUnauthorized, fleet, fleetError, on
   const tokenRequest = useRef<AbortController | null>(null);
   const configRequest = useRef<AbortController | null>(null);
   const commandRef = useRef<InstallCommand | null>(null);
-  const unauthorizedCallback = useRef(onUnauthorized);
-  unauthorizedCallback.current = onUnauthorized;
   const id = useId();
 
   const invalidateCommand = useCallback(() => {
@@ -131,11 +107,6 @@ export function ServerOnboarding({ onBack, onUnauthorized, fleet, fleetError, on
     clearCommand();
   }, [clearCommand]);
 
-  const unauthorized = useCallback(() => {
-    leave();
-    unauthorizedCallback.current();
-  }, [leave]);
-
   useEffect(() => {
     pageActive.current = true;
     window.addEventListener("pagehide", clearCommand);
@@ -149,17 +120,20 @@ export function ServerOnboarding({ onBack, onUnauthorized, fleet, fleetError, on
   useEffect(() => {
     const controller = new AbortController();
     configRequest.current = controller;
-    void request<AgentInstallConfig>("install-config", controller.signal)
-      .then(value => {
+    void api("/agents/install-config", "GET", undefined, controller.signal)
+      .then((value: AgentInstallConfig) => {
         if (pageActive.current && !controller.signal.aborted) setInstallConfig({ status: "ready", value });
       })
       .catch((error: unknown) => {
         if (!pageActive.current || controller.signal.aborted) return;
-        if (error instanceof UnauthorizedError) unauthorized();
-        else setInstallConfig({ status: "error", message: error instanceof Error ? error.message : String(error) });
+        if (error instanceof ApiError && error.status === 401) {
+          leave();
+          return;
+        }
+        setInstallConfig({ status: "error", message: error instanceof Error ? error.message : String(error) });
       });
     return () => controller.abort();
-  }, [configRetry, unauthorized]);
+  }, [configRetry, leave]);
 
   useEffect(() => {
     activeHeading.current?.focus();
@@ -191,7 +165,7 @@ export function ServerOnboarding({ onBack, onUnauthorized, fleet, fleetError, on
     const startedAt = Date.now();
     setGenerating(true);
     try {
-      const result = await request<{ token: string; expiresInSeconds: number }>("enrollment-token", controller.signal, "POST");
+      const result = await api("/agents/enrollment-token", "POST", undefined, controller.signal) as { token: string; expiresInSeconds: number };
       if (generation.current !== current) return;
       // The response carries a TTL, not an absolute timestamp. Start the browser timer before issuance.
       const expires = startedAt + result.expiresInSeconds * 1000;
@@ -206,7 +180,7 @@ export function ServerOnboarding({ onBack, onUnauthorized, fleet, fleetError, on
       setInstallBaseline(Number.isFinite(observed) ? observed : startedAt);
     } catch (error) {
       if (generation.current !== current) return;
-      if (error instanceof UnauthorizedError) unauthorized();
+      if (error instanceof ApiError && error.status === 401) leave();
       else setGenerationError(error instanceof Error ? error.message : String(error));
     } finally {
       if (generation.current === current) {

@@ -25,6 +25,8 @@ import { getPrivacySettings } from "../../hub/src/privacy";
 
 /** Maximum memory rows embedded per tick. */
 export const MEMORY_EMBEDDING_BATCH_SIZE = 5;
+/** How long a claimed row stays leased before another worker may embed it. */
+const MEMORY_EMBEDDING_LEASE_MS = 120_000;
 
 export type EmbedFn = (connection: ProviderConnection, text: string) => Promise<GeneratedEmbedding>;
 
@@ -112,20 +114,45 @@ export async function indexPendingMemoryEmbeddings(
     Math.max(1, Math.trunc(options.batchSize ?? MEMORY_EMBEDDING_BATCH_SIZE)),
   );
 
+  // Lease the rows before the provider call. embedding_model holds `lease:<expiry ms>`
+  // until the vector is stored; there is no separate lease column. A second worker
+  // will not select a live lease, so the provider is not billed twice.
+  const leaseToken = `lease:${Date.now() + MEMORY_EMBEDDING_LEASE_MS}`;
   const pending = await db.begin(async (tx) => {
-    const rows = await tx<PendingMemoryRow[]>`
-      SELECT id, summary, resolution
-      FROM incident_memory
-      WHERE canonical_memory_id IS NULL
-        AND embedding_consent = TRUE
-        AND embedded_at IS NULL
-      ORDER BY created_at, id
-      LIMIT ${batchSize}
-      FOR UPDATE SKIP LOCKED
+    return tx<PendingMemoryRow[]>`
+      UPDATE incident_memory AS m
+      SET embedding_model = ${leaseToken}
+      FROM (
+        SELECT id
+        FROM incident_memory
+        WHERE canonical_memory_id IS NULL
+          AND embedding_consent = TRUE
+          AND embedded_at IS NULL
+          AND (
+            embedding_model IS NULL
+            OR embedding_model NOT LIKE 'lease:%'
+            OR CASE
+              WHEN substring(embedding_model from 7) ~ '^[0-9]+$'
+              THEN substring(embedding_model from 7)::bigint <= (EXTRACT(EPOCH FROM NOW()) * 1000)::bigint
+              ELSE TRUE
+            END
+          )
+        ORDER BY created_at, id
+        LIMIT ${batchSize}
+        FOR UPDATE SKIP LOCKED
+      ) AS due
+      WHERE m.id = due.id
+      RETURNING m.id, m.summary, m.resolution
     `;
-    return rows;
   });
   if (!pending.length) return 0;
+
+  const releaseLease = async (id: string) => {
+    await db`
+      UPDATE incident_memory SET embedding_model = NULL
+      WHERE id = ${id} AND embedding_model = ${leaseToken} AND embedded_at IS NULL
+    `;
+  };
 
   let connection: ProviderConnection;
   try {
@@ -137,6 +164,13 @@ export async function indexPendingMemoryEmbeddings(
       model: provider.default_model,
     };
   } catch {
+    for (const row of pending) {
+      try {
+        await releaseLease(row.id);
+      } catch {
+        // The lease expires on its own if this clear fails.
+      }
+    }
     return 0;
   }
 
@@ -158,6 +192,7 @@ export async function indexPendingMemoryEmbeddings(
         embedding.vector.length > MAX_EMBEDDING_DIMENSIONS ||
         !embedding.vector.every((component) => typeof component === "number" && Number.isFinite(component))
       ) {
+        await releaseLease(row.id);
         continue;
       }
       const values = floatArrayLiteral(embedding.vector);
@@ -171,7 +206,7 @@ export async function indexPendingMemoryEmbeddings(
             embedding_model = ${embedding.model},
             embedding_provider_id = ${provider.id},
             embedded_at = NOW()
-          WHERE id = ${row.id} AND embedded_at IS NULL
+          WHERE id = ${row.id} AND embedded_at IS NULL AND embedding_model = ${leaseToken}
         `;
       } else {
         await db`
@@ -181,12 +216,18 @@ export async function indexPendingMemoryEmbeddings(
             embedding_model = ${embedding.model},
             embedding_provider_id = ${provider.id},
             embedded_at = NOW()
-          WHERE id = ${row.id} AND embedded_at IS NULL
+          WHERE id = ${row.id} AND embedded_at IS NULL AND embedding_model = ${leaseToken}
         `;
       }
       processed++;
     } catch (error) {
-      // A failed embedding never blocks investigations; the row stays pending.
+      // A failed embedding never blocks investigations. Drop the lease so a later
+      // tick can retry; the provider call already happened for this worker only.
+      try {
+        await releaseLease(row.id);
+      } catch {
+        // The lease expires on its own if this clear fails.
+      }
       console.error("Memory embedding failed", row.id, error instanceof Error ? error.name : "unknown");
     }
   }

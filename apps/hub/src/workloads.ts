@@ -10,7 +10,9 @@ import {
   type WorkloadState,
   type WorkloadUnavailableReason,
 } from "@opspilot/contracts";
+import { agentSession, connectedAgentCount } from "./agents";
 import { db } from "./db";
+import { apiError, j, urlUUID } from "./http";
 import { reportIsCurrent } from "./systemd";
 
 const source = "agent_workloads";
@@ -107,8 +109,8 @@ export async function readWorkloadList(
   getSession: (id: string) => string | undefined,
 ): Promise<WorkloadList> {
   const now = new Date();
-  const [fleet, rows, countRows, reportRows] = await Promise.all([
-    db<{ id: string }[]>`SELECT id FROM agents`,
+  const [hostCount, rows, countRows, reportRows] = await Promise.all([
+    db<{ count: number }[]>`SELECT COUNT(*)::int AS count FROM agents`,
     db<WorkloadRow[]>`SELECT id,agent_id,name,runtime,state,source,observed_at,cpu_percent,
         memory_bytes::double precision AS memory_bytes
       FROM host_services WHERE source=${source} ORDER BY observed_at DESC,id LIMIT ${WORKLOAD_LIST_LIMIT}`,
@@ -125,12 +127,27 @@ export async function readWorkloadList(
   return {
     workloads: rows.map(w => ({ ...w, observed_at: w.observed_at.toISOString() })),
     total: counts.total,
-    hosts_total: fleet.length,
-    hosts_online: fleet.reduce((count, host) => count + Number(!!getSession(host.id)), 0),
+    hosts_total: Number(hostCount[0]?.count ?? 0),
+    hosts_online: connectedAgentCount(),
     hosts_collecting: reportRows.filter(r => getSession(r.agent_id) === r.session_id).length,
     counts,
     limit: WORKLOAD_LIST_LIMIT,
     observed_at: now.toISOString(),
     stale_after_seconds: WORKLOAD_STALE_AFTER_SECONDS,
   };
+}
+
+/** GET /api/hosts/:id/workloads and GET /api/workloads. Returns null when the path is neither. */
+export async function workloadRoutes(_req: Request, path: string, method: string): Promise<Response | null> {
+  const workloadMatch = path.match(/^\/api\/hosts\/([^/]+)\/workloads$/);
+  if (workloadMatch && method === "GET") {
+    const id = workloadMatch[1];
+    if (!urlUUID(id)) return apiError("Invalid host id", "invalid_request");
+    const workloads = await readHostWorkloads(id, agentSession);
+    return workloads ? j(workloads) : apiError("Host not found", "not_found", 404);
+  }
+  if (path === "/api/workloads" && method === "GET") {
+    return j(await readWorkloadList(agentSession));
+  }
+  return null;
 }

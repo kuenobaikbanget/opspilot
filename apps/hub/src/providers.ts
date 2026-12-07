@@ -1,3 +1,4 @@
+import type { SQL } from "bun";
 import type { AiProvider, ProviderConnectionTest, ProviderProtocol } from "@opspilot/contracts";
 import { parseCreateAiProviderRequest, parseUpdateAiProviderRequest, PRIVACY_CONSENT_REQUIRED } from "@opspilot/contracts";
 import { decryptProviderKey, encryptProviderKey, ProviderCredentialError, readProviderMasterKey } from "@opspilot/ai/credentials";
@@ -30,8 +31,6 @@ type ProviderRow = {
 };
 
 function providerDto(row: ProviderRow): AiProvider {
-  const expired = (row.last_test_status === "queued" || row.last_test_status === "running") &&
-    row.last_test_expires_at !== null && row.last_test_expires_at.getTime() <= Date.now();
   return {
     id: row.id,
     name: row.name,
@@ -47,15 +46,34 @@ function providerDto(row: ProviderRow): AiProvider {
       id: row.last_test_id,
       revision: row.last_test_revision!,
       model: row.last_test_model!,
-      status: expired ? "failed" : row.last_test_status!,
-      errorCode: expired ? "provider_timeout" : row.last_test_error_code,
-      httpStatus: expired ? null : row.last_test_http_status,
+      status: row.last_test_status!,
+      errorCode: row.last_test_error_code,
+      httpStatus: row.last_test_http_status,
       requestedAt: row.last_test_requested_at!.toISOString(),
       startedAt: row.last_test_started_at?.toISOString() ?? null,
-      completedAt: expired ? row.last_test_expires_at!.toISOString() : row.last_test_completed_at?.toISOString() ?? null,
+      completedAt: row.last_test_completed_at?.toISOString() ?? null,
       expiresAt: row.last_test_expires_at!.toISOString(),
     },
   };
+}
+
+/** Persists timeout for queued or running tests whose deadline has passed. The DTO reads the stored status. */
+async function expireStaleProviderTests(executor: SQL, id?: string): Promise<ProviderRow[]> {
+  const updated = id
+    ? await executor<ProviderRow[]>`UPDATE ai_providers SET last_test_status='failed',last_test_error_code='provider_timeout',
+        last_test_http_status=NULL,last_test_completed_at=last_test_expires_at
+      WHERE id=${id} AND last_test_status IN ('queued','running') AND last_test_expires_at <= NOW()
+      RETURNING *`
+    : await executor<ProviderRow[]>`UPDATE ai_providers SET last_test_status='failed',last_test_error_code='provider_timeout',
+        last_test_http_status=NULL,last_test_completed_at=last_test_expires_at
+      WHERE last_test_status IN ('queued','running') AND last_test_expires_at <= NOW()
+      RETURNING *`;
+  for (const row of updated) {
+    await audit("ai.provider.test_failed", row.id, {
+      revision: row.last_test_revision, testId: row.last_test_id, errorCode: "provider_timeout",
+    }, executor);
+  }
+  return updated;
 }
 
 /** Called only behind the shared admin authentication guard. */
@@ -64,8 +82,11 @@ export async function providerRoutes(req: Request, path: string, method: string)
   const match = path.match(/^\/api\/ai\/providers\/([^/]+)(\/test)?$/);
   if (!collection && !match) return null;
   if (collection && method === "GET") {
-    const rows = await db<ProviderRow[]>`SELECT * FROM ai_providers ORDER BY created_at,id LIMIT 100`;
-    return j({ providers: rows.map(providerDto), encryptionConfigured: readProviderMasterKey(process.env) !== null });
+    return await db.begin(async (tx) => {
+      await expireStaleProviderTests(tx);
+      const rows = await tx<ProviderRow[]>`SELECT * FROM ai_providers ORDER BY created_at,id LIMIT 100`;
+      return j({ providers: rows.map(providerDto), encryptionConfigured: readProviderMasterKey(process.env) !== null });
+    });
   }
   if (!((collection && method === "POST") || (match && !match[2] && (method === "PATCH" || method === "DELETE")) ||
       (match && match[2] && method === "POST"))) return null;
@@ -113,8 +134,10 @@ export async function providerRoutes(req: Request, path: string, method: string)
       if (!data) return apiError("Invalid provider request", "invalid_request");
       const normalizedBaseUrl = data.baseUrl === undefined ? undefined : normalizeProviderBaseUrl(data.baseUrl);
       return await db.begin(async (tx) => {
-        const [row] = await tx<ProviderRow[]>`SELECT * FROM ai_providers WHERE id=${id} FOR UPDATE`;
-        if (!row) return apiError("Provider unavailable", "provider_unavailable", 404);
+        const [locked] = await tx<ProviderRow[]>`SELECT * FROM ai_providers WHERE id=${id} FOR UPDATE`;
+        if (!locked) return apiError("Provider unavailable", "provider_unavailable", 404);
+        const [expired] = await expireStaleProviderTests(tx, id);
+        const row = expired ?? locked;
         const name = data.name ?? row.name;
         const protocol = data.protocol ?? row.protocol;
         const baseUrl = normalizedBaseUrl ?? row.base_url;
@@ -166,14 +189,10 @@ export async function providerRoutes(req: Request, path: string, method: string)
       if (!row) return apiError("Provider unavailable", "provider_unavailable", 404);
       if (!row.enabled) return apiError("Provider is disabled", "provider_disabled", 409);
       decryptProviderKey(row.id, row.api_key_ciphertext, masterKey);
-      if (row.last_test_status === "queued" || row.last_test_status === "running") {
-        const [state] = await tx<{ expired: boolean }[]>`SELECT last_test_expires_at <= NOW() AS expired FROM ai_providers WHERE id=${id}`;
-        if (!state.expired) return apiError("A connection test is already in progress", "test_in_progress", 409);
-        await tx`UPDATE ai_providers SET last_test_status='failed',last_test_error_code='provider_timeout',
-          last_test_http_status=NULL,last_test_completed_at=NOW() WHERE id=${id}`;
-        await audit("ai.provider.test_failed", id, {
-          revision: row.last_test_revision, testId: row.last_test_id, errorCode: "provider_timeout",
-        }, tx);
+      const [expired] = await expireStaleProviderTests(tx, id);
+      const status = expired?.last_test_status ?? row.last_test_status;
+      if (status === "queued" || status === "running") {
+        return apiError("A connection test is already in progress", "test_in_progress", 409);
       }
       const testId = crypto.randomUUID();
       await tx`UPDATE ai_providers SET last_test_id=${testId},last_test_status='queued',last_test_revision=revision,

@@ -1,6 +1,5 @@
 import { useState } from "react";
-import type { EndpointMonitor } from "@opspilot/contracts";
-import { api } from "../../lib/api";
+import { checkEndpoint as runEndpointCheck } from "../../lib/api";
 import { useWorkspace } from "./workspace";
 
 export function useEndpointCheck() {
@@ -11,8 +10,7 @@ export function useEndpointCheck() {
   async function checkEndpoint(id: string) {
     setCheckingEndpointId(id);
     try {
-      const res: { endpoint: EndpointMonitor } = await api(`/endpoints/${id}/check`, "POST", {});
-      updateEndpoint(res.endpoint);
+      updateEndpoint(await runEndpointCheck(id));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Endpoint check failed.");
     } finally {

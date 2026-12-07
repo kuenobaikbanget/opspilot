@@ -357,9 +357,11 @@ test("host controls validate thresholds, confirm lifecycle actions and clear the
   expect(deleteConfirmed.deleteSent).toBe(true);
   expect(deleteConfirmed.deleted).toBe(true);
   // Threshold field parser contract.
-  expect(parse.empty).toEqual({ value: null });
-  expect(parse.ok).toEqual({ value: 88 });
+  expect(parse.empty).toEqual({ ok: true, value: null });
+  expect(parse.ok).toEqual({ ok: true, value: 88 });
+  expect(parse.invalid).toMatchObject({ ok: false });
   expect(parse.invalid).toHaveProperty("error");
+  expect(parse.nan).toMatchObject({ ok: false });
   expect(parse.nan).toHaveProperty("error");
 });
 

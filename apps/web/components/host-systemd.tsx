@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import { SYSTEMD_STALE_AFTER_SECONDS, type HostSystemdStatus } from "@opspilot/contracts";
 import { api, ApiError } from "../lib/api";
 import { AsciiLoading } from "./ascii-card-reveal";
@@ -18,19 +18,27 @@ export const systemdCollection = {
   unavailable: "Collection unavailable · Check local configuration and access",
 } as const;
 
-export function isSystemdReportCurrent(
-  status: HostSystemdStatus | null | undefined,
-  expired = false,
-  failed = false,
-) {
-  return Boolean(status?.report?.current && !expired && !failed);
+/** True while `now` is still inside the stale window that starts at `observedAt`. */
+export function systemdObservedCurrent(observedAt: string, now: number) {
+  const observed = Date.parse(observedAt);
+  return Number.isFinite(observed) && now - observed < SYSTEMD_STALE_AFTER_SECONDS * 1000;
 }
 
-export function HostSystemd({ hostId, refreshKey }: { hostId: string; refreshKey: number }) {
+/** A report stays current only while the payload says so and the observation has not aged out. */
+export function systemdReportCurrent(status: HostSystemdStatus | null | undefined, now: number, failed = false) {
+  const observedAt = status?.report?.observed_at;
+  return Boolean(status?.report?.current && observedAt && systemdObservedCurrent(observedAt, now) && !failed);
+}
+
+export function HostSystemd({ hostId, refreshKey, children }: {
+  hostId: string;
+  refreshKey: number;
+  children?: (view: { result: HostSystemdStatus | null; failed: boolean; loading: boolean; current: boolean }) => ReactNode;
+}) {
   const titleId = useId();
   const [result, setResult] = useState<HostSystemdStatus | null>(null);
   const [failed, setFailed] = useState(false);
-  const [expired, setExpired] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
     let active = true;
@@ -43,7 +51,7 @@ export function HostSystemd({ hostId, refreshKey }: { hostId: string; refreshKey
         if (!active) return;
         setResult(next);
         setFailed(false);
-        setExpired(false);
+        setNow(Date.now());
       } catch (cause) {
         if (active && !(cause instanceof ApiError && cause.status === 401)) setFailed(true);
       } finally {
@@ -59,14 +67,20 @@ export function HostSystemd({ hostId, refreshKey }: { hostId: string; refreshKey
   }, [hostId, refreshKey]);
 
   useEffect(() => {
-    if (!result?.report?.current) return;
-    const remaining = SYSTEMD_STALE_AFTER_SECONDS * 1000 + Date.parse(result.report.observed_at) - Date.parse(result.checked_at);
-    const expiry = window.setTimeout(() => setExpired(true), remaining + 1);
-    return () => window.clearTimeout(expiry);
+    const observedAt = result?.report?.observed_at;
+    if (!result?.report?.current || !observedAt) return;
+    const observed = Date.parse(observedAt);
+    if (!Number.isFinite(observed)) return;
+    const delay = observed + SYSTEMD_STALE_AFTER_SECONDS * 1000 - Date.now() + 1;
+    const timer = window.setTimeout(() => setNow(Date.now()), Math.max(0, delay));
+    return () => window.clearTimeout(timer);
   }, [result]);
 
+  const current = systemdReportCurrent(result, now, failed);
+  const view = { result, failed, loading: !result && !failed, current };
+  if (children) return children(view);
+
   const { report, service, online } = result ?? {};
-  const current = isSystemdReportCurrent(result, expired, failed);
   const fresh = service?.freshness === "fresh" && current;
   return (
     <section className="host-systemd" aria-labelledby={titleId}>

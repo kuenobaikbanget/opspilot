@@ -144,6 +144,7 @@ test("package import command ignores retained .env but validates explicitly expo
       "packages/contracts/src/memory-provenance.ts",
       "packages/contracts/src/privacy.ts",
       "packages/ai/src/credentials.ts",
+      "packages/ai/src/egress.ts",
       "packages/ai/src/provider-http.ts",
     ]) {
       const destination = join(directory, relative);

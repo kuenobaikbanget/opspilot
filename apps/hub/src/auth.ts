@@ -1,6 +1,7 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { CSRF_COOKIE, CSRF_HEADER } from "@opspilot/contracts";
-import { db, hashSecret } from "./db";
+import { audit, db, hashSecret } from "./db";
+import { invalid, j, jsonBody, urlUUID } from "./http";
 import { resolveClientIp } from "./ratelimit";
 
 export { CSRF_COOKIE, CSRF_HEADER };
@@ -356,4 +357,111 @@ export async function checkPassword(password: string): Promise<boolean> {
   throw new Error(
     "ADMIN_PASSWORD_HASH required (production), or ADMIN_PASSWORD (local only)",
   );
+}
+
+type AuthRoute =
+  | { kind: "login" }
+  | { kind: "me" }
+  | { kind: "logout" }
+  | { kind: "logout-all" }
+  | { kind: "sessions" }
+  | { kind: "session-delete"; id: string };
+
+function matchAuthRoute(path: string, method: string): AuthRoute | null {
+  if (path === "/api/auth/login" && method === "POST") return { kind: "login" };
+  if (path === "/api/auth/me" && method === "GET") return { kind: "me" };
+  if (path === "/api/auth/logout" && method === "POST") return { kind: "logout" };
+  if (path === "/api/auth/logout-all" && method === "POST") return { kind: "logout-all" };
+  if (path === "/api/auth/sessions" && method === "GET") return { kind: "sessions" };
+  const match = path.match(/^\/api\/auth\/sessions\/([^/]+)$/);
+  if (match && method === "DELETE") return { kind: "session-delete", id: match[1] };
+  return null;
+}
+
+/**
+ * Auth HTTP. `isAuthDisabled` is handled once here. Live handlers assume a real session.
+ * Login is reachable with `session === null` (it runs before the session gate). Other
+ * routes return null until the caller has a session, so the disabled branch for those
+ * routes runs only after the rate-limit and CSRF gates.
+ */
+export async function authRoutes(
+  req: Request,
+  path: string,
+  method: string,
+  session: AdminSession | null,
+  remote?: { remoteAddress?: string | null },
+): Promise<Response | null> {
+  const route = matchAuthRoute(path, method);
+  if (!route) return null;
+
+  if (isAuthDisabled()) {
+    if (route.kind === "login") return j({ ok: true, authDisabled: true });
+    if (!session) return null;
+    if (route.kind === "me") return j({ authenticated: true, role: "admin", authDisabled: true });
+    if (route.kind === "logout") return j({ ok: true });
+    if (route.kind === "logout-all") {
+      await audit("admin.logout_all", null, { revoked: 0 });
+      return j({ ok: true, revoked: 0 });
+    }
+    if (route.kind === "sessions") return j({ sessions: await listSessions(null) });
+    if (!urlUUID(route.id)) return invalid("Invalid session id");
+    return invalid("Session not found or already revoked", 404);
+  }
+
+  if (route.kind === "login") {
+    if (session) return null;
+    return login(req, remote);
+  }
+  if (!session) return null;
+  return liveAuth(route, req, session);
+}
+
+async function login(req: Request, remote?: { remoteAddress?: string | null }): Promise<Response> {
+  const data = await jsonBody(req);
+  const password = String(data.password || "");
+  if (password.length > 256) return invalid("Invalid credentials", 401);
+  if (!(await checkPassword(password))) {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    return invalid("Invalid credentials", 401);
+  }
+  const session = createSession();
+  await storeSession(session, req, remote);
+  await audit("admin.login", null);
+  const headers = new Headers({
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+  });
+  headers.append("Set-Cookie", sessionCookie(session.token));
+  headers.append("Set-Cookie", csrfCookie(session.csrfToken));
+  return new Response(JSON.stringify({ ok: true }), { status: 200, headers });
+}
+
+async function liveAuth(route: Exclude<AuthRoute, { kind: "login" }>, req: Request, session: AdminSession): Promise<Response> {
+  if (route.kind === "me") return j({ authenticated: true, role: "admin", authDisabled: false });
+  if (route.kind === "logout") {
+    const token = sessionTokenFromRequest(req);
+    if (token) {
+      await revokeSessionToken(token);
+      await audit("admin.logout", null);
+    }
+    const headers = new Headers({
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    });
+    headers.append("Set-Cookie", logoutCookie());
+    headers.append("Set-Cookie", clearCsrfCookie());
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers });
+  }
+  if (route.kind === "logout-all") {
+    const token = sessionTokenFromRequest(req);
+    const revoked = await revokeAllSessions(token);
+    await audit("admin.logout_all", null, { revoked });
+    return j({ ok: true, revoked });
+  }
+  if (route.kind === "sessions") return j({ sessions: await listSessions(session.sessionHash) });
+  if (!urlUUID(route.id)) return invalid("Invalid session id");
+  const revoked = await revokeSessionById(route.id);
+  if (!revoked) return invalid("Session not found or already revoked", 404);
+  await audit("session.revoked", route.id);
+  return j({ ok: true });
 }

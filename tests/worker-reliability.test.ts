@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { isRetryableFailure, retryDelayMs, type Failure } from "../apps/worker/src/jobs";
+import { failureFrom, isRetryableFailure, retryDelayMs, type Failure } from "../apps/worker/src/jobs";
+import { ProviderError } from "../packages/ai/src/provider-http";
 
 const failure = (code: Failure["code"], httpStatus: number | null = null): Failure => ({ code, httpStatus });
 
@@ -33,6 +34,22 @@ test("only transient failures are retryable; permanent errors never replay a pai
     failure("provider_http", 404),
     failure("provider_http", null),
   ]) expect(isRetryableFailure(permanent)).toBe(false);
+});
+
+test("unknown errors are retryable and are not stored as a permanent provider outage", () => {
+  const unknown = failureFrom(new Error("socket hang up"));
+  expect(unknown.code).toBe("worker_internal");
+  expect(unknown.httpStatus).toBeNull();
+  expect(isRetryableFailure(unknown)).toBe(true);
+  for (const permanent of [
+    failureFrom(new ProviderError("provider_invalid_response")),
+    failureFrom(new ProviderError("provider_configuration")),
+    failure("provider_unavailable"),
+    failure("credential_unavailable"),
+    failure("provider_disabled"),
+  ]) expect(isRetryableFailure(permanent)).toBe(false);
+  expect(failureFrom(new ProviderError("provider_timeout")).code).toBe("provider_timeout");
+  expect(isRetryableFailure(failureFrom(new ProviderError("provider_network")))).toBe(true);
 });
 
 test("retry backoff grows exponentially per failed attempt and is capped", () => {

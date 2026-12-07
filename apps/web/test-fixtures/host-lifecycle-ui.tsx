@@ -3,9 +3,10 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { AppRouterContext, type AppRouterInstance } from "next/dist/shared/lib/app-router-context.shared-runtime";
 import { PathnameContext } from "next/dist/shared/lib/hooks-client-context.shared-runtime";
+import type { HostWithLifecycle } from "../../../packages/contracts/src/host-lifecycle";
 import type { HostList } from "../../../packages/contracts/src/index";
 import WorkspaceLayout from "../app/(workspace)/layout";
-import { HostControls, parseThresholdField, type HostRow } from "../components/host-workspace";
+import { HostControls, parseThresholdField } from "../components/host-controls";
 import { EmbeddingConsentCheckbox, buildResolvePayload } from "../app/(workspace)/incidents/incident-workspace";
 import { SessionManager, sessionPermissions } from "../components/session-manager";
 
@@ -14,13 +15,13 @@ const requests: string[] = [];
 const iso = (ms: number) => new Date(ms).toISOString();
 const now = Date.now();
 
-const hostA: HostRow = {
+const hostA: HostWithLifecycle = {
   id: "a0000000-0000-4000-8000-0000000000a1", hostname: "web-01", status: "online", version: "fixture",
   protocol_version: 2, capabilities: ["telemetry"], created_at: iso(now - 86_400_000),
   last_seen_at: iso(now), sampled_at: iso(now), cpu_percent: 42, memory_percent: 38, disk_percent: 51,
   revoked_at: null, last_rotated_at: null,
 };
-const hostB: HostRow = { ...hostA, id: "a0000000-0000-4000-8000-0000000000b2", hostname: "db-01" };
+const hostB: HostWithLifecycle = { ...hostA, id: "a0000000-0000-4000-8000-0000000000b2", hostname: "db-01" };
 
 const fleet: HostList = {
   hosts: [hostA, hostB], total: 2, online: 2, limit: 100, observed_at: iso(now),
@@ -167,7 +168,7 @@ try {
     console.log(JSON.stringify({ initiallyUnchecked, changeValue, payloadOff, payloadOn }));
   } else if (scenario === "host-controls") {
     let deleted = false;
-    const render = (host: HostRow) => act(async () => {
+    const render = (host: HostWithLifecycle) => act(async () => {
       root.render(<HostControls key={host.id} host={host} defaults={fleet.thresholds} onFleetRefresh={async () => {}} onHostDeleted={() => { deleted = true; }} />);
     });
     await render(hostA);

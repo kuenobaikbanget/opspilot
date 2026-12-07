@@ -292,3 +292,19 @@ test("dense network history chart renders full-height scrollable bars with y-axi
   expect(beforeKey).toContain("Latest interval");
   expect(afterKey).toContain("Historical");
 });
+
+test("overview risk card systemd badge transitions to Stale when HostSystemd stale timer fires", async () => {
+  const { initialRisk, initialInspector, afterRisk, afterInspector } = await scenario("overview-services-stale-timer");
+  expect(initialRisk).toContain("Running");
+  expect(initialRisk).not.toContain("Stale");
+  expect(initialInspector).toContain("Fresh");
+  expect(afterRisk).toContain("Running · Stale");
+  expect(afterInspector).toContain("Stale");
+});
+
+test("resource history auto-follows newly arriving samples after selecting the latest bar", async () => {
+  const { prevSelected, latestSelected, afterNewSample } = await scenario("host-resource-autofollow");
+  expect(prevSelected).toContain("42%");
+  expect(latestSelected).toContain("55%");
+  expect(afterNewSample).toContain("88%");
+});

@@ -111,7 +111,13 @@ func TestParseSystemdUnits(t *testing.T) {
 	}
 	want := map[string]string{
 		"nginx.service": "running", "backup@daily.service": "stopped", "broken.service": "failed",
-		"masked.service": "stopped", "activating.service": "unknown",
+		"activating.service": "unknown",
+	}
+	if _, ok := states["masked.service"]; ok {
+		t.Fatalf("masked unit is not loaded and must not be folded into stopped: %v", states)
+	}
+	if _, ok := states["ghost.service"]; ok {
+		t.Fatalf("not-found unit must be omitted: %v", states)
 	}
 	if len(states) != len(want) {
 		t.Fatalf("got %v; want %v", states, want)
@@ -218,10 +224,10 @@ func TestFitWorkloadBudget(t *testing.T) {
 
 func TestClassifyDockerError(t *testing.T) {
 	for _, tc := range []struct {
-		err      error
-		stderr   string
-		unsup    bool
-		reason   string
+		err    error
+		stderr string
+		unsup  bool
+		reason string
 	}{
 		{exec.ErrNotFound, "", true, "docker_cli_missing"},
 		{errors.New("exit status 1"), "Cannot connect to the Docker daemon at unix:///var/run/docker.sock", false, "docker_daemon_unreachable"},

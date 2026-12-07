@@ -26,8 +26,9 @@ import {
   type HelloAck,
 } from "@opspilot/contracts";
 import { db, hashSecret, audit } from "./db";
-import { checkThresholds, checkConfigHashes, addEvidence } from "./incidents";
-import { storeConfigSnapshot } from "./drift";
+import { recordConfigTransition, type ConfigTransitionOptions } from "./drift";
+import { invalid, j, urlUUID } from "./http";
+import { checkThresholds, addEvidence } from "./incidents";
 import { storeSystemdReport } from "./systemd";
 import { storeWorkloadInventory } from "./workloads";
 
@@ -43,10 +44,13 @@ type PendingDiagnostic = {
 };
 
 const connections = new Map<string, ServerWebSocket<SocketData>>();
-const writingSystemdReports = new Set<string>();
-const writingWorkloadReports = new Set<string>();
-const writingConfigSnapshots = new Set<string>();
+/** In-flight frame writes, keyed by agent id and frame type, so one agent cannot overlap the same write. */
+const writingFrames = new Set<string>();
 const pending = new Map<string, PendingDiagnostic>();
+
+function frameKey(agentId: string, type: string): string {
+  return `${agentId}\n${type}`;
+}
 
 /** Heartbeat sweep tuning: sockets with no inbound traffic for longer than WS_HEARTBEAT_STALE_MS are closed. */
 export const WS_HEARTBEAT_INTERVAL_MS = 30_000;
@@ -75,8 +79,8 @@ export function isSocketStale(lastSeenMs: number, now = Date.now(), staleMs = WS
 
 /**
  * Closes a socket (optionally forcing TCP teardown via `terminate()`), and
- * synchronously unregisters it via `socketClosed(ws)` so `connections`,
- * `liveness`, and DB status never stay stale on silent drops or throw errors.
+ * synchronously unregisters it via `socketClosed(ws)` so `connections` and
+ * `liveness` never stay stale on silent drops or throw errors.
  */
 function closeAndUnregisterSocket(
   ws: ServerWebSocket<SocketData>,
@@ -102,7 +106,7 @@ function closeAndUnregisterSocket(
 /**
  * One heartbeat sweep: pings sockets that have been idle for at least one interval and
  * forcefully tears down + unregisters sockets silent past the stale window, so `agentOnline()`
- * and `agents.status` never remain falsely online after a silent partition or close error.
+ * does not remain falsely online after a silent partition or close error.
  */
 export function sweepStaleSockets(now = Date.now()): string[] {
   const closed: string[] = [];
@@ -177,19 +181,18 @@ export async function enrollAgent(
   capabilities: AgentCapability[] = [],
 ) {
   const hash = hashSecret(token);
-  const claimed =
-    await db`UPDATE enrollment_tokens SET used_at=NOW() WHERE token_hash=${hash} AND used_at IS NULL AND expires_at>NOW() RETURNING id`;
-  if (!claimed.length) {
-    return null;
-  }
-
   const agentSecret = secret();
-  const rows =
-    await db`INSERT INTO agents(hostname,token_hash,version,protocol_version,capabilities)
-      VALUES(${hostname.slice(0, 100)},${hashSecret(agentSecret)},${version.slice(0, 40)},${protocolVersion},${capsLiteral(capabilities)}::text[])
-      RETURNING id`;
-  await audit("agent.enrolled", rows[0].id, { hostname, protocolVersion, capabilities });
-  return { agentId: rows[0].id as string, agentSecret };
+  return await db.begin(async (tx) => {
+    const claimed =
+      await tx`UPDATE enrollment_tokens SET used_at=NOW() WHERE token_hash=${hash} AND used_at IS NULL AND expires_at>NOW() RETURNING id`;
+    if (!claimed.length) return null;
+    const rows =
+      await tx`INSERT INTO agents(hostname,token_hash,version,protocol_version,capabilities)
+        VALUES(${hostname.slice(0, 100)},${hashSecret(agentSecret)},${version.slice(0, 40)},${protocolVersion},${capsLiteral(capabilities)}::text[])
+        RETURNING id`;
+    await audit("agent.enrolled", rows[0].id, { hostname, protocolVersion, capabilities }, tx);
+    return { agentId: rows[0].id as string, agentSecret };
+  });
 }
 
 /**
@@ -269,7 +272,7 @@ export async function createEnrollmentToken() {
   return { token, expiresInSeconds: 600 };
 }
 
-/** Registers an active agent WebSocket and marks the agent online. */
+/** Registers an active agent WebSocket. Liveness is the connection map, not agents.status. */
 export function socketOpened(ws: ServerWebSocket<SocketData>) {
   const existing = connections.get(ws.data.agentId);
   connections.set(ws.data.agentId, ws);
@@ -281,7 +284,7 @@ export function socketOpened(ws: ServerWebSocket<SocketData>) {
       // already closed
     }
   }
-  void db<{ id: string }[]>`UPDATE agents SET status='online',last_seen_at=NOW() WHERE id=${ws.data.agentId} AND revoked_at IS NULL RETURNING id`
+  void db<{ id: string }[]>`UPDATE agents SET last_seen_at=NOW() WHERE id=${ws.data.agentId} AND revoked_at IS NULL RETURNING id`
     .then((rows) => {
       if (rows.length === 0 && connections.get(ws.data.agentId) === ws) {
         closeAndUnregisterSocket(ws, WS_CLOSE_AGENT_REVOKED, "Agent revoked or deleted", true);
@@ -296,9 +299,6 @@ export function socketClosed(ws: ServerWebSocket<SocketData>) {
     connections.delete(ws.data.agentId);
     liveness.delete(ws.data.agentId);
     if (connections.size === 0) stopHeartbeat();
-    void db`UPDATE agents SET status='offline' WHERE id=${ws.data.agentId}`
-      .execute()
-      .catch(console.error);
   }
 }
 
@@ -343,39 +343,45 @@ export async function socketMessage(
     const hello = parseAgentHello(msg);
     if (!hello || connections.get(agentId) !== ws) return;
     const negotiated = negotiateCapabilities(hello.capabilities);
-    await db`UPDATE agents SET version=${hello.agentVersion},protocol_version=${hello.protocolVersion},capabilities=${capsLiteral(negotiated)}::text[],last_seen_at=NOW(),status='online' WHERE id=${agentId}`;
+    await db`UPDATE agents SET version=${hello.agentVersion},protocol_version=${hello.protocolVersion},capabilities=${capsLiteral(negotiated)}::text[],last_seen_at=NOW() WHERE id=${agentId}`;
     const ack: HelloAck = { type: "hello_ack", protocolVersion: PROTOCOL_VERSION, capabilities: negotiated };
     ws.send(JSON.stringify(ack));
   } else if (msg.type === "systemd_status") {
-    if (bytes > MAX_SYSTEMD_REPORT_BYTES || connections.get(agentId) !== ws || writingSystemdReports.has(agentId)) return;
+    const key = frameKey(agentId, "systemd_status");
+    if (bytes > MAX_SYSTEMD_REPORT_BYTES || connections.get(agentId) !== ws || writingFrames.has(key)) return;
     const report = parseSystemdReport(msg);
     if (!report) return;
-    writingSystemdReports.add(agentId);
+    writingFrames.add(key);
     try {
       await storeSystemdReport(agentId, ws.data.sessionId, report);
     } finally {
-      writingSystemdReports.delete(agentId);
+      writingFrames.delete(key);
     }
   } else if (msg.type === "workload_inventory") {
-    if (bytes > MAX_WORKLOAD_INVENTORY_BYTES || connections.get(agentId) !== ws || writingWorkloadReports.has(agentId)) return;
+    const key = frameKey(agentId, "workload_inventory");
+    if (bytes > MAX_WORKLOAD_INVENTORY_BYTES || connections.get(agentId) !== ws || writingFrames.has(key)) return;
     const report = parseWorkloadInventory(msg);
     if (!report) return;
-    writingWorkloadReports.add(agentId);
+    writingFrames.add(key);
     try {
       await storeWorkloadInventory(agentId, ws.data.sessionId, report);
     } finally {
-      writingWorkloadReports.delete(agentId);
+      writingFrames.delete(key);
     }
   } else if (msg.type === "config_snapshot") {
-    // Strict contract validation: bounded size, active socket identity, exact frame schema.
-    if (bytes > MAX_CONFIG_SNAPSHOT_BYTES || connections.get(agentId) !== ws || writingConfigSnapshots.has(agentId)) return;
+    const key = frameKey(agentId, "config_snapshot");
+    if (bytes > MAX_CONFIG_SNAPSHOT_BYTES || connections.get(agentId) !== ws || writingFrames.has(key)) return;
     const frame = parseConfigSnapshot(msg);
     if (!frame) return;
-    writingConfigSnapshots.add(agentId);
+    writingFrames.add(key);
     try {
-      await storeConfigSnapshot(agentId, frame);
+      const options: ConfigTransitionOptions = frame.status === "redacted_snapshot"
+        ? { frameStatus: "redacted_snapshot", truncated: frame.truncated, redactionCount: frame.redactionCount }
+        : { frameStatus: "hash_only", unavailableReason: frame.unavailableReason };
+      const content = frame.status === "redacted_snapshot" ? frame.contentRedacted : null;
+      await recordConfigTransition(agentId, frame.filePath, frame.checksumSha256, content, options);
     } finally {
-      writingConfigSnapshots.delete(agentId);
+      writingFrames.delete(key);
     }
   } else if (msg.type === "telemetry") {
     // Strict contract validation: finite bounded metrics, sane timestamp, bounded config
@@ -388,13 +394,15 @@ export async function socketMessage(
     const sampledAtMs = telemetrySampledAtMs(m);
     const sampledAt = new Date(sampledAtMs).toISOString();
     await db`INSERT INTO metric_samples(agent_id,sampled_at,cpu_percent,memory_percent,disk_percent,network_rx_bytes,network_tx_bytes,uptime_seconds) VALUES(${agentId},${sampledAt},${m.cpuPercent},${m.memoryPercent},${m.diskPercent},${m.networkRxBytes},${m.networkTxBytes},${m.uptimeSeconds})`;
-    await db`UPDATE agents SET last_seen_at=NOW(),status='online' WHERE id=${agentId}`;
+    await db`UPDATE agents SET last_seen_at=NOW() WHERE id=${agentId}`;
     // Only fresh samples drive live threshold incidents; hours of queued backfill drained
     // on reconnect must not trigger a false alert storm. Config-hash drift still applies.
     if (isLiveSample(sampledAtMs)) {
       await checkThresholds(agentId, m);
     }
-    await checkConfigHashes(agentId, m.configHashes);
+    for (const [path, checksum] of Object.entries(m.configHashes).slice(0, 20)) {
+      await recordConfigTransition(agentId, path, checksum, null);
+    }
   } else if (msg.type === "diagnostic_result") {
     const r = msg as DiagnosticResult;
     const p = pending.get(r.requestId);
@@ -416,6 +424,30 @@ export async function socketMessage(
 /** Returns true if an agent currently holds an active WebSocket connection on this hub. */
 export function agentOnline(id: string): boolean {
   return connections.has(id);
+}
+
+/** Live sockets on this hub. This map is liveness; `agents.status` is not written or read. */
+export function connectedAgentCount(): number {
+  return connections.size;
+}
+
+/** Enrollment-token, revoke, and rotate. Called only behind the admin auth and CSRF guards. */
+export async function agentAdminRoutes(req: Request, path: string, method: string): Promise<Response | null> {
+  if (path === "/api/agents/enrollment-token" && method === "POST") {
+    return j(await createEnrollmentToken(), 201);
+  }
+  const agentAction = path.match(/^\/api\/agents\/([^/]+)\/(revoke|rotate)$/);
+  if (!(agentAction && method === "POST")) return null;
+  const agentId = agentAction[1];
+  if (!urlUUID(agentId)) return invalid("Invalid agent id");
+  if (agentAction[2] === "revoke") {
+    const revoked = await revokeAgent(agentId);
+    if (!revoked) return invalid("Agent not found or already revoked", 404);
+    return j({ ok: true, agentId, revoked: true });
+  }
+  const rotated = await rotateAgentCredential(agentId);
+  if (!rotated) return invalid("Agent not found", 404);
+  return j({ ok: true, agentId, agentSecret: rotated.agentSecret });
 }
 
 /** Returns the opaque current connection identity for the systemd read model. */

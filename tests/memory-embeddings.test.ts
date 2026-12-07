@@ -276,17 +276,25 @@ describe("indexPendingMemoryEmbeddings atomic vector update", () => {
       if (sql.includes("information_schema.columns")) {
         return [{ exists: true }];
       }
-      if (sql.includes("FROM incident_memory")) {
+      if (sql.includes("UPDATE incident_memory")) {
+        updates.push(sql);
+        if (sql.includes("embedding_values")) {
+          if (failUpdate) throw new Error("vector dimension mismatch");
+          return [];
+        }
+        if (sql.includes("embedding_model = NULL")) return [];
         return [{
           id: "22222222-2222-4222-8222-222222222222",
           summary: options.summary ?? "s",
           resolution: options.resolution ?? "r",
         }];
       }
-      if (sql.includes("UPDATE incident_memory")) {
-        updates.push(sql);
-        if (failUpdate) throw new Error("vector dimension mismatch");
-        return [];
+      if (sql.includes("FROM incident_memory")) {
+        return [{
+          id: "22222222-2222-4222-8222-222222222222",
+          summary: options.summary ?? "s",
+          resolution: options.resolution ?? "r",
+        }];
       }
       return [];
     };
@@ -302,10 +310,12 @@ describe("indexPendingMemoryEmbeddings atomic vector update", () => {
     const embedFn = async () => ({ vector: [0.6, 0.8], dimensions: 2, model: "text-embedding-3-small" });
     const count = await indexPendingMemoryEmbeddings(db, masterKey, embedFn, { enabled: true });
     expect(count).toBe(1);
-    expect(updates).toHaveLength(1);
-    expect(updates[0]).toContain("embedding_values =");
-    expect(updates[0]).toContain("embedding_vector =");
-    expect(updates[0]).toContain("embedded_at = NOW()");
+    const write = updates.find((sql) => sql.includes("embedding_values"));
+    expect(write).toBeDefined();
+    expect(write).toContain("embedding_vector =");
+    expect(write).toContain("embedded_at = NOW()");
+    expect(updates[0]).toContain("embedding_model =");
+    expect(updates[0]).not.toContain("embedded_at = NOW()");
   });
 
   test("failed vector UPDATE leaves row unprocessed without a partial embedded_at update", async () => {
@@ -313,7 +323,9 @@ describe("indexPendingMemoryEmbeddings atomic vector update", () => {
     const embedFn = async () => ({ vector: [0.6, 0.8], dimensions: 2, model: "text-embedding-3-small" });
     const count = await indexPendingMemoryEmbeddings(db, masterKey, embedFn, { enabled: true });
     expect(count).toBe(0);
-    expect(updates).toHaveLength(1);
+    expect(updates.some((sql) => sql.includes("embedding_values"))).toBe(true);
+    expect(updates.some((sql) => sql.includes("embedding_model = NULL"))).toBe(true);
+    expect(updates[0]).not.toContain("embedded_at = NOW()");
   });
 
   test("skips embedding cleanly when workspace AI egress consent is not granted", async () => {

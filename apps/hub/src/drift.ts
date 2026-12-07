@@ -9,7 +9,6 @@ import {
   MAX_SEMANTIC_UNIFIED_DIFF_CHARS,
   MAX_SEMANTIC_VALUE_CHARS,
   type ConfigSnapshotFormat,
-  type ConfigSnapshotFrame,
   type DriftChangeCounts,
   type DriftDetailResponse,
   type DriftTimelineEntry,
@@ -240,72 +239,71 @@ function clipLine(line: string): string {
     : line;
 }
 
-/** Bounded LCS line diff rendered as `-`/`+` lines with an @@ header. */
-function unifiedLineDiff(before: string, after: string): { diff: string; added: number; removed: number; truncated: boolean } {
+type LineEdit = { kind: "added" | "removed"; line: string };
+
+type LineDiff = { header: string; edits: LineEdit[]; truncated: boolean };
+
+/** LCS walk (or a bounded whole-file replacement) that returns added and removed lines as data. */
+function lineDiff(before: string, after: string): LineDiff {
   const a = before.split("\n");
   const b = after.split("\n");
-  let truncated = false;
-  let lines: string[];
   if (a.length * b.length > 250_000) {
     // Too large for an exact LCS: coarse whole-file replacement, explicitly truncated.
-    truncated = true;
-    lines = ["@@ diff too large; showing full replacement @@"];
-    lines.push(...a.map((l) => `- ${clipLine(l)}`));
-    lines.push(...b.map((l) => `+ ${clipLine(l)}`));
-  } else {
-    const n = a.length;
-    const m = b.length;
-    const dp = new Int32Array((n + 1) * (m + 1));
-    for (let i = n - 1; i >= 0; i--) {
-      for (let j = m - 1; j >= 0; j--) {
-        dp[i * (m + 1) + j] = a[i] === b[j]
-          ? dp[(i + 1) * (m + 1) + (j + 1)] + 1
-          : Math.max(dp[(i + 1) * (m + 1) + j], dp[i * (m + 1) + (j + 1)]);
-      }
-    }
-    lines = [`@@ ${n} -> ${m} lines @@`];
-    let i = 0;
-    let j = 0;
-    while (i < n && j < m) {
-      if (a[i] === b[j]) {
-        i++;
-        j++;
-      } else if (dp[(i + 1) * (m + 1) + j] >= dp[i * (m + 1) + (j + 1)]) {
-        lines.push(`- ${clipLine(a[i])}`);
-        i++;
-      } else {
-        lines.push(`+ ${clipLine(b[j])}`);
-        j++;
-      }
-    }
-    while (i < n) lines.push(`- ${clipLine(a[i++])}`);
-    while (j < m) lines.push(`+ ${clipLine(b[j++])}`);
+    return {
+      header: "@@ diff too large; showing full replacement @@",
+      truncated: true,
+      edits: [
+        ...a.map((line) => ({ kind: "removed" as const, line: clipLine(line) })),
+        ...b.map((line) => ({ kind: "added" as const, line: clipLine(line) })),
+      ],
+    };
   }
+  const n = a.length;
+  const m = b.length;
+  const dp = new Int32Array((n + 1) * (m + 1));
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i * (m + 1) + j] = a[i] === b[j]
+        ? dp[(i + 1) * (m + 1) + (j + 1)] + 1
+        : Math.max(dp[(i + 1) * (m + 1) + j], dp[i * (m + 1) + (j + 1)]);
+    }
+  }
+  const edits: LineEdit[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) {
+      i++;
+      j++;
+    } else if (dp[(i + 1) * (m + 1) + j] >= dp[i * (m + 1) + (j + 1)]) {
+      edits.push({ kind: "removed", line: clipLine(a[i]) });
+      i++;
+    } else {
+      edits.push({ kind: "added", line: clipLine(b[j]) });
+      j++;
+    }
+  }
+  while (i < n) edits.push({ kind: "removed", line: clipLine(a[i++]) });
+  while (j < m) edits.push({ kind: "added", line: clipLine(b[j++]) });
+  return { header: `@@ ${n} -> ${m} lines @@`, edits, truncated: false };
+}
+
+/** Renders a line diff as `-`/`+` lines under its @@ header. Counts come from the edit list. */
+function renderUnified(diff: LineDiff): { diff: string; added: number; removed: number; truncated: boolean } {
+  const lines = [diff.header, ...diff.edits.map((edit) => `${edit.kind === "added" ? "+" : "-"} ${edit.line}`)];
   let added = 0;
   let removed = 0;
-  for (const line of lines) {
-    if (line.startsWith("+ ") && !line.startsWith("+++")) added++;
-    else if (line.startsWith("- ") && !line.startsWith("---")) removed++;
+  for (const edit of diff.edits) {
+    if (edit.kind === "added") added++;
+    else removed++;
   }
   let text = lines.join("\n");
+  let truncated = diff.truncated;
   if (text.length > MAX_SEMANTIC_UNIFIED_DIFF_CHARS) {
     text = `${text.slice(0, MAX_SEMANTIC_UNIFIED_DIFF_CHARS)}\n…[diff truncated]`;
     truncated = true;
   }
   return { diff: text, added, removed, truncated };
-}
-
-function textChanges(before: string, after: string): SemanticDiffChange[] {
-  const { diff } = unifiedLineDiff(before, after);
-  const changes: SemanticDiffChange[] = [];
-  for (const line of diff.split("\n")) {
-    if (line.startsWith("+ ") && !line.startsWith("+++")) {
-      changes.push({ kind: "added", key: clipLine(line.slice(2)), section: null, before: null, after: null });
-    } else if (line.startsWith("- ") && !line.startsWith("---")) {
-      changes.push({ kind: "removed", key: clipLine(line.slice(2)), section: null, before: null, after: null });
-    }
-  }
-  return changes;
 }
 
 function summarize(format: ConfigSnapshotFormat, changes: SemanticDiffChange[]): string {
@@ -347,9 +345,16 @@ export function computeSemanticDiff(filePath: string, beforeContent: string, aft
     beforeMap = null;
     afterMap = null;
   }
+  const lines = lineDiff(before, after);
   let changes: SemanticDiffChange[];
   if (format === "text" || !beforeMap || !afterMap) {
-    changes = textChanges(before, after);
+    changes = lines.edits.map((edit) => ({
+      kind: edit.kind,
+      key: edit.line,
+      section: null,
+      before: null,
+      after: null,
+    }));
   } else {
     changes = diffMaps(beforeMap, afterMap);
   }
@@ -361,7 +366,7 @@ export function computeSemanticDiff(filePath: string, beforeContent: string, aft
     before: c.before == null ? null : redact(c.before).slice(0, MAX_SEMANTIC_VALUE_CHARS),
     after: c.after == null ? null : redact(c.after).slice(0, MAX_SEMANTIC_VALUE_CHARS),
   }));
-  const unified = unifiedLineDiff(before, after);
+  const unified = renderUnified(lines);
   const summary = redact(summarize(format, changes)).slice(0, MAX_SEMANTIC_SUMMARY_CHARS);
   return {
     format,
@@ -396,171 +401,202 @@ function boundRedacted(content: string): string {
   return cleaned.slice(0, MAX_CONFIG_SNAPSHOT_CONTENT_BYTES);
 }
 
-function changeCountsOf(diff: unknown): DriftChangeCounts {
-  const counts: DriftChangeCounts = { added: 0, removed: 0, modified: 0 };
-  if (!diff || typeof diff !== "object" || !Array.isArray((diff as { changes?: unknown }).changes)) return counts;
-  for (const c of (diff as { changes: unknown[] }).changes) {
-    if (c && typeof c === "object" && (c as { kind?: unknown }).kind === "added") counts.added++;
-    else if (c && typeof c === "object" && (c as { kind?: unknown }).kind === "removed") counts.removed++;
-    else if (c && typeof c === "object" && (c as { kind?: unknown }).kind === "modified") counts.modified++;
-  }
-  return counts;
+const DIFF_FORMATS = new Set<ConfigSnapshotFormat>(["dotenv", "ini", "json", "yaml", "nginx", "text"]);
+const DIFF_KINDS = new Set<SemanticDiffChange["kind"]>(["added", "removed", "modified"]);
+
+function optionalText(value: unknown): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  return typeof value === "string" ? value : undefined;
 }
 
-/** Bun's Postgres driver returns jsonb as a string; accept both shapes. */
+/** Parses stored jsonb into a SemanticDiffResult, or null when the shape is not one we wrote. */
 function parseSemanticDiffJson(value: unknown): SemanticDiffResult | null {
+  let parsed: unknown = value;
   if (typeof value === "string") {
     try {
-      const parsed: unknown = JSON.parse(value);
-      return parsed && typeof parsed === "object" ? (parsed as SemanticDiffResult) : null;
+      parsed = JSON.parse(value);
     } catch {
       return null;
     }
   }
-  return value && typeof value === "object" ? (value as SemanticDiffResult) : null;
+  if (!parsed || typeof parsed !== "object") return null;
+  const record = parsed as Record<string, unknown>;
+  if (typeof record.format !== "string" || !DIFF_FORMATS.has(record.format as ConfigSnapshotFormat)) return null;
+  if (typeof record.summary !== "string" || typeof record.unifiedDiff !== "string") return null;
+  if (typeof record.addedLines !== "number" || typeof record.removedLines !== "number" || typeof record.truncated !== "boolean") {
+    return null;
+  }
+  if (!Array.isArray(record.changes)) return null;
+  const changes: SemanticDiffChange[] = [];
+  for (const item of record.changes) {
+    if (!item || typeof item !== "object") return null;
+    const change = item as Record<string, unknown>;
+    if (typeof change.kind !== "string" || !DIFF_KINDS.has(change.kind as SemanticDiffChange["kind"])) return null;
+    if (typeof change.key !== "string") return null;
+    const section = optionalText(change.section);
+    const before = optionalText(change.before);
+    const after = optionalText(change.after);
+    if (section === undefined || before === undefined || after === undefined) return null;
+    changes.push({
+      kind: change.kind as SemanticDiffChange["kind"],
+      key: change.key,
+      section,
+      before,
+      after,
+    });
+  }
+  return {
+    format: record.format as ConfigSnapshotFormat,
+    summary: record.summary,
+    changes,
+    unifiedDiff: record.unifiedDiff,
+    addedLines: record.addedLines,
+    removedLines: record.removedLines,
+    truncated: record.truncated,
+  };
+}
+
+function changeCountsOf(diff: SemanticDiffResult | null): DriftChangeCounts {
+  const counts: DriftChangeCounts = { added: 0, removed: 0, modified: 0 };
+  if (!diff) return counts;
+  for (const change of diff.changes) counts[change.kind]++;
+  return counts;
+}
+
+/** Extra fields from a `config_snapshot` frame. Omitted for a telemetry hash observation. */
+export type ConfigTransitionOptions = {
+  frameStatus?: "redacted_snapshot" | "hash_only";
+  truncated?: boolean;
+  redactionCount?: number;
+  unavailableReason?: string | null;
+};
+
+function diffStatusOf(
+  content: string | null,
+  semanticDiff: SemanticDiffResult | null,
+  unavailableReason: string | null,
+): SnapshotRow["diff_status"] {
+  if (unavailableReason) return "unavailable";
+  if (content !== null && semanticDiff) return "diff_available";
+  return "hash_only";
+}
+
+async function attachDiffEvidence(
+  tx: SQL,
+  incidentId: string,
+  filePath: string,
+  semanticDiff: SemanticDiffResult,
+): Promise<void> {
+  await addEvidence(
+    incidentId,
+    "config_diff",
+    `Redacted semantic diff for ${filePath}: ${semanticDiff.summary}. Changes: ${JSON.stringify(semanticDiff.changes).slice(0, 3000)}. Correlation is not causation — this config change is correlated with the incident, not proven causal.`,
+    tx,
+  );
 }
 
 /**
- * Stores (or enriches) the config_snapshots row for one validated `config_snapshot` frame.
- * Deduplicates against the telemetry-inserted row with the identical latest checksum, links
- * previous_snapshot_id, computes and stores the semantic diff when a prior redacted snapshot
- * exists, and attaches a redacted `config_diff` evidence item to a matching open
- * `config_drift` incident — always noting that correlation is not causation.
+ * Inserts or updates the single config_snapshots row for one (agent, path, checksum).
+ * The advisory lock lives here. A checksum change opens at most one config_drift incident.
+ * A semantic diff is computed only when both this body and the previous redacted body exist.
+ * Format comes from detectConfigFormat, never from the agent frame.
  */
-export async function storeConfigSnapshot(agentId: string, frame: ConfigSnapshotFrame, executor: SQL = db): Promise<void> {
-  const filePath = frame.filePath;
-  const isRedacted = frame.status === "redacted_snapshot";
-  const content = isRedacted ? boundRedacted(frame.contentRedacted) : null;
-  const unavailableReason = isRedacted ? null : frame.unavailableReason;
-  const format = isRedacted ? frame.format : null;
-  const truncated = isRedacted ? frame.truncated : false;
-  const redactionCount = isRedacted ? frame.redactionCount : 0;
+export async function recordConfigTransition(
+  agentId: string,
+  filePath: string,
+  checksum: string,
+  content: string | null,
+  options: ConfigTransitionOptions = {},
+  executor: SQL = db,
+): Promise<void> {
+  if (!filePath.startsWith("/") || filePath.length > 256 || !/^[a-f0-9]{64}$/.test(checksum)) return;
+
+  const isSnapshot = options.frameStatus !== undefined;
+  const storedContent = content === null ? null : boundRedacted(content);
+  const unavailableReason = options.frameStatus === "hash_only" ? options.unavailableReason ?? null : null;
+  const format = storedContent === null ? null : detectConfigFormat(filePath, storedContent);
+  const truncated = options.truncated ?? false;
+  const redactionCount = options.redactionCount ?? 0;
 
   await executor.begin(async (tx) => {
-    // Serialize per (agent, path) with checkConfigHashes so telemetry and config_snapshot
-    // frames arriving in either order produce one transition, one incident, and one diff evidence.
     await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${agentId}\n${filePath}`}, 0))`;
-    const rows = await tx<SnapshotRow[]>`
+    const [latest] = await tx<SnapshotRow[]>`
       SELECT id,checksum_sha256,previous_snapshot_id,diff_status,unavailable_reason,content_redacted,incident_id,captured_at
       FROM config_snapshots
       WHERE agent_id=${agentId} AND file_path=${filePath}
-      ORDER BY captured_at DESC,id DESC LIMIT 2`;
-    const latest = rows[0] ?? null;
+      ORDER BY captured_at DESC,id DESC LIMIT 1`;
 
-    // Enrich ONLY the latest row when its checksum matches (e.g. telemetry arrived first).
-    // Never match an older historical row (so an A -> B -> A revert records a new entry at t3),
-    // and treat an already-populated latest row (e.g. agent reconnect) as an idempotent no-op.
-    const enrich = latest !== null && latest.checksum_sha256 === frame.checksumSha256;
-    if (enrich) {
-      const alreadyPopulated =
-        latest.diff_status === "diff_available" ||
-        (isRedacted && latest.content_redacted !== null) ||
-        (!isRedacted && latest.unavailable_reason !== null);
-      if (alreadyPopulated) {
-        return;
+    if (latest && latest.checksum_sha256 === checksum) {
+      // Same generation: fill a hash-only row, or ignore a repeat of a body we already stored.
+      if (!isSnapshot) return;
+      if (storedContent !== null && latest.content_redacted !== null) return;
+      if (storedContent === null && (latest.content_redacted !== null || latest.unavailable_reason !== null)) return;
+
+      let previousContent: string | null = null;
+      if (storedContent !== null && latest.previous_snapshot_id) {
+        const [prev] = await tx<{ content_redacted: string | null }[]>`
+          SELECT content_redacted FROM config_snapshots WHERE id=${latest.previous_snapshot_id}`;
+        previousContent = prev?.content_redacted ?? null;
       }
-    }
-
-    let prior: { id: string; checksum_sha256: string; content_redacted: string | null } | null = null;
-    if (enrich) {
-      if (latest.previous_snapshot_id) {
-        if (rows[1]?.id === latest.previous_snapshot_id) {
-          prior = rows[1];
-        } else {
-          const prevRows = await tx<{ id: string; checksum_sha256: string; content_redacted: string | null }[]>`
-            SELECT id,checksum_sha256,content_redacted FROM config_snapshots WHERE id=${latest.previous_snapshot_id}`;
-          prior = prevRows[0] ?? null;
-        }
-      } else if (rows[1] && rows[1].checksum_sha256 !== frame.checksumSha256) {
-        prior = rows[1];
-      }
-    } else {
-      prior = latest;
-    }
-
-    const previousId = prior?.id ?? null;
-    const previousContent = prior?.content_redacted ?? null;
-
-    let semanticDiff: SemanticDiffResult | null = null;
-    if (content !== null && previousContent !== null) {
-      semanticDiff = computeSemanticDiff(filePath, previousContent, content);
-    }
-    const diffStatus = !isRedacted ? "unavailable" : semanticDiff ? "diff_available" : "hash_only";
-
-    let rowId: string;
-    let incidentId: string | null = null;
-    if (enrich) {
-      rowId = latest.id;
-      incidentId = latest.incident_id;
+      const semanticDiff = storedContent !== null && previousContent !== null
+        ? computeSemanticDiff(filePath, previousContent, storedContent)
+        : null;
+      const diffStatus = diffStatusOf(storedContent, semanticDiff, unavailableReason);
       await tx`UPDATE config_snapshots SET
-        previous_snapshot_id=${previousId},
         diff_status=${diffStatus},
         unavailable_reason=${unavailableReason},
         content_format=${format},
-        content_redacted=${content},
+        content_redacted=${storedContent},
         content_truncated=${truncated},
         redaction_count=${redactionCount},
         semantic_diff_json=${semanticDiff ? JSON.stringify(semanticDiff) : null}::jsonb,
         diff_summary=${semanticDiff ? semanticDiff.summary : null}
-        WHERE id=${rowId}`;
-      if (!incidentId && prior !== null) {
-        const incidents = await tx<{ id: string }[]>`
-          SELECT id FROM incidents
-          WHERE agent_id=${agentId} AND category='config_drift' AND status='open'
-            AND title=${`Configuration changed: ${filePath}`}
-          ORDER BY created_at DESC LIMIT 1`;
-        if (incidents.length) {
-          incidentId = incidents[0].id;
-          await tx`UPDATE config_snapshots SET incident_id=${incidentId} WHERE id=${rowId}`;
-        }
+        WHERE id=${latest.id}`;
+      if (latest.incident_id && semanticDiff) {
+        await attachDiffEvidence(tx, latest.incident_id, filePath, semanticDiff);
       }
-    } else {
-      const inserted = latest !== null
-        ? await tx<{ id: string }[]>`
-            INSERT INTO config_snapshots(agent_id,file_path,checksum_sha256,previous_snapshot_id,diff_status,
-              unavailable_reason,content_format,content_redacted,content_truncated,redaction_count,
-              semantic_diff_json,diff_summary,captured_at)
-            VALUES(${agentId},${filePath},${frame.checksumSha256},${previousId},${diffStatus},${unavailableReason},
-              ${format},${content},${truncated},${redactionCount},
-              ${semanticDiff ? JSON.stringify(semanticDiff) : null}::jsonb,
-              ${semanticDiff ? semanticDiff.summary : null},
-              GREATEST(NOW(), ${latest.captured_at}::timestamptz + INTERVAL '1 microsecond'))
-            RETURNING id`
-        : await tx<{ id: string }[]>`
-            INSERT INTO config_snapshots(agent_id,file_path,checksum_sha256,previous_snapshot_id,diff_status,
-              unavailable_reason,content_format,content_redacted,content_truncated,redaction_count,
-              semantic_diff_json,diff_summary)
-            VALUES(${agentId},${filePath},${frame.checksumSha256},${previousId},${diffStatus},${unavailableReason},
-              ${format},${content},${truncated},${redactionCount},
-              ${semanticDiff ? JSON.stringify(semanticDiff) : null}::jsonb,
-              ${semanticDiff ? semanticDiff.summary : null})
-            RETURNING id`;
-      rowId = inserted[0].id;
-      // When config_snapshot detects a hash transition before telemetry arrives, open and link
-      // the config_drift incident here so the subsequent telemetry frame sees the latest hash
-      // without dropping the incident.
-      if (latest !== null) {
-        incidentId = await createIncident(
+      await audit("config.snapshot.stored", latest.id, {
+        agentId, filePath, status: options.frameStatus, diffStatus, redactionCount,
+      }, tx);
+      return;
+    }
+
+    const previousContent = latest?.content_redacted ?? null;
+    const semanticDiff = storedContent !== null && previousContent !== null
+      ? computeSemanticDiff(filePath, previousContent, storedContent)
+      : null;
+    const diffStatus = diffStatusOf(storedContent, semanticDiff, unavailableReason);
+    const incidentId = latest
+      ? await createIncident(
           agentId,
           "config_drift",
           `Configuration changed: ${filePath}`,
           "config_hash",
-          `File ${filePath}: prior SHA256 ${latest.checksum_sha256}; current SHA256 ${frame.checksumSha256}. Changes are correlated, not proven causal.`,
+          `File ${filePath}: prior SHA256 ${latest.checksum_sha256}; current SHA256 ${checksum}. Changes are correlated, not proven causal.`,
           tx,
-        );
-        await tx`UPDATE config_snapshots SET incident_id=${incidentId} WHERE id=${rowId}`;
-      }
-    }
-
+        )
+      : null;
+    const priorCaptured = latest?.captured_at ?? null;
+    const [inserted] = await tx<{ id: string }[]>`
+      INSERT INTO config_snapshots(agent_id,file_path,checksum_sha256,previous_snapshot_id,diff_status,
+        unavailable_reason,content_format,content_redacted,content_truncated,redaction_count,
+        semantic_diff_json,diff_summary,incident_id,captured_at)
+      VALUES(${agentId},${filePath},${checksum},${latest?.id ?? null},${diffStatus},${unavailableReason},
+        ${format},${storedContent},${truncated},${redactionCount},
+        ${semanticDiff ? JSON.stringify(semanticDiff) : null}::jsonb,
+        ${semanticDiff ? semanticDiff.summary : null},${incidentId},
+        CASE WHEN ${priorCaptured}::timestamptz IS NULL THEN NOW()
+             ELSE GREATEST(NOW(), ${priorCaptured}::timestamptz + INTERVAL '1 microsecond') END)
+      RETURNING id`;
     if (incidentId && semanticDiff) {
-      await addEvidence(
-        incidentId,
-        "config_diff",
-        `Redacted semantic diff for ${filePath}: ${semanticDiff.summary}. Changes: ${JSON.stringify(semanticDiff.changes).slice(0, 3000)}. Correlation is not causation — this config change is correlated with the incident, not proven causal.`,
-        tx,
-      );
+      await attachDiffEvidence(tx, incidentId, filePath, semanticDiff);
     }
-    await audit("config.snapshot.stored", rowId, { agentId, filePath, status: frame.status, diffStatus, redactionCount }, tx);
+    if (isSnapshot) {
+      await audit("config.snapshot.stored", inserted.id, {
+        agentId, filePath, status: options.frameStatus, diffStatus, redactionCount,
+      }, tx);
+    }
   });
 }
 

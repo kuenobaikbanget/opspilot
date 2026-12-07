@@ -193,8 +193,8 @@ integration("incident timeline links same-host changes without claiming causatio
       // Config snapshots on host A: initial, changed, unchanged, and one outside the window.
       const hash = (c: string) => c.repeat(64);
       const [s0] = await db<{ id: string }[]>`INSERT INTO config_snapshots(agent_id,file_path,checksum_sha256,captured_at) VALUES(${hostA},'/etc/app/main.conf',${hash("a")},${new Date(createdMs - 60 * 60_000)}) RETURNING id`;
-      const [s1] = await db<{ id: string }[]>`INSERT INTO config_snapshots(agent_id,file_path,checksum_sha256,captured_at) VALUES(${hostA},'/etc/app/main.conf',${hash("b")},${new Date(createdMs - 15 * 60_000)}) RETURNING id`;
-      const [s2] = await db<{ id: string }[]>`INSERT INTO config_snapshots(agent_id,file_path,checksum_sha256,captured_at) VALUES(${hostA},'/etc/app/main.conf',${hash("b")},${new Date(createdMs - 5 * 60_000)}) RETURNING id`;
+      const [s1] = await db<{ id: string }[]>`INSERT INTO config_snapshots(agent_id,file_path,checksum_sha256,previous_snapshot_id,captured_at) VALUES(${hostA},'/etc/app/main.conf',${hash("b")},${s0.id},${new Date(createdMs - 15 * 60_000)}) RETURNING id`;
+      const [s2] = await db<{ id: string }[]>`INSERT INTO config_snapshots(agent_id,file_path,checksum_sha256,previous_snapshot_id,captured_at) VALUES(${hostA},'/etc/app/main.conf',${hash("b")},${s1.id},${new Date(createdMs - 5 * 60_000)}) RETURNING id`;
       const [sOut] = await db<{ id: string }[]>`INSERT INTO config_snapshots(agent_id,file_path,checksum_sha256,captured_at) VALUES(${hostA},'/etc/app/other.conf',${hash("c")},${new Date(createdMs - 200 * 60_000)}) RETURNING id`;
       const [sB] = await db<{ id: string }[]>`INSERT INTO config_snapshots(agent_id,file_path,checksum_sha256,captured_at) VALUES(${hostB},'/etc/app/main.conf',${hash("d")},${new Date(createdMs - 15 * 60_000)}) RETURNING id`;
 

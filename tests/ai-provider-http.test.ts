@@ -29,7 +29,7 @@ const forbiddenEndpoints = [
   "https://provider.example:0/v1", "https://provider.example:65536/v1", "https://[fe80::1%25eth0]/v1",
   "https://localhost/v1", "https://service.localhost/v1", "https://LOCALHOST./v1",
   "https://127.0.0.1/v1", "https://2130706433/v1", "https://0x7f000001/v1", "https://0177.0.0.1/v1",
-  "https://[::1]/v1", "https://[::ffff:127.0.0.1]/v1", "https://[::ffff:8.8.8.8]/v1",
+  "https://[::1]/v1", "https://[::ffff:127.0.0.1]/v1",
   "https://[fc00::1]/v1", "https://[fe80::1]/v1", "https://[2001:db8::1]/v1", "https://[2002:0808:0808::1]/v1",
   "https://[2001:20::1]/v1", "https://[2620:4f:8000::1]/v1", "https://[3fff::1]/v1",
   ...["0.1.2.3", "10.0.0.1", "100.64.0.1", "169.254.169.254", "172.16.0.1", "192.0.0.1", "192.0.2.1", "192.31.196.1", "192.52.193.1", "192.88.99.1", "192.168.0.1", "192.175.48.1", "198.18.0.1", "198.51.100.1", "203.0.113.1", "224.0.0.1", "255.255.255.255"].map((ip) => `https://${ip}/v1`),
@@ -40,6 +40,9 @@ test("normalization is static and canonical; private/ambiguous endpoints never o
   expect(normalizeProviderBaseUrl("https://unresolved.example/v1")).toBe("https://unresolved.example/v1");
   expect(normalizeProviderBaseUrl("https://8.8.8.8/v1")).toBe("https://8.8.8.8/v1");
   expect(normalizeProviderBaseUrl("https://[2606:4700:4700::1111]/v1")).toBe("https://[2606:4700:4700::1111]/v1");
+  // IPv4-mapped and NAT64 literals follow the embedded IPv4: 8.8.8.8 is public.
+  expect(normalizeProviderBaseUrl("https://[::ffff:8.8.8.8]/v1")).toBe("https://[::ffff:808:808]/v1");
+  expect(normalizeProviderBaseUrl("https://[64:ff9b::8.8.8.8]/v1")).toBe("https://[64:ff9b::808:808]/v1");
   expect(() => normalizeProviderBaseUrl("https://provider.example/" + "x".repeat(2048))).toThrow(ProviderError);
   let resolutions = 0;
   let sockets = 0;
@@ -69,7 +72,8 @@ test("empty, failing, private and mixed A/AAAA DNS responses fail closed", async
       { answers: [{ address: "127.0.0.1", family: 4 }], code: "endpoint_not_public" },
       { answers: [{ address: FIXTURE_PUBLIC_ADDRESS, family: 4 }, { address: "10.0.0.1", family: 4 }], code: "endpoint_not_public" },
       { answers: [{ address: FIXTURE_PUBLIC_ADDRESS, family: 4 }, { address: "::1", family: 6 }], code: "endpoint_not_public" },
-      { answers: [{ address: "::ffff:93.184.216.34", family: 6 }], code: "endpoint_not_public" },
+      { answers: [{ address: "::ffff:10.0.0.1", family: 6 }], code: "endpoint_not_public" },
+      { answers: [{ address: "64:ff9b::a00:1", family: 6 }], code: "endpoint_not_public" },
     ];
     for (const entry of cases) {
       const resolve = (async (hostname: string, options: unknown) => {

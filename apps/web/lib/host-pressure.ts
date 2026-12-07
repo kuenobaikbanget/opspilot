@@ -1,12 +1,21 @@
-import { finitePercent, type Host, type HostList } from "@opspilot/contracts";
+import { finitePercent, type AlertCondition, type Host, type HostList } from "@opspilot/contracts";
 
+/** Incident/alert category for each measured resource. Same strings the hub stores. */
 export const resources = [
-  { key: "cpu_percent", label: "CPU" },
-  { key: "memory_percent", label: "Memory" },
-  { key: "disk_percent", label: "Disk" },
-] as const;
+  { key: "cpu_percent", label: "CPU", category: "cpu" },
+  { key: "memory_percent", label: "Memory", category: "memory" },
+  { key: "disk_percent", label: "Disk", category: "disk" },
+] as const satisfies readonly { key: keyof Host; label: string; category: AlertCondition["metric"] }[];
 
 export type Resource = (typeof resources)[number]["key"];
+export type ResourceCategory = (typeof resources)[number]["category"];
+
+/** Percentage points of headroom at or below which a fresh reading is near its limit. */
+export const nearLimitHeadroom = 5;
+
+export function categoryForResource(key: Resource): ResourceCategory {
+  return resources.find(resource => resource.key === key)!.category;
+}
 
 export type Pressure = {
   key: Resource;
@@ -33,7 +42,7 @@ export function resourcePressure(host: Host, fleet: HostList, now: number, key: 
   if (!hasFreshSample(host, fleet, now) || !finitePercent(value) || !finitePercent(limit)) return null;
   const headroom = limit - value;
   const label = resources.find(resource => resource.key === key)!.label;
-  return { key, label, value, limit, headroom, state: headroom <= 0 ? "exceeded" : headroom <= 5 ? "near" : "within" };
+  return { key, label, value, limit, headroom, state: headroom <= 0 ? "exceeded" : headroom <= nearLimitHeadroom ? "near" : "within" };
 }
 
 export function pressure(host: Host, fleet: HostList, now: number): Pressure | null {

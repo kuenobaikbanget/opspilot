@@ -1,13 +1,15 @@
 import { lookup } from "node:dns/promises";
 import type { LookupAddress } from "node:dns";
 import { BlockList, isIP } from "node:net";
+import { ENDPOINT_TARGET_URL_MAX } from "../../contracts/src/index";
 
 // IANA special-purpose ranges. IPv4: this host, private, CGNAT, loopback,
 // link-local (incl. cloud metadata 169.254.0.0/16), benchmarking, documentation,
 // multicast and reserved. IPv6: only global unicast 2000::/3 is allowed, minus
-// Teredo/benchmarking, documentation, 6to4, ORCHIDv2 and benchmarking subnets;
-// everything else (loopback, ULA, link-local, multicast, unspecified, mapped)
-// fails the allowlist.
+// Teredo/benchmarking, documentation, 6to4, ORCHIDv2 and benchmarking subnets.
+// Loopback, ULA, link-local, multicast and unspecified fail that allowlist.
+// IPv4-mapped (::ffff:0:0/96) and NAT64 (64:ff9b::/96) are unmapped first and
+// classified as the embedded IPv4. Loopback is allowed only via the flag.
 const blocked4 = new BlockList();
 for (const [address, prefix] of [
   ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8],
@@ -17,9 +19,6 @@ for (const [address, prefix] of [
   ["224.0.0.0", 4], ["240.0.0.0", 4],
 ] as const) blocked4.addSubnet(address, prefix, "ipv4");
 
-const loopback4 = new BlockList();
-loopback4.addSubnet("127.0.0.0", 8, "ipv4");
-
 const global6 = new BlockList();
 global6.addSubnet("2000::", 3, "ipv6");
 const blocked6 = new BlockList();
@@ -27,9 +26,18 @@ for (const [address, prefix] of [
   ["2001::", 23], ["2001:db8::", 32], ["2002::", 16], ["2620:4f:8000::", 48], ["3fff::", 20],
 ] as const) blocked6.addSubnet(address, prefix, "ipv6");
 
+/** Strips brackets and a zone id so literals classify the same way callers spell them. */
+function normalizeLiteral(address: string): string {
+  let host = address.trim().toLowerCase();
+  if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+  const zone = host.indexOf("%");
+  if (zone !== -1) host = host.slice(0, zone);
+  return host;
+}
+
 /** Unmaps IPv4-mapped (::ffff:0:0/96) and NAT64 (64:ff9b::/96) IPv6 to dotted IPv4. */
 function unmapEmbeddedIpv4(address: string): string {
-  const lower = address.toLowerCase();
+  const lower = normalizeLiteral(address);
   const dotted = lower.match(/^(?:::ffff:|64:ff9b::)(\d{1,3}(?:\.\d{1,3}){3})$/);
   if (dotted) return dotted[1];
   const hex = lower.match(/^(?:::ffff:|64:ff9b::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
@@ -40,11 +48,16 @@ function unmapEmbeddedIpv4(address: string): string {
   return lower;
 }
 
+/** 127.0.0.0/8 after the address is known to be IPv4. Loopback is not a separate block table. */
+function isIpv4Loopback(address: string): boolean {
+  return address.split(".")[0] === "127";
+}
+
 /** Loopback classification after unmapping embedded IPv4. */
 export function isLoopbackAddress(address: string): boolean {
   const normalized = unmapEmbeddedIpv4(address);
   const family = isIP(normalized);
-  if (family === 4) return loopback4.check(normalized, "ipv4");
+  if (family === 4) return isIpv4Loopback(normalized);
   if (family === 6) return normalized === "::1";
   return false;
 }
@@ -58,7 +71,7 @@ export function isAllowedProbeAddress(address: string, options: { allowLoopback?
   const normalized = unmapEmbeddedIpv4(address);
   const family = isIP(normalized);
   if (family === 4) {
-    if (options.allowLoopback && loopback4.check(normalized, "ipv4")) return true;
+    if (options.allowLoopback && isIpv4Loopback(normalized)) return true;
     return !blocked4.check(normalized, "ipv4");
   }
   if (family === 6) {
@@ -94,4 +107,59 @@ export async function resolvePinnedAddress(
   const family = isIP(first);
   if (family !== 4 && family !== 6) return null;
   return { address: first, family };
+}
+
+const PRIVATE_OR_METADATA_HOSTS: Record<string, true> = {
+  localhost: true,
+  "localhost.localdomain": true,
+  "metadata.google.internal": true,
+  metadata: true,
+};
+
+function endpointHost(hostname: string): string {
+  return hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+}
+
+function isIpLiteral(host: string): boolean {
+  return host.includes(":") || /^\d{1,3}(\.\d{1,3}){3}$/.test(host);
+}
+
+/** Static SSRF/egress classification of a URL host: "blocked" | "loopback" | "public". */
+export function classifyEndpointHost(hostname: string): "blocked" | "loopback" | "public" {
+  const host = endpointHost(hostname);
+  if (!host) return "blocked";
+  if (PRIVATE_OR_METADATA_HOSTS[host] === true || host.endsWith(".localhost")) return "blocked";
+  if (!isIpLiteral(host)) return "public";
+  if (isAllowedProbeAddress(host, { allowLoopback: false })) return "public";
+  if (isAllowedProbeAddress(host, { allowLoopback: true })) return "loopback";
+  return "blocked";
+}
+
+/**
+ * Validates an operator-supplied HTTP(S) endpoint check URL against SSRF/egress policy.
+ * Only http/https schemes without credentials or fragments are allowed; private,
+ * loopback, link-local, CGNAT, multicast, reserved and cloud-metadata destinations
+ * (IPv4 and IPv6, including IPv4-mapped IPv6) are rejected. DNS names are re-validated
+ * against every resolved address at execution time (see packages/ai endpoint-probe).
+ */
+export function validateEndpointTargetUrl(
+  raw: string,
+  options: { allowLoopbackMock?: boolean } = {},
+): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > ENDPOINT_TARGET_URL_MAX) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  if (parsed.username || parsed.password || parsed.hash) return null;
+  if (parsed.port && !/^\d{1,5}$/.test(parsed.port)) return null;
+  const host = endpointHost(parsed.hostname);
+  if (!host || PRIVATE_OR_METADATA_HOSTS[host] === true || host.endsWith(".localhost")) return null;
+  if (isIpLiteral(host) && !isAllowedProbeAddress(host, { allowLoopback: options.allowLoopbackMock === true })) return null;
+  return parsed.toString();
 }

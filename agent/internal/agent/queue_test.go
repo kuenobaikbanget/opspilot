@@ -226,10 +226,16 @@ func TestFlushQueueDrainsInOrderAcrossReconnect(t *testing.T) {
 	// Reconnect: the queued samples flush in FIFO order.
 	conn := &safeConn{ws: dial(t, recorder.server)}
 	if !flushQueue(conn, queue) {
-		t.Fatal("flush did not drain the queue")
+		t.Fatal("flush did not write the queue")
+	}
+	if queue.len() == 0 {
+		t.Fatal("samples were popped before an inbound frame confirmed the socket")
+	}
+	if err := queue.confirmInflight(0); err != nil {
+		t.Fatal(err)
 	}
 	if queue.len() != 0 {
-		t.Fatalf("queue not empty after flush: %d", queue.len())
+		t.Fatalf("queue not empty after the socket stayed live: %d", queue.len())
 	}
 	for i := range 3 {
 		expectSample(t, recorder, float64(i+1), "initial flush")
@@ -240,7 +246,10 @@ func TestFlushQueueDrainsInOrderAcrossReconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !flushQueue(conn, queue) {
-		t.Fatal("queue should drain with a live connection")
+		t.Fatal("queue should accept a write on a live connection")
+	}
+	if err := queue.confirmInflight(0); err != nil {
+		t.Fatal(err)
 	}
 	expectSample(t, recorder, 4, "post-reconnect sample")
 
@@ -253,7 +262,13 @@ func TestFlushQueueDrainsInOrderAcrossReconnect(t *testing.T) {
 	}
 	conn2 := &safeConn{ws: dial(t, recorder.server)}
 	if !flushQueue(conn2, queue) {
-		t.Fatal("second reconnect should drain the remaining queue")
+		t.Fatal("second reconnect should write the remaining queue")
+	}
+	if queue.len() == 0 {
+		t.Fatal("reconnect flush popped samples before an inbound frame")
+	}
+	if err := queue.confirmInflight(0); err != nil {
+		t.Fatal(err)
 	}
 	for i := 4; i < 6; i++ {
 		expectSample(t, recorder, float64(i+1), "reconnect flush")
@@ -277,6 +292,77 @@ func TestFlushQueueDrainsInOrderAcrossReconnect(t *testing.T) {
 	if first.CPUPercent != 11 {
 		t.Fatalf("restart lost order: first cpu=%v", first.CPUPercent)
 	}
+}
+
+func TestFlushQueueResetKeepsSamples(t *testing.T) {
+	recorder := newWSRecorder(t)
+	path := filepath.Join(t.TempDir(), "queue.jsonl")
+	queue, err := openQueue(path, 100, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen := queue.beginConnection()
+	base := time.Now().UTC().Truncate(time.Second)
+	for i := range 2 {
+		if err := queue.push(sampleAt(base.Add(time.Duration(i)*time.Second), float64(i+1))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	conn := &safeConn{ws: dial(t, recorder.server)}
+	if !flushQueue(conn, queue) {
+		t.Fatal("flush write failed")
+	}
+	if queue.len() != 2 {
+		t.Fatalf("write popped samples before confirmation: %d", queue.len())
+	}
+	// The socket dies before any inbound frame. The batch must stay on disk.
+	recorder.dropAll()
+	queue.endConnection(gen)
+	if queue.len() != 2 {
+		t.Fatalf("dead socket dropped samples: %d", queue.len())
+	}
+	reopened, err := openQueue(path, 100, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened.len() != 2 {
+		t.Fatalf("queue file lost samples after reset: %d", reopened.len())
+	}
+	// A later connection can send them again.
+	next := reopened.beginConnection()
+	conn2 := &safeConn{ws: dial(t, recorder.server)}
+	if !flushQueue(conn2, reopened) {
+		t.Fatal("reconnect flush failed")
+	}
+	if err := reopened.confirmInflight(next); err != nil {
+		t.Fatal(err)
+	}
+	if reopened.len() != 0 {
+		t.Fatalf("confirmed reconnect left %d samples", reopened.len())
+	}
+}
+
+func TestMemoryQueueUsesTheSameFlushAPI(t *testing.T) {
+	recorder := newWSRecorder(t)
+	queue := openMemoryQueue(10, time.Hour)
+	gen := queue.beginConnection()
+	if err := queue.push(sampleAt(time.Now().UTC(), 7)); err != nil {
+		t.Fatal(err)
+	}
+	conn := &safeConn{ws: dial(t, recorder.server)}
+	if !flushQueue(conn, queue) {
+		t.Fatal("memory flush failed")
+	}
+	if queue.len() != 1 {
+		t.Fatalf("memory queue popped before confirmation: %d", queue.len())
+	}
+	if err := queue.confirmInflight(gen); err != nil {
+		t.Fatal(err)
+	}
+	if queue.len() != 0 {
+		t.Fatalf("memory queue not confirmed: %d", queue.len())
+	}
+	expectSample(t, recorder, 7, "memory queue")
 }
 
 func TestCapabilityNegotiationIntersection(t *testing.T) {
@@ -321,7 +407,10 @@ func TestFlushQueueRestampsDelayedSamplesAndPrunesExpired(t *testing.T) {
 	conn := &safeConn{ws: dial(t, recorder.server)}
 	beforeFlush := time.Now().UTC().Add(-2 * time.Second)
 	if !flushQueue(conn, queue) {
-		t.Fatal("flush did not drain the queue")
+		t.Fatal("flush did not write the surviving sample")
+	}
+	if err := queue.confirmInflight(0); err != nil {
+		t.Fatal(err)
 	}
 	select {
 	case got := <-recorder.received:
@@ -340,22 +429,42 @@ func TestFlushQueueRestampsDelayedSamplesAndPrunesExpired(t *testing.T) {
 	}
 }
 
+func writeProcFixtures(t *testing.T, root string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(root, "net"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"meminfo":                   "MemTotal: 1000 kB\nMemAvailable: 400 kB\n",
+		"uptime":                    "100.5 200\n",
+		"stat":                      "cpu  10 0 0 10 0 0 0 0 0 0\n",
+		filepath.Join("net", "dev"): "Inter-| Receive\n face |bytes\n lo: 1 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0\n eth0: 10 0 0 0 0 0 0 0 20 0 0 0 0 0 0 0\n",
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestTelemetrySamplerQueuesSamplesWhileOffline(t *testing.T) {
 	dir := t.TempDir()
+	proc := filepath.Join(dir, "proc")
+	writeProcFixtures(t, proc)
 	path := filepath.Join(dir, "queue.jsonl")
 	queue, err := openQueue(path, 100, time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg := config{
-		ProcRoot: dir,
+		ProcRoot: proc,
 		DiskPath: dir,
 		Interval: 20 * time.Millisecond,
 	}
 	notify := make(chan struct{}, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	startTelemetrySampler(ctx, cfg, newCPUSampler(dir), queue, notify)
+	startTelemetrySampler(ctx, cfg, newCPUSampler(proc), queue, notify)
 
 	deadline := time.Now().Add(2 * time.Second)
 	for queue.len() < 2 && time.Now().Before(deadline) {
@@ -371,5 +480,31 @@ func TestTelemetrySamplerQueuesSamplesWhileOffline(t *testing.T) {
 	}
 	if reopened.len() < 2 {
 		t.Fatalf("expected >=2 durable samples on disk, got %d", reopened.len())
+	}
+}
+
+func TestTelemetrySamplerQueuesRealSampleBeforeInterval(t *testing.T) {
+	dir := t.TempDir()
+	proc := filepath.Join(dir, "proc")
+	writeProcFixtures(t, proc)
+	queue := openMemoryQueue(100, time.Hour)
+	cfg := config{ProcRoot: proc, DiskPath: dir, Interval: time.Hour}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startTelemetrySampler(ctx, cfg, newCPUSampler(proc), queue, make(chan struct{}, 1))
+	if got := queue.len(); got != 1 {
+		t.Fatalf("startup must queue the post-prime sample before the interval, got %d", got)
+	}
+}
+
+func TestTelemetrySamplerSkipsUnreadableProc(t *testing.T) {
+	empty := t.TempDir()
+	queue := openMemoryQueue(100, time.Hour)
+	cfg := config{ProcRoot: empty, DiskPath: empty, Interval: time.Hour}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startTelemetrySampler(ctx, cfg, newCPUSampler(empty), queue, make(chan struct{}, 1))
+	if got := queue.len(); got != 0 {
+		t.Fatalf("unreadable probes must not queue a sample, got %d", got)
 	}
 }

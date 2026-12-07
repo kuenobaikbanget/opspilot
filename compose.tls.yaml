@@ -41,14 +41,14 @@ services:
   # beyond loopback (compose.yaml already binds 127.0.0.1). These are documentation-grade
   # overrides: set COOKIE_SECURE=true in .env as well so env_file consumers see it.
   #
-  # TRUSTED_PROXY_IPS tells the Hub which direct peers may set X-Forwarded-For; the
-  # default covers the private Docker ranges plus loopback. NARROW THIS to the exact proxy
-  # subnet in production (see docs/SECURITY.md) — an over-broad list lets any container in
-  # that range spoof client IPs for rate limiting and session records.
+  # TRUSTED_PROXY_IPS tells the Hub which direct peers may set X-Forwarded-For.
+  # The default is loopback only. Trusting 10.0.0.0/8 or 172.16.0.0/12 lets any
+  # container in those ranges spoof the client IP for rate limiting and session
+  # records. Set this to the proxy container's address (see docs/SECURITY.md).
   hub:
     environment:
       COOKIE_SECURE: "true"
-      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-172.16.0.0/12,10.0.0.0/8,127.0.0.1}
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-127.0.0.1}
 
 volumes:
   proxy_data:

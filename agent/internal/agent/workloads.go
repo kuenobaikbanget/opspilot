@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -165,19 +166,6 @@ func dockerState(state string) string {
 	}
 }
 
-func systemdActiveState(active string) string {
-	switch active {
-	case "active", "reloading", "refreshing":
-		return "running"
-	case "inactive":
-		return "stopped"
-	case "failed":
-		return "failed"
-	default:
-		return "unknown"
-	}
-}
-
 func parseDockerPs(out string) []workloadEntry {
 	var entries []workloadEntry
 	seen := map[string]bool{}
@@ -287,11 +275,15 @@ func parseSystemdUnits(out string) []workloadEntry {
 			continue
 		}
 		unit, load := fields[0], fields[1]
-		if load == "not-found" || !systemdUnitName.MatchString(unit) || seen[unit] {
+		if !systemdUnitName.MatchString(unit) || seen[unit] {
+			continue
+		}
+		state, err := unitState(load, fields[2])
+		if err != nil {
 			continue
 		}
 		seen[unit] = true
-		entries = append(entries, workloadEntry{Name: unit, Runtime: "systemd", State: systemdActiveState(fields[2])})
+		entries = append(entries, workloadEntry{Name: unit, Runtime: "systemd", State: state})
 		if len(entries) >= maxWorkloadEntries {
 			break
 		}
@@ -337,12 +329,31 @@ func collectWorkloads(ctx context.Context, cfg config, booted bool, dockerQuery,
 		collector string
 		res       collectorResult
 	}
-	var outcomes []outcome
+	// Docker ps then docker stats stays sequential inside collectDockerInventory.
+	// Docker and systemd may run together; each still uses the bounded executor.
+	var dockerRes, systemdRes collectorResult
+	var wg sync.WaitGroup
 	if cfg.WorkloadDocker {
-		outcomes = append(outcomes, outcome{"docker", collectDockerInventory(ctx, dockerQuery)})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			dockerRes = collectDockerInventory(ctx, dockerQuery)
+		}()
 	}
 	if cfg.WorkloadSystemd {
-		outcomes = append(outcomes, outcome{"systemd", collectSystemdInventory(ctx, booted, systemdQuery)})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			systemdRes = collectSystemdInventory(ctx, booted, systemdQuery)
+		}()
+	}
+	wg.Wait()
+	var outcomes []outcome
+	if cfg.WorkloadDocker {
+		outcomes = append(outcomes, outcome{"docker", dockerRes})
+	}
+	if cfg.WorkloadSystemd {
+		outcomes = append(outcomes, outcome{"systemd", systemdRes})
 	}
 	if len(outcomes) == 0 {
 		return r

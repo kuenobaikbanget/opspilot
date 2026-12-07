@@ -8,7 +8,7 @@ import { deduplicateMemoryCandidates, MEMORY_RETRIEVAL_LIMIT } from "../../hub/s
 import { PrivacyConsentError, requireAiEgressConsent } from "../../hub/src/privacy";
 import { memoryEmbeddingsEnabled, type EmbedFn } from "./memory-embeddings";
 
-type FailureCode = ProviderErrorCode | "provider_unavailable" | "provider_disabled" | "provider_changed" | "credential_unavailable" | "worker_lease_expired" | "privacy_consent_required";
+type FailureCode = ProviderErrorCode | "provider_unavailable" | "provider_disabled" | "provider_changed" | "credential_unavailable" | "worker_lease_expired" | "worker_internal" | "privacy_consent_required";
 export type Failure = { code: FailureCode; httpStatus: number | null };
 type ProviderRow = {
   id: string;
@@ -36,9 +36,13 @@ type TestIdentity = {
 type TestRow = ProviderRow & TestIdentity & { last_test_model: string; test_unexpired: boolean };
 type TestClaim = { slot: TestRow; connection: ProviderConnection | null };
 
-function failureFrom(error: unknown): Failure {
+/** Maps a thrown error to a stored failure code. Unknown errors are retryable worker_internal, never a permanent provider outage. Exported for tests. */
+export function failureFrom(error: unknown): Failure {
   if (error instanceof ProviderCredentialError) {
     return { code: "credential_unavailable", httpStatus: null };
+  }
+  if (error instanceof PrivacyConsentError) {
+    return { code: "privacy_consent_required", httpStatus: null };
   }
   if (error instanceof ProviderError) {
     const status = error.httpStatus;
@@ -47,8 +51,9 @@ function failureFrom(error: unknown): Failure {
       httpStatus: status !== undefined && Number.isInteger(status) && status >= 100 && status <= 599 ? status : null,
     };
   }
-  // Unknown exceptions must never cross the database/log boundary.
-  return { code: "provider_unavailable", httpStatus: null };
+  // Unknown exceptions must never cross the database/log boundary, and must not
+  // be stored as a permanent provider failure.
+  return { code: "worker_internal", httpStatus: null };
 }
 
 function configurationFailure(provider: ProviderRow | undefined, revision: number | null): Failure | null {
@@ -116,6 +121,7 @@ export function isRetryableFailure(failure: Failure): boolean {
     case "provider_network":
     case "dns_failed":
     case "worker_lease_expired":
+    case "worker_internal":
       return true;
     case "provider_http":
       return failure.httpStatus === 429 || (failure.httpStatus !== null && failure.httpStatus >= 500);
@@ -123,7 +129,7 @@ export function isRetryableFailure(failure: Failure): boolean {
       // provider_changed, provider_disabled, provider_unavailable, credential_unavailable,
       // privacy_consent_required, provider_invalid_response, provider_egress-class codes,
       // and HTTP 4xx (other than 429) are permanent: retrying them would only repeat a
-      // deterministic failure.
+      // deterministic failure. worker_internal is retryable and is not in this list.
       return false;
   }
 }
@@ -132,32 +138,88 @@ export function isRetryableFailure(failure: Failure): boolean {
  * Recovers expired leases before new claims: requeues jobs still inside their
  * retry budget, terminalizes exhausted ones, with one audit per transition.
  */
+type InvestigationUsage = {
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  thinkingTokens?: number | null;
+  totalTokens?: number | null;
+  estimatedCostUsd?: number | null;
+};
+
+type InvestigationTransition = {
+  status: "completed" | "failed" | "queued";
+  error: string | null;
+  /** When set, the running row must still belong to this worker. */
+  workerId?: string;
+  retryDelayMs?: number;
+  result?: unknown;
+  usage?: InvestigationUsage | null;
+  /** null stores SQL NULL (retrieval failed). An array, including empty, is a successful search. */
+  retrievedMemories?: InvestigationMemoryAttribution[] | null;
+  audit: { action: string; data: Record<string, unknown> };
+};
+
+/**
+ * Writes one investigation status change and its audit row on the same transaction.
+ * Completion, failure, requeue, and lease recovery all go through here.
+ */
+async function transitionInvestigation(tx: SQL, job: InvestigationJob, next: InvestigationTransition): Promise<boolean> {
+  const workerId = next.workerId ?? null;
+  let updated: { id: string }[];
+  if (next.status === "completed") {
+    const usage = next.usage ?? null;
+    updated = await tx<{ id: string }[]>`UPDATE investigations SET
+        status='completed',result_json=${next.result ?? null}::jsonb,error=NULL,completed_at=NOW(),
+        lease_expires_at=NULL,worker_id=NULL,next_retry_at=NULL,
+        input_tokens=${usage?.inputTokens ?? null},output_tokens=${usage?.outputTokens ?? null},
+        thinking_tokens=${usage?.thinkingTokens ?? null},total_tokens=${usage?.totalTokens ?? null},
+        estimated_cost_usd=${usage?.estimatedCostUsd ?? null},
+        retrieved_memories_json=${next.retrievedMemories ?? null}::jsonb
+      WHERE id=${job.id} AND status='running' AND (${workerId}::text IS NULL OR worker_id=${workerId})
+      RETURNING id`;
+  } else if (next.status === "queued") {
+    const delay = next.retryDelayMs ?? 0;
+    updated = await tx<{ id: string }[]>`UPDATE investigations SET
+        status='queued',error=${next.error},lease_expires_at=NULL,worker_id=NULL,
+        completed_at=NULL,next_retry_at=NOW()+${delay} * INTERVAL '1 millisecond'
+      WHERE id=${job.id} AND status='running' AND (${workerId}::text IS NULL OR worker_id=${workerId})
+      RETURNING id`;
+  } else {
+    updated = await tx<{ id: string }[]>`UPDATE investigations SET
+        status='failed',error=${next.error},lease_expires_at=NULL,worker_id=NULL,
+        next_retry_at=NULL,completed_at=NOW()
+      WHERE id=${job.id} AND status='running' AND (${workerId}::text IS NULL OR worker_id=${workerId})
+      RETURNING id`;
+  }
+  if (!updated.length) return false;
+  await tx`INSERT INTO audit_events(action,target_id,data)
+    VALUES(${next.audit.action},${job.id},${next.audit.data}::jsonb)`;
+  return true;
+}
+
 export async function recoverExpiredLeases(db: SQL): Promise<boolean> {
   return db.begin(async (tx) => {
-    // The FROM subquery locks the expired rows and preserves their pre-update worker_id
-    // for the RETURNING clause (the UPDATE itself clears it).
-    const expired = await tx<(InvestigationJob & { worker_id: string | null })[]>`UPDATE investigations i SET
-        status=CASE WHEN e.attempts >= e.max_attempts THEN 'failed' ELSE 'queued' END,
-        error='worker_lease_expired',
-        lease_expires_at=NULL,worker_id=NULL,
-        next_retry_at=CASE WHEN e.attempts < e.max_attempts THEN NOW() ELSE NULL END,
-        completed_at=CASE WHEN e.attempts >= e.max_attempts THEN NOW() ELSE NULL END
-      FROM (SELECT id,incident_id,provider_id,provider_revision,provider_model,worker_id,attempts,max_attempts
-        FROM investigations
-        WHERE status='running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= NOW()
-        ORDER BY lease_expires_at,id FOR UPDATE SKIP LOCKED) e
-      WHERE i.id = e.id
-      RETURNING i.id,e.incident_id,e.provider_id,e.provider_revision,e.provider_model,e.worker_id,e.attempts,e.max_attempts`;
+    const expired = await tx<(InvestigationJob & { worker_id: string | null })[]>`SELECT id,incident_id,provider_id,provider_revision,provider_model,worker_id,attempts,max_attempts
+      FROM investigations
+      WHERE status='running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= NOW()
+      ORDER BY lease_expires_at,id FOR UPDATE SKIP LOCKED`;
     for (const job of expired) {
       const requeued = job.attempts < job.max_attempts;
-      await tx`INSERT INTO audit_events(action,target_id,data)
-        VALUES('investigation.lease_expired',${job.id},${{
-          incidentId: job.incident_id,
-          workerId: job.worker_id,
-          attempts: job.attempts,
-          maxAttempts: job.max_attempts,
-          outcome: requeued ? "requeued" : "failed",
-        }}::jsonb)`;
+      await transitionInvestigation(tx, job, {
+        status: requeued ? "queued" : "failed",
+        error: "worker_lease_expired",
+        retryDelayMs: 0,
+        audit: {
+          action: "investigation.lease_expired",
+          data: {
+            incidentId: job.incident_id,
+            workerId: job.worker_id,
+            attempts: job.attempts,
+            maxAttempts: job.max_attempts,
+            outcome: requeued ? "requeued" : "failed",
+          },
+        },
+      });
       if (!requeued) console.error("Investigation lease expired", job.id, job.provider_id, "worker_lease_expired");
       else console.error("Investigation lease expired; requeued", job.id, job.provider_id);
     }
@@ -184,42 +246,66 @@ async function auditTest(tx: SQL, slot: TestIdentity, failure: Failure | null): 
  * worker guard keeps a stale worker from touching a lease-recovered row.
  */
 async function failInvestigation(tx: SQL, job: InvestigationJob, failure: Failure, workerId: string, retryBackoffMs: number): Promise<boolean> {
+  const auditData = {
+    incidentId: job.incident_id,
+    providerId: job.provider_id,
+    errorCode: failure.code,
+    httpStatus: failure.httpStatus,
+    attempts: job.attempts,
+    maxAttempts: job.max_attempts,
+  };
   if (isRetryableFailure(failure) && job.attempts < job.max_attempts) {
     const delay = retryDelayMs(retryBackoffMs, job.attempts);
-    const requeued = await tx<{ id: string }[]>`UPDATE investigations SET
-        status='queued',error=${failure.code},lease_expires_at=NULL,worker_id=NULL,
-        next_retry_at=NOW()+${delay} * INTERVAL '1 millisecond'
-      WHERE id=${job.id} AND status='running' AND worker_id=${workerId} RETURNING id`;
-    if (requeued.length) {
+    const requeued = await transitionInvestigation(tx, job, {
+      status: "queued",
+      error: failure.code,
+      workerId,
+      retryDelayMs: delay,
+      audit: { action: "ai.investigation.requeued", data: auditData },
+    });
+    if (requeued) {
       console.error(
         "Investigation failed; requeued", job.id, job.provider_id, failure.code, failure.httpStatus, job.attempts, job.max_attempts,
       );
       return true;
     }
   }
-  await tx`UPDATE investigations SET status='failed',error=${failure.code},lease_expires_at=NULL,worker_id=NULL,completed_at=NOW()
-    WHERE id=${job.id} AND status='running' AND worker_id=${workerId}`;
-  console.error("Investigation failed", job.id, job.provider_id, failure.code, failure.httpStatus);
+  const failed = await transitionInvestigation(tx, job, {
+    status: "failed",
+    error: failure.code,
+    workerId,
+    audit: { action: "ai.investigation.failed", data: auditData },
+  });
+  if (failed) console.error("Investigation failed", job.id, job.provider_id, failure.code, failure.httpStatus);
   return false;
 }
 
 /** Accepts either the usage-returning call or the backwards-compatible diagnosis-only call. */
 type GenerateInvestigation = typeof generateDiagnosis | typeof generateDiagnosisWithUsage;
 
+type PriorMemories = {
+  /** False only when the search itself failed. An embedding miss still searches with FTS. */
+  ok: boolean;
+  items: RetrievedMemoryItem[];
+  embeddingFailed: boolean;
+};
+
 /**
  * Gathers prior memories for an investigation via hybrid memory retrieval (FTS always,
  * vector/RRF when enabled). Only canonical memories are returned. The optional query
  * embedding is attempted only when embeddings are enabled and the claimed provider
- * supports them; any embedding failure falls back cleanly to FTS, and any retrieval
- * failure yields an empty context so investigations never block on memory.
+ * supports them. An embedding failure falls back to FTS and is recorded on the attempt.
+ * A retrieval failure is not an empty list: the caller stores it on the attempt.
+ * An empty list is only a search that succeeded with no rows.
  */
 async function fetchPriorResolutions(
   db: SQL,
   connection: ProviderConnection,
   query: string,
   memoryEmbedFn?: EmbedFn,
-): Promise<RetrievedMemoryItem[]> {
+): Promise<PriorMemories> {
   let queryVector: number[] | null = null;
+  let embeddingFailed = false;
   const embed: EmbedFn | undefined =
     memoryEmbedFn ?? (memoryEmbeddingsEnabled() && supportsEmbeddings(connection.protocol) ? generateEmbedding : undefined);
   if (embed) {
@@ -227,16 +313,17 @@ async function fetchPriorResolutions(
       const embedding: GeneratedEmbedding = await embed(connection, query);
       queryVector = embedding.vector;
     } catch {
-      queryVector = null; // FTS-only fallback; never fail the investigation on embeddings.
+      embeddingFailed = true;
+      queryVector = null;
     }
   }
   try {
     // Canonical memories only (searchIncidentMemories filters canonical_memory_id IS
     // NULL); each item carries dedup provenance plus retrieval metadata.
     const search = await searchIncidentMemories(db, query, { queryVector, limit: MEMORY_RETRIEVAL_LIMIT });
-    return search.results;
+    return { ok: true, items: search.results, embeddingFailed };
   } catch {
-    return [];
+    return { ok: false, items: [], embeddingFailed };
   }
 }
 
@@ -308,7 +395,7 @@ export async function runOneInvestigation(
     redactPii = consent.redactPii;
   } catch (error) {
     if (error instanceof PrivacyConsentError) {
-      await failInvestigation(db, job, { code: "privacy_consent_required", httpStatus: null }, workerId, retryBackoffMs);
+      await db.begin((tx) => failInvestigation(tx, job, { code: "privacy_consent_required", httpStatus: null }, workerId, retryBackoffMs));
       return true;
     }
     throw error;
@@ -318,49 +405,47 @@ export async function runOneInvestigation(
     const incidents = await db<{ title: string; category: string }[]>`SELECT title,category FROM incidents WHERE id=${job.incident_id}`;
     const incident = incidents[0];
     if (!incident) {
-      await failInvestigation(db, job, { code: "provider_unavailable", httpStatus: null }, workerId, retryBackoffMs);
+      await db.begin((tx) => failInvestigation(tx, job, { code: "provider_unavailable", httpStatus: null }, workerId, retryBackoffMs));
       return true;
     }
     const evidence = await db<Parameters<typeof generateDiagnosis>[2]>`SELECT id,source,content FROM evidence
       WHERE incident_id=${job.incident_id} ORDER BY created_at DESC LIMIT 12`;
     // Hybrid retrieval (FTS always; vector/RRF when embeddings are enabled and the
     // provider supports them) over canonical memories only — merged duplicates are
-    // never candidates. Any retrieval failure yields empty context so investigations
-    // never block on memory.
-    const priorMemories = await fetchPriorResolutions(db, connection, incident.title, options.memoryEmbedFn);
-    // Exact/near-duplicate canonical memories are collapsed before the LLM or the
-    // persisted attribution ever sees them.
-    const candidates = deduplicateMemoryCandidates(priorMemories, MEMORY_RETRIEVAL_LIMIT);
+    // never candidates. A retrieval failure is stored on the attempt; an empty list
+    // is only a search that succeeded with no rows.
+    const prior = await fetchPriorResolutions(db, connection, incident.title, options.memoryEmbedFn);
+    const candidates = prior.ok ? deduplicateMemoryCandidates(prior.items, MEMORY_RETRIEVAL_LIMIT) : [];
     const memories = candidates.map((item) => ({ id: item.id, summary: item.summary, resolution: item.resolution }));
-    // Bounded, non-secret attribution snapshot of what this investigation retrieved.
-    const retrievedMemories: InvestigationMemoryAttribution[] = candidates.map((item) => ({
-      memory_id: item.id,
-      summary: item.summary,
-      resolution_preview: item.resolution.slice(0, 200),
-      occurrence_count: item.occurrence_count,
-      source_incident_ids: item.sources.map((source) => source.incident_id),
-      retrieval_method: item.retrieval_method,
-      score: item.retrieval_method === "hybrid_rrf" ? item.hybrid_score : item.fts_score,
-      last_confirmed_at: item.last_confirmed_at,
-    }));
+    // Bounded, non-secret attribution snapshot. null means the search failed.
+    const retrievedMemories: InvestigationMemoryAttribution[] | null = prior.ok
+      ? candidates.map((item) => ({
+          memory_id: item.id,
+          summary: item.summary,
+          resolution_preview: item.resolution.slice(0, 200),
+          occurrence_count: item.occurrence_count,
+          source_incident_ids: item.sources.map((source) => source.incident_id),
+          retrieval_method: item.retrieval_method,
+          score: item.retrieval_method === "hybrid_rrf" ? item.hybrid_score : item.fts_score,
+          last_confirmed_at: item.last_confirmed_at,
+        }))
+      : null;
     // Evidence is redacted again here (with the consented PII policy) before the LLM call.
     const outcome = await generate(connection, incident, evidence, memories, undefined, { redactPii });
     const diagnosis = "diagnosis" in outcome ? outcome.diagnosis : outcome;
     const usage = "usage" in outcome ? outcome.usage : null;
     // The worker guard keeps a slow worker whose lease expired and was recovered
     // from overwriting the row's new state or emitting a duplicate completion audit.
-    const completed = await db<{ id: string }[]>`UPDATE investigations SET status='completed',result_json=${diagnosis}::jsonb,error=NULL,completed_at=NOW(),
-      lease_expires_at=NULL,worker_id=NULL,
-      input_tokens=${usage?.inputTokens ?? null},output_tokens=${usage?.outputTokens ?? null},
-      thinking_tokens=${usage?.thinkingTokens ?? null},total_tokens=${usage?.totalTokens ?? null},
-      estimated_cost_usd=${usage?.estimatedCostUsd ?? null},
-      retrieved_memories_json=${retrievedMemories}::jsonb
-      WHERE id=${job.id} AND status='running' AND worker_id=${workerId}
-      RETURNING id`;
-    if (completed.length) {
-      // Non-secret usage metadata only; never keys, prompts, evidence content or raw responses.
-      await db`INSERT INTO audit_events(action,target_id,data)
-        VALUES('ai.investigation.completed',${job.id},${{
+    const completed = await db.begin((tx) => transitionInvestigation(tx, job, {
+      status: "completed",
+      error: null,
+      workerId,
+      result: diagnosis,
+      usage,
+      retrievedMemories,
+      audit: {
+        action: "ai.investigation.completed",
+        data: {
           incidentId: job.incident_id,
           providerId: job.provider_id,
           model: job.provider_model,
@@ -369,35 +454,63 @@ export async function runOneInvestigation(
           thinkingTokens: usage?.thinkingTokens ?? null,
           totalTokens: usage?.totalTokens ?? null,
           estimatedCostUsd: usage?.estimatedCostUsd ?? null,
-        }}::jsonb)`;
-    }
-    console.log("Completed investigation", job.id, connection.id);
+          memoryRetrieval: prior.ok ? (retrievedMemories?.length ? "ok" : "empty") : "failed",
+          embeddingFailed: prior.embeddingFailed,
+        },
+      },
+    }));
+    if (completed) console.log("Completed investigation", job.id, connection.id);
   } catch (error: unknown) {
-    await failInvestigation(db, job, failureFrom(error), workerId, retryBackoffMs);
+    await db.begin((tx) => failInvestigation(tx, job, failureFrom(error), workerId, retryBackoffMs));
   }
+  return true;
+}
+
+type StaleTestCode = "provider_timeout" | "provider_changed" | "provider_disabled";
+
+/** The one classification of a provider-test slot that missed its deadline or was edited. */
+function staleTestErrorCode(tx: SQL) {
+  return tx.unsafe(`CASE
+    WHEN last_test_expires_at <= NOW() THEN 'provider_timeout'
+    WHEN revision <> last_test_revision THEN 'provider_changed'
+    ELSE 'provider_disabled' END`);
+}
+
+/**
+ * Terminalizes one stale provider test and writes its audit. With `only`, the row is
+ * the slot that finished late; otherwise the next expired or invalidated slot is locked.
+ */
+async function retireProviderTest(
+  tx: SQL,
+  only?: { id: string; testId: string },
+): Promise<boolean> {
+  const errorCode = staleTestErrorCode(tx);
+  const slots = only
+    ? await tx<(TestIdentity & { error_code: StaleTestCode })[]>`
+        UPDATE ai_providers SET last_test_status='failed',
+          last_test_error_code=${errorCode},
+          last_test_http_status=NULL,last_test_completed_at=NOW()
+        WHERE id=${only.id} AND last_test_id=${only.testId} AND last_test_status='running'
+          AND (last_test_expires_at <= NOW() OR revision <> last_test_revision OR NOT enabled)
+        RETURNING id,protocol,last_test_id,last_test_revision,last_test_error_code AS error_code`
+    : await tx<(TestIdentity & { error_code: StaleTestCode })[]>`
+        UPDATE ai_providers SET last_test_status='failed',
+          last_test_error_code=${errorCode},
+          last_test_http_status=NULL,last_test_completed_at=NOW()
+        WHERE id=(SELECT id FROM ai_providers
+          WHERE last_test_status IN ('queued','running') AND
+            (last_test_expires_at <= NOW() OR revision <> last_test_revision OR NOT enabled)
+          ORDER BY last_test_requested_at,id LIMIT 1 FOR UPDATE SKIP LOCKED)
+        RETURNING id,protocol,last_test_id,last_test_revision,last_test_error_code AS error_code`;
+  const slot = slots[0];
+  if (!slot) return false;
+  await auditTest(tx, slot, { code: slot.error_code, httpStatus: null });
   return true;
 }
 
 /** Terminalizes one expired/invalidated active slot, with its audit in the same transaction. */
 async function retireStaleTest(db: SQL): Promise<boolean> {
-  return db.begin(async (tx) => {
-    const slots = await tx<(TestIdentity & { error_code: "provider_timeout" | "provider_changed" | "provider_disabled" })[]>`
-      UPDATE ai_providers SET last_test_status='failed',
-        last_test_error_code=CASE
-          WHEN last_test_expires_at <= NOW() THEN 'provider_timeout'
-          WHEN revision <> last_test_revision THEN 'provider_changed'
-          ELSE 'provider_disabled' END,
-        last_test_http_status=NULL,last_test_completed_at=NOW()
-      WHERE id=(SELECT id FROM ai_providers
-        WHERE last_test_status IN ('queued','running') AND
-          (last_test_expires_at <= NOW() OR revision <> last_test_revision OR NOT enabled)
-        ORDER BY last_test_requested_at,id LIMIT 1 FOR UPDATE SKIP LOCKED)
-      RETURNING id,protocol,last_test_id,last_test_revision,last_test_error_code AS error_code`;
-    const slot = slots[0];
-    if (!slot) return false;
-    await auditTest(tx, slot, { code: slot.error_code, httpStatus: null });
-    return true;
-  });
+  return db.begin((tx) => retireProviderTest(tx));
 }
 
 /** Claims at most one synthetic connection test; expiry processing also runs without a master key. */
@@ -474,17 +587,7 @@ export async function runOneProviderTest(
       return true;
     }
     // A request may finish after its deadline or a configuration edit. Never publish its late result.
-    const stale = await tx<(TestIdentity & { error_code: "provider_timeout" | "provider_changed" | "provider_disabled" })[]>`
-      UPDATE ai_providers SET last_test_status='failed',
-        last_test_error_code=CASE
-          WHEN last_test_expires_at <= NOW() THEN 'provider_timeout'
-          WHEN revision <> last_test_revision THEN 'provider_changed'
-          ELSE 'provider_disabled' END,
-        last_test_http_status=NULL,last_test_completed_at=NOW()
-      WHERE id=${slot.id} AND last_test_id=${slot.last_test_id} AND last_test_status='running'
-        AND (last_test_expires_at <= NOW() OR revision <> last_test_revision OR NOT enabled)
-      RETURNING id,protocol,last_test_id,last_test_revision,last_test_error_code AS error_code`;
-    if (stale[0]) await auditTest(tx, stale[0], { code: stale[0].error_code, httpStatus: null });
+    await retireProviderTest(tx, { id: slot.id, testId: slot.last_test_id });
     return false;
   });
   if (persisted) {

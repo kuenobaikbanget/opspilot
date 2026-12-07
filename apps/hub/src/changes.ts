@@ -66,15 +66,6 @@ function parseWindowMinutes(raw: string | null, fallback: number, min: number, m
   return parsed;
 }
 
-/** Correlated subquery: checksum of the previous snapshot of the same file on the same host. */
-const PREVIOUS_CHECKSUM = `(
-  SELECT p.checksum_sha256 FROM config_snapshots p
-  WHERE p.agent_id = s.agent_id AND p.file_path = s.file_path
-    AND (p.captured_at, p.id) < (s.captured_at, s.id)
-  ORDER BY p.captured_at DESC, p.id DESC
-  LIMIT 1
-) AS previous_checksum_sha256`;
-
 type SnapshotRow = {
   id: string;
   agent_id: string;
@@ -109,18 +100,6 @@ type IncidentRow = {
   resolution: string | null;
 };
 
-/** Merges duplicate candidate rows (window query + linked query) by id, keeping the first. */
-function dedupeById<T extends { id: string }>(rows: T[]): T[] {
-  const seen = new Set<string>();
-  const out: T[] = [];
-  for (const row of rows) {
-    if (seen.has(row.id)) continue;
-    seen.add(row.id);
-    out.push(row);
-  }
-  return out;
-}
-
 async function readTimeline(req: Request, incidentId: string): Promise<Response> {
   if (!urlUUID(incidentId)) return apiError("Invalid incident id", "invalid_request");
   const [incident] = await db<IncidentRow[]>`SELECT id,agent_id,title,status,created_at,resolved_at,resolution FROM incidents WHERE id=${incidentId}`;
@@ -137,7 +116,7 @@ async function readTimeline(req: Request, incidentId: string): Promise<Response>
   const windowEnd = new Date(incidentCreatedMs + afterMinutes * 60_000).toISOString();
   const agentId = incident.agent_id;
 
-  const [evidence, investigations, links, windowSnapshots, linkedSnapshots, windowEvents, linkedEvents] = await Promise.all([
+  const [evidence, investigations, links, snapshotRows, eventRows] = await Promise.all([
     db<{ id: string; source: string; content: string; created_at: Date }[]>`
       SELECT id,source,content,created_at FROM evidence WHERE incident_id=${incidentId}
       ORDER BY created_at DESC, id DESC LIMIT 100`,
@@ -148,32 +127,31 @@ async function readTimeline(req: Request, incidentId: string): Promise<Response>
       SELECT id,change_event_id,config_snapshot_id,status,note FROM incident_change_links WHERE incident_id=${incidentId}
       ORDER BY created_at DESC, id DESC LIMIT ${TIMELINE_QUERY_LIMIT}`,
     db<SnapshotRow[]>`
-      SELECT s.id,s.agent_id,s.file_path,s.checksum_sha256,s.captured_at,${db.unsafe(PREVIOUS_CHECKSUM)}
+      SELECT s.id,s.agent_id,s.file_path,s.checksum_sha256,p.checksum_sha256 AS previous_checksum_sha256,s.captured_at
       FROM config_snapshots s
-      WHERE s.agent_id=${agentId} AND s.captured_at >= ${windowStart}::timestamptz AND s.captured_at <= ${windowEnd}::timestamptz
+      LEFT JOIN config_snapshots p ON p.id = s.previous_snapshot_id
+      WHERE (s.agent_id=${agentId} AND s.captured_at >= ${windowStart}::timestamptz AND s.captured_at <= ${windowEnd}::timestamptz)
+        OR s.id IN (
+          SELECT l.config_snapshot_id FROM incident_change_links l
+          WHERE l.incident_id=${incidentId} AND l.config_snapshot_id IS NOT NULL
+        )
       ORDER BY s.captured_at DESC, s.id DESC LIMIT ${TIMELINE_QUERY_LIMIT}`,
-    db<SnapshotRow[]>`
-      SELECT s.id,s.agent_id,s.file_path,s.checksum_sha256,s.captured_at,${db.unsafe(PREVIOUS_CHECKSUM)}
-      FROM incident_change_links l JOIN config_snapshots s ON s.id = l.config_snapshot_id
-      WHERE l.incident_id=${incidentId} AND l.config_snapshot_id IS NOT NULL
-      ORDER BY s.captured_at DESC, s.id DESC LIMIT ${TIMELINE_QUERY_LIMIT}`,
-    db<ChangeEventDbRow[]>`
-      SELECT id,agent_id,kind,title,service_name,version,summary,source,occurred_at,created_at
-      FROM change_events
-      WHERE agent_id=${agentId} AND occurred_at >= ${windowStart}::timestamptz AND occurred_at <= ${windowEnd}::timestamptz
-      ORDER BY occurred_at DESC, id DESC LIMIT ${TIMELINE_QUERY_LIMIT}`,
     db<ChangeEventDbRow[]>`
       SELECT c.id,c.agent_id,c.kind,c.title,c.service_name,c.version,c.summary,c.source,c.occurred_at,c.created_at
-      FROM incident_change_links l JOIN change_events c ON c.id = l.change_event_id
-      WHERE l.incident_id=${incidentId} AND l.change_event_id IS NOT NULL
+      FROM change_events c
+      WHERE (c.agent_id=${agentId} AND c.occurred_at >= ${windowStart}::timestamptz AND c.occurred_at <= ${windowEnd}::timestamptz)
+        OR c.id IN (
+          SELECT l.change_event_id FROM incident_change_links l
+          WHERE l.incident_id=${incidentId} AND l.change_event_id IS NOT NULL
+        )
       ORDER BY c.occurred_at DESC, c.id DESC LIMIT ${TIMELINE_QUERY_LIMIT}`,
   ]);
 
-  const snapshots: TimelineSnapshotRow[] = dedupeById([...windowSnapshots, ...linkedSnapshots]).map((row) => ({
+  const snapshots: TimelineSnapshotRow[] = snapshotRows.map((row) => ({
     ...row,
     captured_at: row.captured_at.toISOString(),
   }));
-  const changeEvents: TimelineChangeEventRow[] = dedupeById([...windowEvents, ...linkedEvents]).map((row) => ({
+  const changeEvents: TimelineChangeEventRow[] = eventRows.map((row) => ({
     ...row,
     occurred_at: row.occurred_at.toISOString(),
     created_at: row.created_at.toISOString(),
