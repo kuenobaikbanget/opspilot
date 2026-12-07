@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"errors"
+	"os"
+	"os/exec"
 	"regexp"
 	"strings"
 	"sync"
@@ -22,29 +24,42 @@ type systemdReport struct {
 	State      string `json:"state,omitempty"`
 }
 
-// collectSystemd builds the systemd_status frame from one inventory snapshot.
-// When the opted-in unit is in that list, the frame is that row. The inventory
-// poll is the only systemctl read; this function does not run a command.
-func collectSystemd(unit string, inv collectorResult) systemdReport {
+// collectSystemd builds the systemd_status frame using the shared inventory snapshot
+// as a fast-path, falling back to `systemctl show` for the single opted-in unit when
+// the unit is absent from inventory (e.g., >64 units, >32 KiB output cap, or inactive/disabled)
+// or when inventory collection failed.
+func collectSystemd(ctx context.Context, unit string, inv collectorResult, booted bool, query commandQuery) systemdReport {
 	r := systemdReport{Type: "systemd_status", Version: 1, Status: "disabled"}
 	switch {
 	case unit == "": // Local operator has not opted in.
 	case !systemdUnitName.MatchString(unit):
 		r.Status = "unavailable"
-	case inv.unsupported:
+	case inv.unsupported || !booted:
 		r.Unit = unit
 		r.Status = "unsupported"
-	case !inv.ok:
-		r.Unit = unit
-		r.Status = "unavailable"
 	default:
 		r.Unit = unit
 		r.Status = "unavailable"
-		for _, entry := range inv.entries {
-			if entry.Name == unit {
+		if inv.ok {
+			for _, entry := range inv.entries {
+				if entry.Name == unit {
+					r.Status = "observed"
+					r.State = entry.State
+					r.ObservedAt = time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+					return r
+				}
+			}
+		}
+		if query != nil {
+			stdout, _, err := query(ctx, "/usr/bin/systemctl", "--system", "--no-pager", "--no-ask-password",
+				"show", "--property=LoadState,ActiveState", "--", unit)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) || errors.Is(err, exec.ErrNotFound) {
+					r.Status = "unsupported"
+				}
+			} else if state, parseErr := parseSystemdState(stdout); parseErr == nil {
 				r.Status = "observed"
-				r.State = entry.State
-				break
+				r.State = state
 			}
 		}
 	}

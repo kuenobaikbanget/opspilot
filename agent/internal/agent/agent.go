@@ -693,17 +693,21 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 			interval:   systemdInterval,
 			capability: "systemd_status",
 			run: func() bool {
+				booted := systemdManagerBooted()
 				var inv collectorResult
 				if cfg.SystemdUnit != "" && systemdUnitName.MatchString(cfg.SystemdUnit) {
 					if ctx.Err() != nil {
 						return false
 					}
-					inv = collectSystemdInventory(ctx, systemdManagerBooted(), poller.command)
+					inv = collectSystemdInventory(ctx, booted, poller.command)
 					if ctx.Err() != nil {
 						return false
 					}
 				}
-				report := collectSystemd(cfg.SystemdUnit, inv)
+				report := collectSystemd(ctx, cfg.SystemdUnit, inv, booted, runBoundedCommand)
+				if ctx.Err() != nil {
+					return false
+				}
 				if err := conn.send(report); err != nil {
 					log.Printf("systemd status send failed: %v", err)
 					return false

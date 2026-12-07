@@ -4,7 +4,7 @@ import { api } from "../lib/api";
 import { ENDPOINT_STALE_AFTER_MS, endpointBadgeText, endpointBadgeTone, endpointCounts, endpointExpiry, endpointRows as buildEndpointRows, type EndpointRow } from "../lib/endpoint-status";
 import { categoryForResource, hasFreshSample, nearLimitHeadroom, percent, pressure, resourcePressure, resources, type Pressure, type Resource } from "../lib/host-pressure";
 import { EndpointMonitorRow, EndpointProbeDetails } from "./endpoint-monitors";
-import { HostSystemd, systemdCollection, systemdReportCurrent, systemdStates } from "./host-systemd";
+import { HostSystemd, systemdCollection, systemdStates } from "./host-systemd";
 import { AsciiCardReveal, AsciiCardSkeleton, AsciiLoading } from "./ascii-card-reveal";
 import { Badge, Button, ButtonLink } from "./ui";
 
@@ -112,10 +112,9 @@ function RiskBadge({ reading }: { reading: Pressure }) {
   return <Badge tone="warning" data-ascii="fade">Near limit</Badge>;
 }
 
-function RiskCard({ risk, refreshKey, now, selected, inspectorId, onSelect }: {
+function RiskCard({ risk, refreshKey, selected, inspectorId, onSelect }: {
   risk: Risk;
   refreshKey: number;
-  now: number;
   selected: boolean;
   inspectorId: string;
   onSelect: () => void;
@@ -138,9 +137,9 @@ function RiskCard({ risk, refreshKey, now, selected, inspectorId, onSelect }: {
         </div>
         {/* Async service arrival decodes in its own reveal so it never resizes the card reveal above. */}
         <HostSystemd hostId={host.id} refreshKey={refreshKey}>
-          {({ result, failed, loading }) => {
+          {({ result, failed, loading, current }) => {
             const service = result?.service;
-            const fresh = service?.freshness === "fresh" && systemdReportCurrent(result, now, failed);
+            const fresh = service?.freshness === "fresh" && current;
             if (loading) {
               return (
                 <div className="overview-risk-services">
@@ -651,7 +650,6 @@ export function ThresholdOverview({
                     key={risk.host.id}
                     risk={risk}
                     refreshKey={refreshKey}
-                    now={now}
                     selected={selectedRisk?.host.id === risk.host.id}
                     inspectorId={inspectorId}
                     onSelect={() => selectDetail("host", risk.host.id)}

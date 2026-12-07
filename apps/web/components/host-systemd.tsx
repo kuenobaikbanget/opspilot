@@ -33,7 +33,7 @@ export function systemdReportCurrent(status: HostSystemdStatus | null | undefine
 export function HostSystemd({ hostId, refreshKey, children }: {
   hostId: string;
   refreshKey: number;
-  children?: (view: { result: HostSystemdStatus | null; failed: boolean; loading: boolean }) => ReactNode;
+  children?: (view: { result: HostSystemdStatus | null; failed: boolean; loading: boolean; current: boolean }) => ReactNode;
 }) {
   const titleId = useId();
   const [result, setResult] = useState<HostSystemdStatus | null>(null);
@@ -71,16 +71,16 @@ export function HostSystemd({ hostId, refreshKey, children }: {
     if (!result?.report?.current || !observedAt) return;
     const observed = Date.parse(observedAt);
     if (!Number.isFinite(observed)) return;
-    const delay = observed + SYSTEMD_STALE_AFTER_SECONDS * 1000 - Date.now();
+    const delay = observed + SYSTEMD_STALE_AFTER_SECONDS * 1000 - Date.now() + 1;
     const timer = window.setTimeout(() => setNow(Date.now()), Math.max(0, delay));
     return () => window.clearTimeout(timer);
   }, [result]);
 
-  const view = { result, failed, loading: !result && !failed };
+  const current = systemdReportCurrent(result, now, failed);
+  const view = { result, failed, loading: !result && !failed, current };
   if (children) return children(view);
 
   const { report, service, online } = result ?? {};
-  const current = systemdReportCurrent(result, now, failed);
   const fresh = service?.freshness === "fresh" && current;
   return (
     <section className="host-systemd" aria-labelledby={titleId}>

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { validateEndpointTargetUrl } from "../packages/contracts/src/index";
+import { validateEndpointTargetUrl } from "../packages/ai/src/egress";
 import { probeEndpointTarget } from "../packages/ai/src/endpoint-probe";
 import { normalizeProviderBaseUrl, ProviderError } from "../packages/ai/src/provider-http";
 

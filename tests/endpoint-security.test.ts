@@ -2,8 +2,8 @@ import { expect, test } from "bun:test";
 import {
   parseCreateEndpointMonitorRequest,
   parseUpdateEndpointMonitorRequest,
-  validateEndpointTargetUrl,
 } from "../packages/contracts/src/index";
+import { validateEndpointTargetUrl } from "../packages/ai/src/egress";
 import { probeEndpointTarget } from "../packages/ai/src/endpoint-probe";
 import { providerTestDatabaseAvailable, withProviderTestDb } from "./helpers/provider-test-db";
 

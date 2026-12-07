@@ -1,11 +1,11 @@
 import type { SQL } from "bun";
 import { probeEndpointTarget, type EndpointProbeResult } from "@opspilot/ai/endpoint-probe";
+import { validateEndpointTargetUrl } from "@opspilot/ai/egress";
 import {
   ENDPOINT_RUNS_LIMIT,
   ENDPOINT_RUNS_RETENTION,
   parseCreateEndpointMonitorRequest,
   parseUpdateEndpointMonitorRequest,
-  validateEndpointTargetUrl,
   type EndpointMonitor,
   type EndpointMonitorRun,
   type EndpointRunsPayload,

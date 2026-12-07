@@ -227,8 +227,58 @@ function parseRetrievedMemories(value: InvestigationMemoryAttribution[] | string
 
 type InvestigateResult =
   | { kind: "http"; response: Response }
-  | { kind: "inserted"; investigationId: string; agentId: string; category: string }
+  | { kind: "inserted"; investigationId: string; agentId: string }
   | { kind: "existing"; investigationId: string; status: string; agentId: string };
+
+type ValidatedInvestigationTarget = {
+  provider: {
+    id: string;
+    revision: number;
+    name: string;
+    protocol: ProviderProtocol;
+    base_url: string;
+  };
+  incident: {
+    agent_id: string;
+    category: string;
+  };
+};
+
+async function validateInvestigationTarget(
+  tx: SQL,
+  incidentId: string,
+  providerId: string,
+  providerRevision: number,
+  masterKey: Uint8Array,
+): Promise<{ ok: true; target: ValidatedInvestigationTarget } | { ok: false; response: Response }> {
+  const [provider] = await tx<{
+    id: string;
+    enabled: boolean;
+    revision: number;
+    api_key_ciphertext: string;
+    name: string;
+    protocol: ProviderProtocol;
+    base_url: string;
+  }[]>`SELECT id,enabled,revision,api_key_ciphertext,name,protocol,base_url FROM ai_providers WHERE id=${providerId} FOR UPDATE`;
+  if (!provider) return { ok: false, response: apiError("Provider unavailable", "provider_unavailable", 404) };
+  if (!provider.enabled) return { ok: false, response: apiError("Provider is disabled", "provider_disabled", 409) };
+  if (provider.revision !== providerRevision) {
+    return { ok: false, response: apiError("Provider configuration changed; review the latest configuration", "provider_changed", 409) };
+  }
+  try {
+    decryptProviderKey(provider.id, provider.api_key_ciphertext, masterKey);
+  } catch (error) {
+    if (error instanceof ProviderCredentialError) {
+      return { ok: false, response: apiError("Provider credentials unavailable", "credential_unavailable", 503) };
+    }
+    throw error;
+  }
+  const [incident] = await tx<{ agent_id: string; category: string; status: string }[]>`
+    SELECT agent_id,category,status FROM incidents WHERE id=${incidentId} FOR UPDATE`;
+  if (!incident) return { ok: false, response: apiError("Incident not found", "invalid_request", 404) };
+  if (incident.status !== "open") return { ok: false, response: apiError("Incident is resolved", "invalid_request", 409) };
+  return { ok: true, target: { provider, incident } };
+}
 
 /** Incident HTTP. Called only behind the admin auth and CSRF guards. */
 export async function incidentRoutes(req: Request, path: string, method: string): Promise<Response | null> {
@@ -370,33 +420,47 @@ async function investigateIncident(req: Request, incidentId: string): Promise<Re
   if (!masterKey) return apiError("Provider credentials unavailable", "credential_unavailable", 503);
 
   const dedupeKey = investigationDedupeKey(incidentId, data.providerId, data.providerRevision, data.model);
+  const preflight = await db.begin(async (tx): Promise<
+    | { kind: "http"; response: Response }
+    | { kind: "existing"; investigationId: string; status: string; agentId: string }
+    | { kind: "ready"; agentId: string; category: string }
+  > => {
+    const validated = await validateInvestigationTarget(tx, incidentId, data.providerId, data.providerRevision, masterKey);
+    if (!validated.ok) return { kind: "http", response: validated.response };
+    const [existing] = await tx<{ id: string; status: string }[]>`SELECT id,status FROM investigations
+      WHERE dedupe_key=${dedupeKey} AND status IN ('queued','running')
+      ORDER BY created_at DESC,id DESC LIMIT 1`;
+    if (existing) {
+      return { kind: "existing", investigationId: existing.id, status: existing.status, agentId: validated.target.incident.agent_id };
+    }
+    return { kind: "ready", agentId: validated.target.incident.agent_id, category: validated.target.incident.category };
+  });
+
+  if (preflight.kind === "http") return preflight.response;
+  if (preflight.kind === "existing") {
+    return j({
+      id: preflight.investigationId,
+      status: preflight.status,
+      deduplicated: true,
+      liveAgent: agentOnline(preflight.agentId),
+    }, 202);
+  }
+
+  // Collect live diagnostics before queuing so a polling worker never starts the LLM
+  // call before diagnostic evidence is persisted.
+  if (agentOnline(preflight.agentId)) {
+    const observedServices = await db<{ name: string; runtime: string }[]>`
+      SELECT DISTINCT name,runtime FROM host_services WHERE agent_id=${preflight.agentId} ORDER BY runtime,name LIMIT ${MAX_OBSERVED_SERVICES}`;
+    const tools = planInvestigationTools(preflight.category, observedServices);
+    await Promise.allSettled(
+      tools.map(([tool, service]) => requestDiagnostics(preflight.agentId, incidentId, tool, service)),
+    );
+  }
+
   const outcome = await db.begin(async (tx): Promise<InvestigateResult> => {
-    const [provider] = await tx<{
-      id: string;
-      enabled: boolean;
-      revision: number;
-      api_key_ciphertext: string;
-      name: string;
-      protocol: ProviderProtocol;
-      base_url: string;
-    }[]>`SELECT id,enabled,revision,api_key_ciphertext,name,protocol,base_url FROM ai_providers WHERE id=${data.providerId} FOR UPDATE`;
-    if (!provider) return { kind: "http", response: apiError("Provider unavailable", "provider_unavailable", 404) };
-    if (!provider.enabled) return { kind: "http", response: apiError("Provider is disabled", "provider_disabled", 409) };
-    if (provider.revision !== data.providerRevision) {
-      return { kind: "http", response: apiError("Provider configuration changed; review the latest configuration", "provider_changed", 409) };
-    }
-    try {
-      decryptProviderKey(provider.id, provider.api_key_ciphertext, masterKey);
-    } catch (error) {
-      if (error instanceof ProviderCredentialError) {
-        return { kind: "http", response: apiError("Provider credentials unavailable", "credential_unavailable", 503) };
-      }
-      throw error;
-    }
-    const [incident] = await tx<{ agent_id: string; category: string; status: string }[]>`
-      SELECT agent_id,category,status FROM incidents WHERE id=${incidentId} FOR UPDATE`;
-    if (!incident) return { kind: "http", response: apiError("Incident not found", "invalid_request", 404) };
-    if (incident.status !== "open") return { kind: "http", response: apiError("Incident is resolved", "invalid_request", 409) };
+    const validated = await validateInvestigationTarget(tx, incidentId, data.providerId, data.providerRevision, masterKey);
+    if (!validated.ok) return { kind: "http", response: validated.response };
+    const { provider, incident } = validated.target;
 
     await tx`SAVEPOINT investigate_insert`;
     try {
@@ -410,7 +474,7 @@ async function investigateIncident(req: Request, incidentId: string): Promise<Re
         revision: provider.revision,
         protocol: provider.protocol,
       }, tx);
-      return { kind: "inserted", investigationId: queued.id, agentId: incident.agent_id, category: incident.category };
+      return { kind: "inserted", investigationId: queued.id, agentId: incident.agent_id };
     } catch (error: unknown) {
       if (!isDedupeViolation(error)) throw error;
       await tx`ROLLBACK TO SAVEPOINT investigate_insert`;
@@ -423,21 +487,10 @@ async function investigateIncident(req: Request, incidentId: string): Promise<Re
   });
 
   if (outcome.kind === "http") return outcome.response;
-  if (outcome.kind === "inserted") {
-    const observedServices = await db<{ name: string; runtime: string }[]>`
-      SELECT DISTINCT name,runtime FROM host_services WHERE agent_id=${outcome.agentId} ORDER BY runtime,name LIMIT ${MAX_OBSERVED_SERVICES}`;
-    const tools = planInvestigationTools(outcome.category, observedServices);
-    if (agentOnline(outcome.agentId)) {
-      await Promise.allSettled(
-        tools.map(([tool, service]) => requestDiagnostics(outcome.agentId, incidentId, tool, service)),
-      );
-    }
-    return j({ id: outcome.investigationId, status: "queued", deduplicated: false, liveAgent: agentOnline(outcome.agentId) }, 202);
-  }
   return j({
     id: outcome.investigationId,
-    status: outcome.status,
-    deduplicated: true,
+    status: outcome.kind === "inserted" ? "queued" : outcome.status,
+    deduplicated: outcome.kind === "existing",
     liveAgent: agentOnline(outcome.agentId),
   }, 202);
 }

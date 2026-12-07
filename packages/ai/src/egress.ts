@@ -1,6 +1,7 @@
 import { lookup } from "node:dns/promises";
 import type { LookupAddress } from "node:dns";
 import { BlockList, isIP } from "node:net";
+import { ENDPOINT_TARGET_URL_MAX } from "../../contracts/src/index";
 
 // IANA special-purpose ranges. IPv4: this host, private, CGNAT, loopback,
 // link-local (incl. cloud metadata 169.254.0.0/16), benchmarking, documentation,
@@ -106,4 +107,59 @@ export async function resolvePinnedAddress(
   const family = isIP(first);
   if (family !== 4 && family !== 6) return null;
   return { address: first, family };
+}
+
+const PRIVATE_OR_METADATA_HOSTS: Record<string, true> = {
+  localhost: true,
+  "localhost.localdomain": true,
+  "metadata.google.internal": true,
+  metadata: true,
+};
+
+function endpointHost(hostname: string): string {
+  return hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+}
+
+function isIpLiteral(host: string): boolean {
+  return host.includes(":") || /^\d{1,3}(\.\d{1,3}){3}$/.test(host);
+}
+
+/** Static SSRF/egress classification of a URL host: "blocked" | "loopback" | "public". */
+export function classifyEndpointHost(hostname: string): "blocked" | "loopback" | "public" {
+  const host = endpointHost(hostname);
+  if (!host) return "blocked";
+  if (PRIVATE_OR_METADATA_HOSTS[host] === true || host.endsWith(".localhost")) return "blocked";
+  if (!isIpLiteral(host)) return "public";
+  if (isAllowedProbeAddress(host, { allowLoopback: false })) return "public";
+  if (isAllowedProbeAddress(host, { allowLoopback: true })) return "loopback";
+  return "blocked";
+}
+
+/**
+ * Validates an operator-supplied HTTP(S) endpoint check URL against SSRF/egress policy.
+ * Only http/https schemes without credentials or fragments are allowed; private,
+ * loopback, link-local, CGNAT, multicast, reserved and cloud-metadata destinations
+ * (IPv4 and IPv6, including IPv4-mapped IPv6) are rejected. DNS names are re-validated
+ * against every resolved address at execution time (see packages/ai endpoint-probe).
+ */
+export function validateEndpointTargetUrl(
+  raw: string,
+  options: { allowLoopbackMock?: boolean } = {},
+): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > ENDPOINT_TARGET_URL_MAX) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  if (parsed.username || parsed.password || parsed.hash) return null;
+  if (parsed.port && !/^\d{1,5}$/.test(parsed.port)) return null;
+  const host = endpointHost(parsed.hostname);
+  if (!host || PRIVATE_OR_METADATA_HOSTS[host] === true || host.endsWith(".localhost")) return null;
+  if (isIpLiteral(host) && !isAllowedProbeAddress(host, { allowLoopback: options.allowLoopbackMock === true })) return null;
+  return parsed.toString();
 }

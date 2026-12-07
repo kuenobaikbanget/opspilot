@@ -2,8 +2,12 @@ import { request as httpRequest, type ClientRequest, type IncomingMessage } from
 import { request as httpsRequest, type RequestOptions } from "node:https";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
-import { validateEndpointTargetUrl } from "@opspilot/contracts";
-import { isAllowedProbeAddress, resolvePinnedAddress, type PinnedAddress } from "./egress";
+import {
+  isAllowedProbeAddress,
+  resolvePinnedAddress,
+  validateEndpointTargetUrl,
+  type PinnedAddress,
+} from "./egress";
 
 export const PROBE_MAX_REDIRECTS = 5;
 export const PROBE_TOTAL_TIMEOUT_MS = 5000;

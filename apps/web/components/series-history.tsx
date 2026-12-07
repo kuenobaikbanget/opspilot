@@ -230,7 +230,7 @@ export function SeriesHistory({ mode, samples, resource, now, staleAfterSeconds,
 
   function select(targetIndex: number, announce: boolean) {
     setAnnounceSelection(announce);
-    if (mode === "network" && targetIndex === latest) setCursor(null);
+    if (targetIndex === latest) setCursor(null);
     else setCursor(points[targetIndex].id);
   }
 
