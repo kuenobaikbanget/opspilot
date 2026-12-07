@@ -1,7 +1,8 @@
 import { lookup } from "node:dns/promises";
 import { request, type RequestOptions } from "node:https";
 import type { ClientRequest, IncomingMessage } from "node:http";
-import { BlockList, isIP } from "node:net";
+import { isIP } from "node:net";
+import { isAllowedProbeAddress } from "./egress";
 
 export type ProviderErrorCode =
   | "invalid_endpoint" | "endpoint_not_public" | "dns_failed"
@@ -29,25 +30,11 @@ export class ProviderError extends Error {
   }
 }
 
-const blocked4 = new BlockList();
-for (const [address, prefix] of [
-  ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8],
-  ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.0.2.0", 24],
-  ["192.31.196.0", 24], ["192.52.193.0", 24], ["192.88.99.0", 24], ["192.168.0.0", 16],
-  ["192.175.48.0", 24], ["198.18.0.0", 15], ["198.51.100.0", 24], ["203.0.113.0", 24],
-  ["224.0.0.0", 4], ["240.0.0.0", 4],
-] as const) blocked4.addSubnet(address, prefix, "ipv4");
-const global6 = new BlockList();
-global6.addSubnet("2000::", 3, "ipv6");
-const blocked6 = new BlockList();
-for (const [address, prefix] of [
-  ["2001::", 23], ["2001:db8::", 32], ["2002::", 16], ["2620:4f:8000::", 48], ["3fff::", 20],
-] as const) blocked6.addSubnet(address, prefix, "ipv6");
-
-function publicAddress(address: string): 4 | 6 {
+/** Provider calls omit allowLoopback, so loopback stays blocked by the shared classifier. */
+function publicFamily(address: string): 4 | 6 {
+  if (!isAllowedProbeAddress(address)) throw new ProviderError("endpoint_not_public");
   const family = isIP(address);
-  if (family === 4 && !blocked4.check(address, "ipv4")) return 4;
-  if (family === 6 && global6.check(address, "ipv6") && !blocked6.check(address, "ipv6")) return 6;
+  if (family === 4 || family === 6) return family;
   throw new ProviderError("endpoint_not_public");
 }
 
@@ -62,7 +49,7 @@ function validateUrl(input: string): URL {
   }
   const dnsName = hostname.toLowerCase().replace(/\.$/, "");
   if (dnsName === "localhost" || dnsName.endsWith(".localhost")) throw new ProviderError("endpoint_not_public");
-  if (isIP(hostname)) publicAddress(hostname);
+  if (isIP(hostname)) publicFamily(hostname);
   return url;
 }
 
@@ -75,12 +62,12 @@ export function normalizeProviderBaseUrl(input: string): string {
 async function resolveTarget(url: URL, resolve: typeof lookup): Promise<{ address: string; family: 4 | 6 }> {
   const checked = validateUrl(url.toString());
   const hostname = checked.hostname.replace(/^\[|\]$/g, "");
-  if (isIP(hostname)) return { address: hostname, family: publicAddress(hostname) };
+  if (isIP(hostname)) return { address: hostname, family: publicFamily(hostname) };
   let answers;
   try { answers = await resolve(hostname, { all: true, verbatim: true }); }
   catch { throw new ProviderError("dns_failed"); }
   if (!answers.length) throw new ProviderError("dns_failed");
-  const targets = answers.map(({ address }) => ({ address, family: publicAddress(address) }));
+  const targets = answers.map(({ address }) => ({ address, family: publicFamily(address) }));
   return targets[0];
 }
 

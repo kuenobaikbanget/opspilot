@@ -1,8 +1,9 @@
 "use client";
 
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import type { EndpointMonitor, Host } from "@opspilot/contracts";
 import {
+  ENDPOINT_STALE_AFTER_MS,
   endpointBadgeText,
   endpointBadgeTone,
   endpointCounts,
@@ -28,6 +29,110 @@ function hostLabel(endpoint: EndpointMonitor, hosts: Host[]): string {
   const host = hosts.find(item => item.id === endpoint.agent_id);
   if (!host) return "Associated host is not in the loaded inventory";
   return `${host.hostname} · Agent ${host.status === "online" ? "online" : "offline"}`;
+}
+
+const endpointStaleSeconds = ENDPOINT_STALE_AFTER_MS / 1000;
+
+export function EndpointMonitorRow({
+  row,
+  selected,
+  inspectorId,
+  checking,
+  onSelect,
+  onCheck,
+  ascii = false,
+  meta,
+}: {
+  row: EndpointRow;
+  selected: boolean;
+  inspectorId: string;
+  checking: boolean;
+  onSelect: () => void;
+  onCheck: () => void;
+  ascii?: boolean;
+  meta?: ReactNode;
+}) {
+  const { endpoint, status } = row;
+  const fade = ascii ? "fade" as const : undefined;
+  const selectButton = (
+    <Button
+      variant="ghost"
+      size="sm"
+      className="overview-endpoint-select"
+      data-ascii={fade}
+      aria-controls={inspectorId}
+      aria-pressed={selected}
+      onClick={onSelect}
+    >
+      <span className="overview-endpoint-name">{endpoint.name}</span>
+      <Badge tone={endpointBadgeTone(status)} dot data-ascii={fade}>{endpointBadgeText(endpoint, status)}</Badge>
+    </Button>
+  );
+  const checkButton = (
+    <Button size="sm" data-ascii={fade} aria-label={`Check now: ${endpoint.name}`} loading={checking} onClick={onCheck}>
+      Check now
+    </Button>
+  );
+  return (
+    <li className="overview-endpoint-item" data-selected={selected}>
+      {meta ? (
+        <>
+          <div className="overview-endpoint-main">
+            {selectButton}
+            <div className="overview-endpoint-actions">{checkButton}</div>
+          </div>
+          {meta}
+        </>
+      ) : (
+        <>
+          {selectButton}
+          {checkButton}
+        </>
+      )}
+    </li>
+  );
+}
+
+export function EndpointProbeDetails({ row, variant, hostText }: {
+  row: EndpointRow;
+  variant: "overview" | "services";
+  hostText?: string;
+}) {
+  const { endpoint, status } = row;
+  const checked = endpoint.last_checked_at
+    ? <time dateTime={endpoint.last_checked_at}>{formatTimestamp(endpoint.last_checked_at)}</time>
+    : "Not observed";
+  if (variant === "overview") {
+    return (
+      <>
+        <div className="overview-endpoint-target"><dt>Target URL</dt><dd>{endpoint.target_url}</dd></div>
+        {endpoint.service_name && <div><dt>Service</dt><dd>{endpoint.service_name}</dd></div>}
+        <div><dt>Probe location</dt><dd>{endpoint.probe_location}</dd></div>
+        <div><dt>Expected response</dt><dd>HTTP {endpoint.expected_status}</dd></div>
+        <div><dt>Last checked</dt><dd>{checked}</dd></div>
+        {status === "stale" && <div><dt>Last result</dt><dd>{endpointOutcome(endpoint)}</dd></div>}
+      </>
+    );
+  }
+  return (
+    <>
+      <div><dt>Target URL</dt><dd>{endpoint.target_url}</dd></div>
+      <div><dt>Probe location</dt><dd>{endpoint.probe_location}</dd></div>
+      <div><dt>Expected response</dt><dd>HTTP {endpoint.expected_status}</dd></div>
+      <div><dt>Observed response</dt><dd>{status === "pending" ? "No check result yet" : endpointOutcome(endpoint)}</dd></div>
+      {endpoint.last_latency_ms !== null && status !== "pending" && <div><dt>Latency</dt><dd>{endpoint.last_latency_ms} ms</dd></div>}
+      {endpoint.last_error && status !== "pending" && <div><dt>Check error</dt><dd>{endpoint.last_error}</dd></div>}
+      <div>
+        <dt>Last checked</dt>
+        <dd>
+          {checked}
+          {status === "stale" ? " · stale" : status === "pending" ? " · no usable result" : " · fresh"}
+        </dd>
+      </div>
+      <div><dt>Associated host</dt><dd>{hostText}</dd></div>
+      {endpoint.service_name && <div><dt>Service</dt><dd>{endpoint.service_name}</dd></div>}
+    </>
+  );
 }
 
 export function EndpointMonitors({ endpoints, servicesError, hosts, checkingEndpointId, onCheckEndpoint }: Props) {
@@ -82,7 +187,7 @@ export function EndpointMonitors({ endpoints, servicesError, hosts, checkingEndp
           <h2 id="services-endpoints-title">Endpoint checks</h2>
           <p className="muted">
             Independent HTTP probes, measured separately from host metrics and process state.
-            A result is fresh for 60 seconds after its last check; older results are stale and keep their original check time.
+            A result is fresh for {endpointStaleSeconds} seconds after its last check; older results are stale and keep their original check time.
           </p>
         </div>
       </div>
@@ -123,42 +228,28 @@ export function EndpointMonitors({ endpoints, servicesError, hosts, checkingEndp
                   {scopedRows.map((row) => {
                     const { endpoint, status } = row;
                     return (
-                      <li key={endpoint.id} className="overview-endpoint-item" data-selected={selectedId === endpoint.id}>
-                        <div className="overview-endpoint-main">
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className="overview-endpoint-select"
-                            aria-controls={inspectorId}
-                            aria-pressed={selectedId === endpoint.id}
-                            onClick={() => select(endpoint.id)}
-                          >
-                            <span className="overview-endpoint-name">{endpoint.name}</span>
-                            <Badge tone={endpointBadgeTone(status)} dot>{endpointBadgeText(endpoint, status)}</Badge>
-                          </Button>
-                          <div className="overview-endpoint-actions">
-                            <Button
-                              size="sm"
-                              aria-label={`Check now: ${endpoint.name}`}
-                              loading={checkingEndpointId === endpoint.id}
-                              onClick={() => onCheckEndpoint(endpoint.id)}
-                            >
-                              Check now
-                            </Button>
+                      <EndpointMonitorRow
+                        key={endpoint.id}
+                        row={row}
+                        selected={selectedId === endpoint.id}
+                        inspectorId={inspectorId}
+                        checking={checkingEndpointId === endpoint.id}
+                        onSelect={() => select(endpoint.id)}
+                        onCheck={() => onCheckEndpoint(endpoint.id)}
+                        meta={(
+                          <div className="services-endpoint-meta">
+                            <span>{endpoint.target_url} · Expected HTTP {endpoint.expected_status} · Probe {endpoint.probe_location}</span>
+                            <span>
+                              Last checked {formatTimestamp(endpoint.last_checked_at)}
+                              {status === "stale" ? ` · Stale, last result ${endpointOutcome(endpoint)}` : ""}
+                            </span>
+                            <span>
+                              {hostLabel(endpoint, hosts)}
+                              {endpoint.service_name ? ` · Service ${endpoint.service_name}` : ""}
+                            </span>
                           </div>
-                        </div>
-                        <div className="services-endpoint-meta">
-                          <span>{endpoint.target_url} · Expected HTTP {endpoint.expected_status} · Probe {endpoint.probe_location}</span>
-                          <span>
-                            Last checked {formatTimestamp(endpoint.last_checked_at)}
-                            {status === "stale" ? ` · Stale, last result ${endpointOutcome(endpoint)}` : ""}
-                          </span>
-                          <span>
-                            {hostLabel(endpoint, hosts)}
-                            {endpoint.service_name ? ` · Service ${endpoint.service_name}` : ""}
-                          </span>
-                        </div>
-                      </li>
+                        )}
+                      />
                     );
                   })}
                 </ul>
@@ -205,23 +296,11 @@ function EndpointInvestigation({ row, host, checking, onCheck, headingId, listId
       </div>
       <div className="overview-inspector-body">
         <dl className="overview-evidence">
-          <div><dt>Target URL</dt><dd>{endpoint.target_url}</dd></div>
-          <div><dt>Probe location</dt><dd>{endpoint.probe_location}</dd></div>
-          <div><dt>Expected response</dt><dd>HTTP {endpoint.expected_status}</dd></div>
-          <div><dt>Observed response</dt><dd>{status === "pending" ? "No check result yet" : endpointOutcome(endpoint)}</dd></div>
-          {endpoint.last_latency_ms !== null && status !== "pending" && <div><dt>Latency</dt><dd>{endpoint.last_latency_ms} ms</dd></div>}
-          {endpoint.last_error && status !== "pending" && <div><dt>Check error</dt><dd>{endpoint.last_error}</dd></div>}
-          <div>
-            <dt>Last checked</dt>
-            <dd>
-              {endpoint.last_checked_at
-                ? <time dateTime={endpoint.last_checked_at}>{formatTimestamp(endpoint.last_checked_at)}</time>
-                : "Not observed"}
-              {status === "stale" ? " · stale" : status === "pending" ? " · no usable result" : " · fresh"}
-            </dd>
-          </div>
-          <div><dt>Associated host</dt><dd>{host ? `${host.hostname} · Agent ${host.status === "online" ? "online" : "offline"}` : hostLabel(endpoint, host ? [host] : [])}</dd></div>
-          {endpoint.service_name && <div><dt>Service</dt><dd>{endpoint.service_name}</dd></div>}
+          <EndpointProbeDetails
+            row={row}
+            variant="services"
+            hostText={host ? `${host.hostname} · Agent ${host.status === "online" ? "online" : "offline"}` : hostLabel(endpoint, host ? [host] : [])}
+          />
         </dl>
         <p className="tiny">
           Probed independently at {endpoint.probe_location}; this result is not derived from host metrics or process state.

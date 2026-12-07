@@ -5,6 +5,7 @@ import type {
   DriftDetailResponse,
   DriftTimelineResponse,
   EvidenceRelevance,
+  EndpointMonitor,
   HostThresholds,
   IncidentMemoryRecord,
   IncidentTimelineResponse,
@@ -243,6 +244,15 @@ export function csrfTokenFromCookie(): string | null {
     .map((part) => part.trim())
     .find((part) => part.startsWith(prefix));
   return entry ? entry.slice(prefix.length) : null;
+}
+
+/**
+ * Runs `POST /api/endpoints/:id/check`. The hub returns `{ endpoint }`; no contract
+ * parser exists for that body yet, so this is the single annotation of that result.
+ */
+export async function checkEndpoint(id: string, signal?: AbortSignal): Promise<EndpointMonitor> {
+  const data = await api(`/endpoints/${encodeURIComponent(id)}/check`, "POST", {}, signal) as { endpoint: EndpointMonitor };
+  return data.endpoint;
 }
 
 export async function api(path: string, method = "GET", payload?: unknown, signal?: AbortSignal) {

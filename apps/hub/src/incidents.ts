@@ -1,8 +1,23 @@
 import type { SQL } from "bun";
-import { db, audit } from "./db";
-import { getPrivacySettings } from "./privacy";
+import { decryptProviderKey, ProviderCredentialError, readProviderMasterKey } from "@opspilot/ai/credentials";
+import { scoreEvidenceRelevance } from "@opspilot/ai/evidence-scoring";
 import { redactText } from "@opspilot/ai";
-import type { HostThresholds } from "@opspilot/contracts";
+import type { HostThresholds, InvestigationMemoryAttribution, ProviderProtocol } from "@opspilot/contracts";
+import { parseInvestigateRequest, PRIVACY_CONSENT_REQUIRED } from "@opspilot/contracts";
+import {
+  LIST_MAX_LIMIT,
+  MAX_OBSERVED_SERVICES,
+  parseListQuery,
+  parseResolveIncidentRequest,
+  planInvestigationTools,
+  RESOLUTION_MAX_LENGTH,
+  RESOLUTION_MIN_LENGTH,
+} from "@opspilot/contracts/host-lifecycle";
+import { agentOnline, requestDiagnostics } from "./agents";
+import { audit, db } from "./db";
+import { aiOrigin, apiError, invalid, j, jsonBody, urlUUID } from "./http";
+import { recordResolvedIncidentMemory } from "./memory-dedup";
+import { getPrivacySettings, PrivacyConsentError, requireAiEgressConsent } from "./privacy";
 
 /** Creates a new incident, optionally records initial evidence, and writes an audit event. */
 export async function createIncident(
@@ -176,47 +191,276 @@ export async function checkThresholds(
   });
 }
 
-/** Records updated configuration file SHA-256 snapshots and opens a `config_drift` incident on hash changes. */
-export async function checkConfigHashes(
-  agentId: string,
-  hashes: Record<string, string>,
-) {
-  for (const [path, checksum] of Object.entries(hashes).slice(0, 20)) {
-    if (!path.startsWith("/") || path.length > 256 || !/^[a-f0-9]{64}$/.test(checksum)) {
-      continue;
-    }
+/**
+ * Deterministic deduplication key for active investigations: at most one queued/running
+ * investigation per (incident, provider, revision, model). Terminal rows never collide
+ * because the partial unique index only covers queued/running rows.
+ */
+function investigationDedupeKey(incidentId: string, providerId: string, providerRevision: number, model: string): string {
+  return new Bun.CryptoHasher("sha256")
+    .update(`${incidentId}\n${providerId}\n${providerRevision}\n${model}`)
+    .digest("hex");
+}
 
-    await db.begin(async (tx) => {
-      // Serialize per (agent, path) with storeConfigSnapshot so telemetry and config_snapshot
-      // frames racing on the same transition cannot double-insert or miss a config_drift incident.
-      await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${agentId}\n${path}`}, 0))`;
-      const prior = await tx<{ id: string; checksum_sha256: string; captured_at: Date }[]>`
-        SELECT id,checksum_sha256,captured_at FROM config_snapshots
-        WHERE agent_id=${agentId} AND file_path=${path}
-        ORDER BY captured_at DESC,id DESC LIMIT 1`;
-      if (!prior.length || prior[0].checksum_sha256 !== checksum) {
-        const inserted = prior.length
-          ? await tx<{ id: string }[]>`
-              INSERT INTO config_snapshots(agent_id,file_path,checksum_sha256,previous_snapshot_id,captured_at)
-              VALUES(${agentId},${path},${checksum},${prior[0].id},GREATEST(NOW(), ${prior[0].captured_at}::timestamptz + INTERVAL '1 microsecond'))
-              RETURNING id`
-          : await tx<{ id: string }[]>`
-              INSERT INTO config_snapshots(agent_id,file_path,checksum_sha256)
-              VALUES(${agentId},${path},${checksum})
-              RETURNING id`;
-        if (prior.length) {
-          const incidentId = await createIncident(
-            agentId,
-            "config_drift",
-            `Configuration changed: ${path}`,
-            "config_hash",
-            `File ${path}: prior SHA256 ${prior[0].checksum_sha256}; current SHA256 ${checksum}. Changes are correlated, not proven causal.`,
-            tx,
-          );
-          // Link the incident back to the snapshot row so the drift timeline can cross-reference it.
-          await tx`UPDATE config_snapshots SET incident_id=${incidentId} WHERE id=${inserted[0].id}`;
-        }
-      }
-    });
+/** PostgreSQL unique violation (SQLSTATE 23505) on the active-dedupe index. */
+function isDedupeViolation(error: unknown): boolean {
+  const pg = error as { errno?: unknown; code?: unknown; constraint?: unknown } | null;
+  return !!pg && (
+    pg.errno === 23505 || pg.errno === "23505" || pg.code === "23505" ||
+    pg.constraint === "idx_investigations_dedupe_active"
+  );
+}
+
+/** Normalizes `investigations.retrieved_memories_json` (jsonb may arrive as a JSON string). */
+function parseRetrievedMemories(value: InvestigationMemoryAttribution[] | string | null): InvestigationMemoryAttribution[] | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string") {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      return Array.isArray(parsed) ? (parsed as InvestigationMemoryAttribution[]) : null;
+    } catch {
+      return null;
+    }
   }
+  return Array.isArray(value) ? value : null;
+}
+
+type InvestigateResult =
+  | { kind: "http"; response: Response }
+  | { kind: "inserted"; investigationId: string; agentId: string; category: string }
+  | { kind: "existing"; investigationId: string; status: string; agentId: string };
+
+/** Incident HTTP. Called only behind the admin auth and CSRF guards. */
+export async function incidentRoutes(req: Request, path: string, method: string): Promise<Response | null> {
+  if (path === "/api/incidents" && method === "GET") {
+    const page = parseListQuery(new URL(req.url).searchParams);
+    if (!page) {
+      return apiError(`limit must be an integer between 1 and ${LIST_MAX_LIMIT} and offset a non-negative integer`, "invalid_request");
+    }
+    return j(
+      await db`SELECT i.*,a.hostname FROM incidents i JOIN agents a ON a.id=i.agent_id ORDER BY i.created_at DESC LIMIT ${page.limit} OFFSET ${page.offset}`,
+    );
+  }
+
+  if (path === "/api/incidents" && method === "POST") {
+    const data = await jsonBody(req);
+    if (
+      !urlUUID(String(data.agentId || "")) ||
+      typeof data.title !== "string" ||
+      data.title.length < 3 ||
+      data.title.length > 160
+    ) {
+      return invalid("agentId and title (3-160 chars) required");
+    }
+    const host = await db`SELECT id FROM agents WHERE id=${data.agentId}`;
+    if (!host.length) {
+      return invalid("Host not found", 404);
+    }
+    const id = await createIncident(
+      String(data.agentId),
+      "manual",
+      data.title.trim(),
+      "manual",
+      "Created by administrator; investigate to collect live evidence.",
+    );
+    return j({ id }, 201);
+  }
+
+  const investigateMatch = path.match(/^\/api\/incidents\/([^/]+)\/investigate$/);
+  if (investigateMatch && method === "POST") {
+    return investigateIncident(req, investigateMatch[1]);
+  }
+
+  const resolveMatch = path.match(/^\/api\/incidents\/([^/]+)\/resolve$/);
+  if (resolveMatch && method === "POST") {
+    return resolveIncident(req, resolveMatch[1]);
+  }
+
+  const detailMatch = path.match(/^\/api\/incidents\/([^/]+)$/);
+  if (detailMatch && method === "GET") {
+    return incidentDetail(detailMatch[1]);
+  }
+
+  return null;
+}
+
+async function incidentDetail(id: string): Promise<Response> {
+  if (!urlUUID(id)) return invalid("Invalid incident id");
+  const incident = await db`SELECT i.*,a.hostname FROM incidents i JOIN agents a ON a.id=i.agent_id WHERE i.id=${id}`;
+  if (!incident.length) return invalid("Not found", 404);
+  const evidence = await db<{ id: string; source: string; content: string; created_at: Date }[]>`SELECT id,source,content,created_at FROM evidence WHERE incident_id=${id} ORDER BY created_at DESC LIMIT 50`;
+  const rows = await db<{
+    id: string;
+    provider_id: string | null;
+    provider_name: string;
+    provider_protocol: ProviderProtocol;
+    provider_base_url: string | null;
+    provider_model: string | null;
+    status: string;
+    result_json: unknown;
+    error: string | null;
+    attempts: number;
+    max_attempts: number;
+    next_retry_at: Date | null;
+    lease_expires_at: Date | null;
+    input_tokens: number | null;
+    output_tokens: number | null;
+    thinking_tokens: number | null;
+    total_tokens: number | null;
+    estimated_cost_usd: string | null;
+    retrieved_memories_json: InvestigationMemoryAttribution[] | string | null;
+    created_at: Date;
+    completed_at: Date | null;
+  }[]>`SELECT id,provider_id,provider_name,provider_protocol,provider_base_url,provider_model,status,result_json,error,attempts,max_attempts,next_retry_at,lease_expires_at,input_tokens,output_tokens,thinking_tokens,total_tokens,estimated_cost_usd,retrieved_memories_json,created_at,completed_at
+    FROM investigations WHERE incident_id=${id} ORDER BY created_at DESC LIMIT 10`;
+
+  const citedIds: string[] = rows
+    .filter((row) => row.status === "completed")
+    .map((row) => (row.result_json as { evidence_ids?: unknown } | null)?.evidence_ids)
+    .filter((ids): ids is string[] => Array.isArray(ids) && ids.every((item) => typeof item === "string"))
+    .at(0) ?? [];
+  const scored = scoreEvidenceRelevance(
+    { title: incident[0].title, category: incident[0].category },
+    evidence.map((item) => ({ ...item, created_at: item.created_at.toISOString() })),
+    citedIds,
+  );
+  const investigations = rows.map((row) => ({
+    id: row.id,
+    provider: {
+      id: row.provider_id,
+      name: row.provider_name,
+      protocol: row.provider_protocol,
+      baseUrl: row.provider_base_url,
+      model: row.provider_model,
+    },
+    status: row.status,
+    result_json: row.result_json,
+    error: row.error,
+    attempts: row.attempts,
+    max_attempts: row.max_attempts,
+    next_retry_at: row.next_retry_at,
+    lease_expires_at: row.lease_expires_at,
+    input_tokens: row.input_tokens,
+    output_tokens: row.output_tokens,
+    thinking_tokens: row.thinking_tokens,
+    total_tokens: row.total_tokens,
+    estimated_cost_usd: row.estimated_cost_usd === null ? null : Number(row.estimated_cost_usd),
+    retrieved_memories: parseRetrievedMemories(row.retrieved_memories_json),
+    created_at: row.created_at,
+    completed_at: row.completed_at,
+  }));
+  return j({ incident: incident[0], evidence: scored, investigations });
+}
+
+async function investigateIncident(req: Request, incidentId: string): Promise<Response> {
+  const forbidden = aiOrigin(req);
+  if (forbidden) return forbidden;
+  if (!urlUUID(incidentId)) return apiError("Invalid incident id", "invalid_request");
+  const data = parseInvestigateRequest(await jsonBody(req));
+  if (!data) return apiError("Invalid investigation request", "invalid_request");
+  try {
+    await requireAiEgressConsent(db, "incident.investigate");
+  } catch (error) {
+    if (error instanceof PrivacyConsentError) {
+      return apiError("Privacy consent is required before sending incident data to an external AI provider", PRIVACY_CONSENT_REQUIRED, 403);
+    }
+    throw error;
+  }
+  const masterKey = readProviderMasterKey(process.env);
+  if (!masterKey) return apiError("Provider credentials unavailable", "credential_unavailable", 503);
+
+  const dedupeKey = investigationDedupeKey(incidentId, data.providerId, data.providerRevision, data.model);
+  const outcome = await db.begin(async (tx): Promise<InvestigateResult> => {
+    const [provider] = await tx<{
+      id: string;
+      enabled: boolean;
+      revision: number;
+      api_key_ciphertext: string;
+      name: string;
+      protocol: ProviderProtocol;
+      base_url: string;
+    }[]>`SELECT id,enabled,revision,api_key_ciphertext,name,protocol,base_url FROM ai_providers WHERE id=${data.providerId} FOR UPDATE`;
+    if (!provider) return { kind: "http", response: apiError("Provider unavailable", "provider_unavailable", 404) };
+    if (!provider.enabled) return { kind: "http", response: apiError("Provider is disabled", "provider_disabled", 409) };
+    if (provider.revision !== data.providerRevision) {
+      return { kind: "http", response: apiError("Provider configuration changed; review the latest configuration", "provider_changed", 409) };
+    }
+    try {
+      decryptProviderKey(provider.id, provider.api_key_ciphertext, masterKey);
+    } catch (error) {
+      if (error instanceof ProviderCredentialError) {
+        return { kind: "http", response: apiError("Provider credentials unavailable", "credential_unavailable", 503) };
+      }
+      throw error;
+    }
+    const [incident] = await tx<{ agent_id: string; category: string; status: string }[]>`
+      SELECT agent_id,category,status FROM incidents WHERE id=${incidentId} FOR UPDATE`;
+    if (!incident) return { kind: "http", response: apiError("Incident not found", "invalid_request", 404) };
+    if (incident.status !== "open") return { kind: "http", response: apiError("Incident is resolved", "invalid_request", 409) };
+
+    await tx`SAVEPOINT investigate_insert`;
+    try {
+      const [queued] = await tx<{ id: string }[]>`INSERT INTO investigations(
+        incident_id,provider_id,provider_revision,provider_name,provider_protocol,provider_base_url,provider_model,dedupe_key
+      ) VALUES(${incidentId},${provider.id},${provider.revision},${provider.name},${provider.protocol},${provider.base_url},${data.model},${dedupeKey}) RETURNING id`;
+      await tx`RELEASE SAVEPOINT investigate_insert`;
+      await audit("investigation.queued", queued.id, {
+        incidentId,
+        providerId: provider.id,
+        revision: provider.revision,
+        protocol: provider.protocol,
+      }, tx);
+      return { kind: "inserted", investigationId: queued.id, agentId: incident.agent_id, category: incident.category };
+    } catch (error: unknown) {
+      if (!isDedupeViolation(error)) throw error;
+      await tx`ROLLBACK TO SAVEPOINT investigate_insert`;
+      const [existing] = await tx<{ id: string; status: string }[]>`SELECT id,status FROM investigations
+        WHERE dedupe_key=${dedupeKey} AND status IN ('queued','running')
+        ORDER BY created_at DESC,id DESC LIMIT 1`;
+      if (!existing) throw error;
+      return { kind: "existing", investigationId: existing.id, status: existing.status, agentId: incident.agent_id };
+    }
+  });
+
+  if (outcome.kind === "http") return outcome.response;
+  if (outcome.kind === "inserted") {
+    const observedServices = await db<{ name: string; runtime: string }[]>`
+      SELECT DISTINCT name,runtime FROM host_services WHERE agent_id=${outcome.agentId} ORDER BY runtime,name LIMIT ${MAX_OBSERVED_SERVICES}`;
+    const tools = planInvestigationTools(outcome.category, observedServices);
+    if (agentOnline(outcome.agentId)) {
+      await Promise.allSettled(
+        tools.map(([tool, service]) => requestDiagnostics(outcome.agentId, incidentId, tool, service)),
+      );
+    }
+    return j({ id: outcome.investigationId, status: "queued", deduplicated: false, liveAgent: agentOnline(outcome.agentId) }, 202);
+  }
+  return j({
+    id: outcome.investigationId,
+    status: outcome.status,
+    deduplicated: true,
+    liveAgent: agentOnline(outcome.agentId),
+  }, 202);
+}
+
+async function resolveIncident(req: Request, incidentId: string): Promise<Response> {
+  if (!urlUUID(incidentId)) return invalid("Invalid incident id");
+  const parsed = parseResolveIncidentRequest(await jsonBody(req));
+  if (!parsed) {
+    return apiError(
+      `resolution must be a trimmed ${RESOLUTION_MIN_LENGTH}-${RESOLUTION_MAX_LENGTH} character string; embeddingConsent must be a boolean when present; unknown keys are not allowed`,
+      "invalid_request",
+    );
+  }
+  const { resolution, embeddingConsent } = parsed;
+  const result = await db.begin(async (tx) => {
+    const incident = await tx<{ id: string; title: string; agent_id: string; category: string; resolved_at: Date }[]>`
+      UPDATE incidents SET status='resolved',resolution=${resolution},resolved_at=NOW()
+      WHERE id=${incidentId} AND status='open'
+      RETURNING id,title,agent_id,category,resolved_at`;
+    if (!incident.length) return null;
+    await audit("incident.resolved", incidentId, {}, tx);
+    return await recordResolvedIncidentMemory(tx, incident[0], resolution, { embeddingConsent });
+  });
+  if (!result) return invalid("Not found or already resolved", 404);
+  return j({ ok: true, memoryId: result.memoryId, deduplicated: result.deduplicated, occurrenceCount: result.occurrenceCount });
 }

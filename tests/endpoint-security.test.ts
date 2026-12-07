@@ -87,7 +87,6 @@ test("endpoint URL validation blocks IPv6 loopback, link-local, ULA, multicast, 
     "http://[3fff::1]/health",
     "http://[::ffff:10.0.0.1]/health",
     "http://[::ffff:a9fe:a9fe]/health",
-    "http://[64:ff9b::7f00:1]/health",
     "http://[64:ff9b::a00:1]/health",
   ]) {
     expect(validateEndpointTargetUrl(url)).toBeNull();
@@ -104,6 +103,11 @@ test("endpoint URL validation blocks IPv6 loopback, link-local, ULA, multicast, 
   );
   expect(validateEndpointTargetUrl("http://[::ffff:127.0.0.1]/health", { allowLoopbackMock: true })).toBe(
     "http://[::ffff:7f00:1]/health",
+  );
+  // 64:ff9b::7f00:1 embeds 127.0.0.1, so it follows the same loopback flag.
+  expect(validateEndpointTargetUrl("http://[64:ff9b::7f00:1]/health")).toBeNull();
+  expect(validateEndpointTargetUrl("http://[64:ff9b::7f00:1]/health", { allowLoopbackMock: true })).toBe(
+    "http://[64:ff9b::7f00:1]/health",
   );
 });
 
@@ -137,9 +141,29 @@ test("endpoint monitor payload parsing enforces structural bounds", () => {
     checkIntervalSeconds: 60,
     enabled: true,
   });
+  expect(parseCreateEndpointMonitorRequest({
+    name: "api", targetUrl: "https://example.com", expectedStatus: "204",
+  })).toBeNull();
+  expect(parseCreateEndpointMonitorRequest({
+    name: "api", targetUrl: "https://example.com", checkIntervalSeconds: "60",
+  })).toBeNull();
+  expect(parseCreateEndpointMonitorRequest({
+    name: "api", targetUrl: "https://example.com", agentId: {},
+  })).toBeNull();
+  expect(parseCreateEndpointMonitorRequest({
+    name: "api", targetUrl: "https://example.com", serviceName: 12,
+  })).toBeNull();
+  expect(parseCreateEndpointMonitorRequest({
+    name: "api", targetUrl: "https://example.com", extra: true,
+  })).toBeNull();
   expect(parseUpdateEndpointMonitorRequest({})).toBeNull();
   expect(parseUpdateEndpointMonitorRequest({ enabled: false })).toEqual({ enabled: false });
   expect(parseUpdateEndpointMonitorRequest({ checkIntervalSeconds: 14 })).toBeNull();
+  expect(parseUpdateEndpointMonitorRequest({ enabled: "yes" })).toBeNull();
+  expect(parseUpdateEndpointMonitorRequest({ agentId: {} })).toBeNull();
+  expect(parseUpdateEndpointMonitorRequest({ serviceName: 12 })).toBeNull();
+  expect(parseUpdateEndpointMonitorRequest({ expectedStatus: "204" })).toBeNull();
+  expect(parseUpdateEndpointMonitorRequest({ enabled: false, extra: 1 })).toBeNull();
 });
 
 test("probe blocks DNS answers that resolve to private or metadata addresses (rebinding defense)", async () => {

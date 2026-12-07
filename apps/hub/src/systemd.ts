@@ -4,7 +4,9 @@ import {
   type SystemdReport,
   type SystemdState,
 } from "@opspilot/contracts";
+import { agentSession } from "./agents";
 import { db } from "./db";
+import { apiError, j, urlUUID } from "./http";
 
 const source = "agent_systemd";
 
@@ -70,6 +72,16 @@ export async function readSystemdStatus(agentId: string, getSession: (id: string
       freshness: report?.current && report.status === "observed" ? "fresh" : "stale",
     } : null,
   };
+}
+
+/** GET /api/hosts/:id/services. Returns null when the path is not this route. */
+export async function systemdRoutes(_req: Request, path: string, method: string): Promise<Response | null> {
+  const hostMatch = path.match(/^\/api\/hosts\/([^/]+)\/services$/);
+  if (!(hostMatch && method === "GET")) return null;
+  const id = hostMatch[1];
+  if (!urlUUID(id)) return apiError("Invalid host id", "invalid_request");
+  const status = await readSystemdStatus(id, agentSession);
+  return status ? j(status) : apiError("Host not found", "not_found", 404);
 }
 
 /** True when a stored report came from the agent's current socket and is inside the stale window. */

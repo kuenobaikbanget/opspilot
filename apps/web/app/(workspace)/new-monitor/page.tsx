@@ -7,7 +7,7 @@ import { Badge, Button, ButtonLink, Field, Input, Notice, Select } from "../../.
 import { WorkspaceIcon } from "../../../components/workspace-shell";
 import { endpointBadgeText, endpointBadgeTone, endpointOutcome, endpointStatus, formatTimestamp } from "../../../lib/endpoint-status";
 import { targetUrlProblem } from "../../../lib/endpoint-target";
-import { api } from "../../../lib/api";
+import { api, checkEndpoint } from "../../../lib/api";
 import { useWorkspace } from "../workspace";
 import { WorkspaceNotices } from "../workspace-header";
 
@@ -55,13 +55,13 @@ export default function NewMonitorPage() {
     setCheckError("");
     let aborted = false;
     try {
-      const result: { endpoint: EndpointMonitor } = await api(`/endpoints/${endpointId}/check`, "POST", {}, controller.signal);
+      const endpoint = await checkEndpoint(endpointId, controller.signal);
       if (controller.signal.aborted || checkGeneration.current !== generation) {
         aborted = true;
         return;
       }
-      setCreated(result.endpoint);
-      updateEndpoint(result.endpoint);
+      setCreated(endpoint);
+      updateEndpoint(endpoint);
     } catch (cause) {
       if (controller.signal.aborted || checkGeneration.current !== generation) {
         aborted = true;

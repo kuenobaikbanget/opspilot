@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { validateEndpointTargetUrl } from "../packages/contracts/src/index";
 import { probeEndpointTarget } from "../packages/ai/src/endpoint-probe";
+import { normalizeProviderBaseUrl, ProviderError } from "../packages/ai/src/provider-http";
 
 test("endpoint URL validation rejects unsafe schemes, credentials, metadata and private addresses", () => {
   expect(validateEndpointTargetUrl("file:///etc/passwd")).toBeNull();
@@ -16,6 +17,16 @@ test("endpoint URL validation rejects unsafe schemes, credentials, metadata and 
   expect(validateEndpointTargetUrl("http://127.0.0.1:4101/health", { allowLoopbackMock: true })).toBe(
     "http://127.0.0.1:4101/health",
   );
+});
+
+test("NAT64 literals use the embedded IPv4 for both the endpoint validator and the provider check", () => {
+  // 64:ff9b::808:808 embeds 8.8.8.8, which is public.
+  expect(validateEndpointTargetUrl("http://[64:ff9b::808:808]/health")).toBe("http://[64:ff9b::808:808]/health");
+  expect(normalizeProviderBaseUrl("https://[64:ff9b::808:808]/v1")).toBe("https://[64:ff9b::808:808]/v1");
+  // 64:ff9b::a00:1 embeds 10.0.0.1, which is private.
+  expect(validateEndpointTargetUrl("http://[64:ff9b::a00:1]/health")).toBeNull();
+  expect(validateEndpointTargetUrl("http://[64:ff9b::a00:1]/health", { allowLoopbackMock: true })).toBeNull();
+  expect(() => normalizeProviderBaseUrl("https://[64:ff9b::a00:1]/v1")).toThrow(ProviderError);
 });
 
 test("endpoint prober blocks disallowed targets and reports up, down and redirect_blocked accurately", async () => {

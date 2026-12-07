@@ -280,34 +280,6 @@ export async function recordResolvedIncidentMemory(
 }
 
 /**
- * Lists canonical memories (`canonical_memory_id IS NULL`), optionally filtered by
- * full-text search, deduplicated, each hydrated with its `sources[]` ordered by
- * `resolved_at DESC` so originating incidents/hosts remain visible.
- */
-export async function listCanonicalMemories(
-  executor: SQL,
-  query: string,
-  limit = MEMORY_LIST_LIMIT,
-): Promise<IncidentMemoryRecord[]> {
-  const trimmed = query.trim().slice(0, 100);
-  const rows = trimmed
-    ? await executor<MemoryRow[]>`SELECT id,incident_id,summary,resolution,created_at,last_confirmed_at,occurrence_count,content_fingerprint
-        FROM incident_memory
-        WHERE canonical_memory_id IS NULL
-          AND to_tsvector('simple',summary || ' ' || resolution) @@ plainto_tsquery('simple',${trimmed})
-        ORDER BY last_confirmed_at DESC
-        LIMIT ${limit}`
-    : await executor<MemoryRow[]>`SELECT id,incident_id,summary,resolution,created_at,last_confirmed_at,occurrence_count,content_fingerprint
-        FROM incident_memory
-        WHERE canonical_memory_id IS NULL
-        ORDER BY last_confirmed_at DESC
-        LIMIT ${limit}`;
-  const deduplicated = deduplicateMemoryCandidates(rows, limit);
-  const sources = await fetchMemorySources(executor, deduplicated.map((row) => row.id));
-  return deduplicated.map((row) => toRecord(row, sources.get(row.id) ?? []));
-}
-
-/**
  * Transactionally merges `sourceMemoryId` into canonical `targetMemoryId`: all source
  * provenance rows move over (conflicts keep the target's), the source row is marked
  * non-canonical, and the target's `occurrence_count`/`last_confirmed_at` are

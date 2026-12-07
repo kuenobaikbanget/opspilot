@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { AsciiLoading } from "../../../components/ascii-card-reveal";
 import { IncidentTimeline } from "../../../components/incident-timeline";
 import { Badge, Button, Field, Input, Notice, Panel, Select, Textarea } from "../../../components/ui";
@@ -14,37 +14,25 @@ import { useProviders } from "../use-providers";
 type Detail = IncidentDetailResponse<Incident>;
 type EvidenceSort = "relevance" | "chronological";
 
+const categoryLabels: Record<string, string> = {
+  cpu: "CPU pressure",
+  memory: "Memory pressure",
+  disk: "Disk pressure",
+  config_drift: "Configuration drift",
+  manual: "Manual investigation",
+};
+
 function categoryLabel(category: string) {
-  switch (category) {
-    case "cpu": return "CPU pressure";
-    case "memory": return "Memory pressure";
-    case "disk": return "Disk pressure";
-    case "config_drift": return "Configuration drift";
-    case "manual": return "Manual investigation";
-    default: return category;
-  }
+  return categoryLabels[category] ?? category;
 }
 
 function shortId(id: string) {
   return id.replace(/-/g, "").slice(0, 6);
 }
 
-/** Deterministic client-side ordering, mirroring the server's sortScoredEvidence. */
-function sortEvidence(items: IncidentEvidence[], mode: EvidenceSort): IncidentEvidence[] {
-  const sorted = [...items];
-  if (mode === "chronological") {
-    sorted.sort((a, b) => (a.created_at === b.created_at ? (a.id < b.id ? -1 : a.id > b.id ? 1 : 0) : a.created_at < b.created_at ? 1 : -1));
-    return sorted;
-  }
-  sorted.sort((a, b) => {
-    const citedDelta = Number(b.relevance?.cited ?? false) - Number(a.relevance?.cited ?? false);
-    if (citedDelta !== 0) return citedDelta;
-    const scoreDelta = (b.relevance?.score ?? 0) - (a.relevance?.score ?? 0);
-    if (scoreDelta !== 0) return scoreDelta;
-    if (a.created_at !== b.created_at) return a.created_at < b.created_at ? 1 : -1;
-    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-  });
-  return sorted;
+/** Chronological toggle only. Relevance keeps the hub's scored order. */
+function chronologicalEvidence(items: IncidentEvidence[]): IncidentEvidence[] {
+  return [...items].sort((a, b) => (a.created_at === b.created_at ? (a.id < b.id ? -1 : a.id > b.id ? 1 : 0) : a.created_at < b.created_at ? 1 : -1));
 }
 
 /** Compact truthful usage line; returns null when no token metadata is present. */
@@ -85,8 +73,53 @@ export function buildResolvePayload(resolution: string, embeddingConsent: boolea
   return { resolution, embeddingConsent: embeddingConsent === true };
 }
 
-export function IncidentWorkspace({ drift = false }: { drift?: boolean }) {
-  const { fleet, fleetError, incidents, incidentsError, openIncidents, refresh, selection, consumeSelection } = useWorkspace();
+type CreateControls = {
+  hosts: { id: string; hostname: string }[];
+  busy: boolean;
+  createIncident: (agentId: string, title: string) => Promise<void>;
+};
+
+const CreateIncidentContext = createContext<CreateControls | null>(null);
+
+/** Create form for the incidents page. The drift page omits it. */
+export function CreateIncidentForm() {
+  const controls = useContext(CreateIncidentContext);
+  const [title, setTitle] = useState("Manual service investigation");
+  const [hostId, setHostId] = useState("");
+  if (!controls) return null;
+  const { hosts, busy, createIncident } = controls;
+  return (
+    <form id="create-incident" className="panel-footer" onSubmit={e => { e.preventDefault(); void createIncident(hostId, title); }}>
+      <h3>Create a test incident</h3>
+      <Field id="incident-host" label="Server" required><Select id="incident-host" value={hostId} onChange={e => setHostId(e.target.value)} required><option value="">Choose a server</option>{hosts.map(h => <option key={h.id} value={h.id}>{h.hostname}</option>)}</Select></Field>
+      <Field id="incident-title" label="Incident title" required><Input id="incident-title" value={title} onChange={e => setTitle(e.target.value)} required minLength={3} /></Field>
+      <Button type="submit" loading={busy} disabled={!hostId || title.length < 3}>Create incident</Button>
+    </form>
+  );
+}
+
+export function IncidentWorkspace({
+  incidents,
+  openCount,
+  title,
+  description,
+  queueTitle,
+  emptyNoun,
+  headerActions,
+  followSelection = false,
+  children,
+}: {
+  incidents: Incident[];
+  openCount: number | null;
+  title: string;
+  description: string;
+  queueTitle: string;
+  emptyNoun: string;
+  headerActions?: ReactNode;
+  followSelection?: boolean;
+  children?: ReactNode;
+}) {
+  const { fleet, fleetError, incidentsError, refresh, selection, consumeSelection } = useWorkspace();
   const { providers, encryptionConfigured, loading: providersLoading, error: providersError, refresh: refreshProviders } = useProviders();
   const [selected, setSelected] = useState<string | null>(null);
   const [detail, setDetail] = useState<Detail | null>(null);
@@ -98,8 +131,6 @@ export function IncidentWorkspace({ drift = false }: { drift?: boolean }) {
   const [model, setModel] = useState("");
   const [investigationError, setInvestigationError] = useState("");
   const [providerReviewRequired, setProviderReviewRequired] = useState(false);
-  const [title, setTitle] = useState("Manual service investigation");
-  const [hostId, setHostId] = useState("");
   const [resolution, setResolution] = useState("");
   const [embeddingConsent, setEmbeddingConsent] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -110,8 +141,6 @@ export function IncidentWorkspace({ drift = false }: { drift?: boolean }) {
   const highlightTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const hosts = fleet?.hosts ?? [];
-  const visibleIncidents = drift ? incidents.filter(i => i.category === "config_drift") : incidents;
-  const visibleOpen = openIncidents === null ? null : drift ? visibleIncidents.filter(i => i.status === "open").length : openIncidents;
   const selectedProvider = providers.find(p => p.id === providerId && p.enabled);
   const detailHost = detail && hosts.find(h => h.id === detail.incident.agent_id);
   const providersPending = providersLoading && !providers.length && !providersError;
@@ -121,7 +150,10 @@ export function IncidentWorkspace({ drift = false }: { drift?: boolean }) {
   const evidenceById = useMemo(() => new Map((detail?.evidence ?? []).map(e => [e.id, e])), [detail?.evidence]);
   // Relevance is the default ordering once a hypothesis exists; otherwise chronological.
   const sortMode: EvidenceSort = evidenceSort ?? (activeHypothesis ? "relevance" : "chronological");
-  const sortedEvidence = useMemo(() => detail ? sortEvidence(detail.evidence, sortMode) : [], [detail, sortMode]);
+  const sortedEvidence = useMemo(
+    () => detail ? (sortMode === "chronological" ? chronologicalEvidence(detail.evidence) : detail.evidence) : [],
+    [detail, sortMode],
+  );
 
   useEffect(() => () => {
     if (highlightTimer.current) clearTimeout(highlightTimer.current);
@@ -139,8 +171,8 @@ export function IncidentWorkspace({ drift = false }: { drift?: boolean }) {
   }
 
   if (!selected) {
-    const first = (!drift && selection?.href === "/incidents" ? selection.id : null)
-      ?? visibleIncidents.find(i => i.status === "open")?.id ?? visibleIncidents[0]?.id;
+    const first = (followSelection && selection?.href === "/incidents" ? selection.id : null)
+      ?? incidents.find(i => i.status === "open")?.id ?? incidents[0]?.id;
     if (first) setSelected(first);
   }
   if (!selectedProvider) {
@@ -173,11 +205,11 @@ export function IncidentWorkspace({ drift = false }: { drift?: boolean }) {
   }, [selected, scrollDetailOnMobile]);
 
   useEffect(() => {
-    if (drift || selection?.href !== "/incidents") return;
+    if (!followSelection || selection?.href !== "/incidents") return;
     chooseIncident(selection.id);
     setFocusDetail(selection.id);
     consumeSelection(selection);
-  }, [drift, selection, chooseIncident, consumeSelection]);
+  }, [followSelection, selection, chooseIncident, consumeSelection]);
 
   useEffect(() => {
     if (focusDetail !== selected || !incidentHeading.current) return;
@@ -240,21 +272,28 @@ export function IncidentWorkspace({ drift = false }: { drift?: boolean }) {
     } finally { setBusy(false); }
   }
 
+  async function createIncident(agentId: string, incidentTitle: string) {
+    await act(async () => {
+      const created = await api("/incidents", "POST", { agentId, title: incidentTitle });
+      chooseIncident(created.id);
+    });
+  }
+
   return <>
     <WorkspaceHeader
-      title={drift ? "Configuration drift" : "From signal to resolution."}
-      description={drift ? "Recorded configuration hash changes. Correlation is not causation." : "Review measured evidence, investigate, and record what fixed the incident."}
-      summary={{ open: visibleOpen }} onRefresh={() => void refreshView()} actionError={{ error, dismiss: () => setError("") }}
-      actions={!drift && <a className="workspace-action-link" href="#create-incident"><WorkspaceIcon name="add" />Create incident</a>}
+      title={title}
+      description={description}
+      summary={{ open: openCount }} onRefresh={() => void refreshView()} actionError={{ error, dismiss: () => setError("") }}
+      actions={headerActions}
     />
     <div className="incident-workspace">
       <section className="incident-queue" id="incident-queue-list" aria-labelledby="incidents-title">
-        <h2 id="incidents-title">{drift ? "Recorded hash changes" : "Needs attention"}</h2>
+        <h2 id="incidents-title">{queueTitle}</h2>
         <div className="list">
-          {visibleOpen === null ? incidentsError ? <p className="empty">Incident records are unavailable. Retry the incident refresh to load them.</p> : <AsciiLoading label="Loading incident records…" lines={3} /> : <>
-            {visibleOpen === 0 && <p className="empty">No open {drift ? "drift records" : "incidents"} in the latest 100 records.</p>}
+          {openCount === null ? incidentsError ? <p className="empty">Incident records are unavailable. Retry the incident refresh to load them.</p> : <AsciiLoading label="Loading incident records…" lines={3} /> : <>
+            {openCount === 0 && <p className="empty">No open {emptyNoun} in the latest 100 records.</p>}
             {(["open", "resolved"] as const).map(status => {
-              const records = visibleIncidents.filter(i => i.status === status);
+              const records = incidents.filter(i => i.status === status);
               if (!records.length) return null;
               return <div className={`incident-group incident-group--${status}`} key={status}>
                 {status === "resolved" && <h3>Recently resolved</h3>}
@@ -267,12 +306,9 @@ export function IncidentWorkspace({ drift = false }: { drift?: boolean }) {
             })}
           </>}
         </div>
-        {!drift && <form id="create-incident" className="panel-footer" onSubmit={e => { e.preventDefault(); void act(async () => { const x = await api("/incidents", "POST", { agentId: hostId, title }); chooseIncident(x.id); }); }}>
-          <h3>Create a test incident</h3>
-          <Field id="incident-host" label="Server" required><Select id="incident-host" value={hostId} onChange={e => setHostId(e.target.value)} required><option value="">Choose a server</option>{hosts.map(h => <option key={h.id} value={h.id}>{h.hostname}</option>)}</Select></Field>
-          <Field id="incident-title" label="Incident title" required><Input id="incident-title" value={title} onChange={e => setTitle(e.target.value)} required minLength={3} /></Field>
-          <Button type="submit" loading={busy} disabled={!hostId || title.length < 3}>Create incident</Button>
-        </form>}
+        <CreateIncidentContext.Provider value={{ hosts, busy, createIncident }}>
+          {children}
+        </CreateIncidentContext.Provider>
       </section>
       {!detail && <Panel className="incident-placeholder" id="incident-detail-pane">
         {detailError ? <Notice tone="warning" role="alert">Incident detail unavailable: {detailError}</Notice>

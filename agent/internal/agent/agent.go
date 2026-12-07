@@ -3,8 +3,6 @@ package agent
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -409,7 +406,10 @@ func EnrollOnly() error {
 
 func startTelemetrySampler(ctx context.Context, cfg config, sampler *cpuSampler, queue *diskQueue, notify chan<- struct{}) {
 	pushSample := func() {
-		t := sample(cfg, sampler)
+		t, ok := sample(cfg, sampler)
+		if !ok {
+			return
+		}
 		if err := queue.push(t); err != nil {
 			log.Printf("telemetry queue write failed: %v", err)
 			return
@@ -451,17 +451,15 @@ func RunContext(ctx context.Context) error {
 		return err
 	}
 	sampler := newCPUSampler(cfg.ProcRoot)
-	// Durable bounded queue: opened once at startup so sampling continues while the Hub is unreachable.
+	// One sampler, started once. If the queue file cannot be opened, an in-memory
+	// queue keeps the same push/flush API so sampling does not grow a second ticker.
 	queue, err := openQueue(cfg.QueuePath, cfg.MaxQueueEntries, cfg.MaxQueueAge)
 	if err != nil {
-		log.Printf("telemetry queue unavailable (%v); sending without durable buffering", err)
-		queue = nil
+		log.Printf("telemetry queue unavailable (%v); buffering samples in memory", err)
+		queue = openMemoryQueue(cfg.MaxQueueEntries, cfg.MaxQueueAge)
 	}
-	var notify chan struct{}
-	if queue != nil {
-		notify = make(chan struct{}, 1)
-		startTelemetrySampler(ctx, cfg, sampler, queue, notify)
-	}
+	notify := make(chan struct{}, 1)
+	startTelemetrySampler(ctx, cfg, sampler, queue, notify)
 	dialer, err := websocketDialer()
 	if err != nil {
 		return err
@@ -499,7 +497,7 @@ func RunContext(ctx context.Context) error {
 		// Handshake completed: reset the backoff so the next outage starts from the minimum delay.
 		attempt = 0
 		log.Print("Connected to OpsPilot Hub")
-		runConnection(ctx, conn, cfg, sampler, queue, notify)
+		runConnection(ctx, conn, cfg, queue, notify)
 		if ctx.Err() != nil {
 			log.Print("Shutdown signal received; agent stopping")
 			return nil
@@ -526,25 +524,124 @@ func sleepContext(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, sampler *cpuSampler, queue *diskQueue, notify <-chan struct{}) {
+// scheduledTask is one periodic frame. A non-empty capability is sent only when
+// caps.has reports it. An empty capability is not a negotiated name: the scheduler
+// runs that task on every connection.
+type scheduledTask struct {
+	interval   time.Duration
+	capability string
+	next       time.Time
+	run        func() bool
+}
+
+func runScheduler(ctx context.Context, cancel context.CancelFunc, ws *websocket.Conn, caps *capabilitySet, tasks []scheduledTask, notify chan struct{}) {
+	if notify == nil {
+		notify = make(chan struct{})
+	}
+	fire := func(task *scheduledTask) bool {
+		if task.capability != "" && !caps.has(task.capability) {
+			return true
+		}
+		if task.run() {
+			return true
+		}
+		cancel()
+		_ = ws.Close()
+		return false
+	}
+	for i := range tasks {
+		if !fire(&tasks[i]) {
+			return
+		}
+		tasks[i].next = time.Now().Add(tasks[i].interval)
+	}
+	for {
+		now := time.Now()
+		soonest := time.Time{}
+		for i := range tasks {
+			if soonest.IsZero() || tasks[i].next.Before(soonest) {
+				soonest = tasks[i].next
+			}
+		}
+		wait := time.Duration(0)
+		if !soonest.IsZero() {
+			wait = soonest.Sub(now)
+			if wait < 0 {
+				wait = 0
+			}
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-notify:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			for i := range tasks {
+				if tasks[i].capability != "telemetry" {
+					continue
+				}
+				if !fire(&tasks[i]) {
+					return
+				}
+				tasks[i].next = time.Now().Add(tasks[i].interval)
+			}
+		case <-timer.C:
+			now = time.Now()
+			for i := range tasks {
+				if tasks[i].next.After(now) {
+					continue
+				}
+				if !fire(&tasks[i]) {
+					return
+				}
+				tasks[i].next = time.Now().Add(tasks[i].interval)
+			}
+		}
+	}
+}
+
+func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *diskQueue, notify chan struct{}) {
 	defer ws.Close()
 	conn := &safeConn{ws: ws}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	// Graceful shutdown: closing the socket unblocks the read loop and stops all tickers.
+	// Graceful shutdown: closing the socket unblocks the read loop and stops the scheduler.
 	stopOnDone := context.AfterFunc(ctx, func() { _ = ws.Close() })
 	defer stopOnDone()
 	caps := newCapabilitySet(capabilitiesFor(cfg)...)
+	connGen := uint64(0)
+	if queue != nil {
+		connGen = queue.beginConnection()
+		defer queue.endConnection(connGen)
+	}
+	confirmQueue := func() {
+		if queue == nil {
+			return
+		}
+		if err := queue.confirmInflight(connGen); err != nil {
+			log.Printf("telemetry queue persist failed: %v", err)
+		}
+	}
 
 	// Liveness: any inbound frame (hello_ack, diagnostic requests, and the Hub's pings,
 	// which gorilla answers and surfaces to the ping handler) extends the read deadline.
+	// A ping or pong after a flush shows the write stayed on this socket, so the
+	// in-flight telemetry batch can leave the queue.
 	ws.SetReadLimit(64 * 1024)
 	_ = ws.SetReadDeadline(time.Now().Add(pongWait))
 	ws.SetPingHandler(func(appData string) error {
 		_ = ws.SetReadDeadline(time.Now().Add(pongWait))
+		confirmQueue()
 		return conn.pong(appData)
 	})
 	ws.SetPongHandler(func(appData string) error {
+		confirmQueue()
 		return ws.SetReadDeadline(time.Now().Add(pongWait))
 	})
 	// Send pings on a ticker so a silent partition fails the read deadline within ~pongWait.
@@ -572,104 +669,68 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, sampler 
 		return
 	}
 
-	// Controlled config snapshots: strictly opt-in (OPSPILOT_CONFIG_DIFFS=true) and gated on
-	// the Hub-negotiated "config_diffs" capability. The initial sync runs upon hello_ack;
-	// this ticker only polls for subsequent hash changes once negotiated.
+	// One scheduler for every periodic frame. config_diffs is not held until hello_ack,
+	// so drift does not emit on connect. telemetry and systemd_status do, when negotiated.
+	// workload_inventory is registered on every connection and is not capability-gated.
 	drift := newDriftTracker()
-	if cfg.ConfigDiffs {
-		go func() {
-			tick := time.NewTicker(driftInterval)
-			defer tick.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-tick.C:
-					drift.sync(conn, cfg, caps)
-				}
-			}
-		}()
-	}
-
-	if queue != nil {
-		if caps.has("telemetry") {
-			flushQueue(conn, queue)
-		}
-		go func() {
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-notify:
-					if caps.has("telemetry") {
-						flushQueue(conn, queue)
+	poller := newSystemdPoller(time.Second)
+	tasks := []scheduledTask{
+		{
+			interval:   cfg.Interval,
+			capability: "telemetry",
+			run: func() bool {
+				return flushQueue(conn, queue)
+			},
+		},
+		{
+			interval:   driftInterval,
+			capability: "config_diffs",
+			run: func() bool {
+				return drift.sync(conn, cfg, caps)
+			},
+		},
+		{
+			interval:   systemdInterval,
+			capability: "systemd_status",
+			run: func() bool {
+				var inv collectorResult
+				if cfg.SystemdUnit != "" && systemdUnitName.MatchString(cfg.SystemdUnit) {
+					if ctx.Err() != nil {
+						return false
+					}
+					inv = collectSystemdInventory(ctx, systemdManagerBooted(), poller.command)
+					if ctx.Err() != nil {
+						return false
 					}
 				}
-			}
-		}()
-	} else {
-		sendDirect := func() {
-			if !caps.has("telemetry") {
-				return
-			}
-			if err := conn.send(sample(cfg, sampler)); err != nil {
-				log.Printf("telemetry send failed: %v", err)
-			}
-		}
-		sendDirect()
-		go func() {
-			tick := time.NewTicker(cfg.Interval)
-			defer tick.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-tick.C:
-					sendDirect()
-				}
-			}
-		}()
-	}
-	go func() {
-		tick := time.NewTicker(systemdInterval)
-		defer tick.Stop()
-		for {
-			report := collectSystemd(ctx, cfg.SystemdUnit, querySystemd)
-			if ctx.Err() != nil {
-				return
-			}
-			if caps.has("systemd_status") {
+				report := collectSystemd(cfg.SystemdUnit, inv)
 				if err := conn.send(report); err != nil {
 					log.Printf("systemd status send failed: %v", err)
-					return
+					return false
 				}
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-tick.C:
-			}
-		}
-	}()
-	go func() {
-		tick := time.NewTicker(workloadInterval)
-		defer tick.Stop()
-		for {
-			report := collectWorkloads(ctx, cfg, systemdManagerBooted(), runBoundedCommand, runBoundedCommand)
-			if ctx.Err() != nil {
-				return
-			}
-			if err := conn.send(report); err != nil {
-				log.Printf("workload inventory send failed: %v", err)
-				return
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-tick.C:
-			}
-		}
-	}()
+				return true
+			},
+		},
+		{
+			interval: workloadInterval,
+			run: func() bool {
+				report := collectWorkloads(ctx, cfg, systemdManagerBooted(), runBoundedCommand, poller.command)
+				if ctx.Err() != nil {
+					return false
+				}
+				// Neither collector is opted in. Do not emit status "disabled".
+				if report.Status == "disabled" {
+					return true
+				}
+				if err := conn.send(report); err != nil {
+					log.Printf("workload inventory send failed: %v", err)
+					return false
+				}
+				return true
+			},
+		},
+	}
+	go runScheduler(ctx, cancel, ws, caps, tasks, notify)
 	for {
 		var envelope struct {
 			Type            string   `json:"type"`
@@ -682,12 +743,23 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, sampler 
 		if err := ws.ReadJSON(&envelope); err != nil {
 			return
 		}
+		// Any inbound data frame on this socket confirms writes that already returned
+		// from WriteJSON. Samples stay queued when the read fails instead.
+		confirmQueue()
+		if notify != nil {
+			select {
+			case notify <- struct{}{}:
+			default:
+			}
+		}
 		switch envelope.Type {
 		case "hello_ack":
 			caps.applyAck(helloAck{Type: envelope.Type, ProtocolVersion: envelope.ProtocolVersion, Capabilities: envelope.Capabilities})
 			// Re-sync after negotiation so snapshots are only sent when the Hub actually
 			// negotiated "config_diffs" (no-op when nothing changed since connect).
-			drift.sync(conn, cfg, caps)
+			if !drift.sync(conn, cfg, caps) {
+				return
+			}
 		case "diagnostic_request":
 			if len(envelope.RequestID) > 100 || !caps.has("diagnostics") {
 				continue
@@ -703,46 +775,61 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, sampler 
 		}
 	}
 }
-func sample(cfg config, cpu *cpuSampler) telemetry {
-	rx, tx := networkBytes(cfg.ProcRoot)
-	return telemetry{Type: "telemetry", Timestamp: time.Now().UTC().Format(time.RFC3339), CPUPercent: cpu.percent(), MemoryPercent: memoryPercent(cfg.ProcRoot), DiskPercent: diskPercent(cfg.DiskPath), NetworkRxBytes: rx, NetworkTxBytes: tx, UptimeSeconds: uptime(cfg.ProcRoot), ConfigHashes: configHashes(cfg.ConfigFiles)}
+
+// sample reports one telemetry frame. ok is false when a required probe fails or the
+// CPU sampler has only primed its delta; the caller must not queue that tick. A real
+// zero percent is ok.
+func sample(cfg config, cpu *cpuSampler) (telemetry, bool) {
+	cpuPct, okCPU := cpu.percent()
+	mem, okMem := memoryPercent(cfg.ProcRoot)
+	disk, okDisk := diskPercent(cfg.DiskPath)
+	rx, tx, okNet := networkBytes(cfg.ProcRoot)
+	up, okUp := uptime(cfg.ProcRoot)
+	if !okCPU || !okMem || !okDisk || !okNet || !okUp {
+		return telemetry{}, false
+	}
+	return telemetry{Type: "telemetry", Timestamp: time.Now().UTC().Format(time.RFC3339), CPUPercent: cpuPct, MemoryPercent: mem, DiskPercent: disk, NetworkRxBytes: rx, NetworkTxBytes: tx, UptimeSeconds: up, ConfigHashes: configHashes(cfg.ConfigFiles)}, true
 }
+
+// commandResult runs one diagnostic or unit query through the bounded executor.
+func commandResult(args ...string) (bool, string) {
+	stdout, stderr, err := runBoundedCommand(context.Background(), args...)
+	text := stdout
+	if stderr != "" {
+		if text != "" && !strings.HasSuffix(text, "\n") {
+			text += "\n"
+		}
+		text += stderr
+	}
+	if err != nil {
+		return false, fmt.Sprintf("%v: %s", err, text)
+	}
+	return true, text
+}
+
 func inspect(cfg config, r diagnosticRequest) (bool, string) {
 	if r.Tool == "disk_usage" {
-		return runCommand("df", "-h", cfg.DiskPath)
+		return commandResult("df", "-h", cfg.DiskPath)
 	}
 	if r.Tool == "listening_ports" {
-		return runCommand("ss", "-lnt")
+		return commandResult("ss", "-lnt")
 	}
 	if r.Tool == "docker_status" {
 		if !cfg.Docker {
 			return false, "Docker inspection disabled by agent configuration"
 		}
-		return runCommand("docker", "ps", "--format", "{{.Names}} {{.Status}} {{.Ports}}")
+		return commandResult("docker", "ps", "--format", "{{.Names}} {{.Status}} {{.Ports}}")
 	}
 	if r.Tool == "service_status" || r.Tool == "recent_logs" {
 		if !cfg.AllowedServices[r.Service] {
 			return false, "Service not allowlisted"
 		}
 		if r.Tool == "service_status" {
-			return runCommand("systemctl", "is-active", r.Service)
+			return commandResult("systemctl", "is-active", r.Service)
 		}
-		return runCommand("journalctl", "-u", r.Service, "-n", "50", "--no-pager", "--output", "short-iso")
+		return commandResult("journalctl", "-u", r.Service, "-n", "50", "--no-pager", "--output", "short-iso")
 	}
 	return false, "Unknown diagnostic tool"
-}
-func runCommand(binary string, args ...string) (bool, string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, binary, args...).CombinedOutput()
-	result := string(out)
-	if len(result) > 5500 {
-		result = result[:5500] + "\n[TRUNCATED]"
-	}
-	if err != nil {
-		return false, fmt.Sprintf("%v: %s", err, result)
-	}
-	return true, result
 }
 
 // redactRule pairs a secret pattern with its replacement; ${1} refers to capture group 1
@@ -752,12 +839,14 @@ type redactRule struct {
 	replacement string
 }
 
-// redactRules cover Bearer/Basic/Digest tokens, password/passwd/pwd/api_key/token/secret
-// assignments, *_PASSWORD/*_SECRET/*_KEY/*_TOKEN env/INI keys, AWS AKIA/ASIA keys, GitHub
-// gh[pousr]_/github_pat_ tokens, PEM private key blocks, Slack xox* tokens, sk- API keys,
-// JWTs and URL userinfo credentials (scheme://user:pass@host).
+// redactRules cover Bearer/Basic/Digest/Token/OAuth authorization, Cookie/Set-Cookie
+// headers, password/passwd/pwd/api_key/token/secret assignments, *_PASSWORD/*_SECRET/
+// *_KEY/*_TOKEN env/INI keys, AWS AKIA/ASIA keys, GitHub gh[pousr]_/github_pat_ tokens,
+// PEM private key blocks, Slack xox* tokens, Stripe sk_live_/sk_test_/rk_live_/pk_live_
+// keys, sk- API keys, JWTs and URL userinfo credentials (scheme://user:pass@host).
 var redactRules = []redactRule{
-	{regexp.MustCompile(`(?i)(authorization\s*[:=]\s*(?:bearer|basic|digest|token)\s+)\S+`), "${1}[REDACTED]"},
+	{regexp.MustCompile(`(?i)(authorization\s*[:=]\s*(?:bearer|basic|digest|token|oauth)\s+)\S+`), "${1}[REDACTED]"},
+	{regexp.MustCompile(`(?i)((?:set-)?cookie\s*[:=]\s*)[^\r\n]+`), "${1}[REDACTED_COOKIE]"},
 	{regexp.MustCompile(`(?i)((?:password|passwd|pwd|api[_-]?key|token|secret)\s*[:=]\s*["']?)[^\s,;"']+`), "${1}[REDACTED]"},
 	{regexp.MustCompile(`(?i)\b([A-Za-z0-9_.-]*(?:password|secret|key|token)\s*[:=]\s*["']?)[^\s,;"']+`), "${1}[REDACTED]"},
 	{regexp.MustCompile(`\b((?:AKIA|ASIA)[0-9A-Z]{16})\b`), "[REDACTED_AWS_KEY]"},
@@ -765,6 +854,7 @@ var redactRules = []redactRule{
 	{regexp.MustCompile(`\b(github_pat_[A-Za-z0-9_]{20,})\b`), "[REDACTED_GITHUB_TOKEN]"},
 	{regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`), "[REDACTED_PRIVATE_KEY]"},
 	{regexp.MustCompile(`\b(xox[baprs]-[A-Za-z0-9-]{10,})\b`), "[REDACTED_SLACK_TOKEN]"},
+	{regexp.MustCompile(`\b((?:sk_live|sk_test|rk_live|pk_live)_[A-Za-z0-9]{10,})\b`), "[REDACTED_STRIPE_KEY]"},
 	{regexp.MustCompile(`\b(sk-[A-Za-z0-9_-]{16,})\b`), "[REDACTED]"},
 	{regexp.MustCompile(`\b(eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b`), "[REDACTED_JWT]"},
 	{regexp.MustCompile(`([a-z][a-z0-9+.-]*://)([^\s/:@]+):([^\s@]+)@`), "${1}[REDACTED]:[REDACTED]@"},
@@ -782,32 +872,18 @@ func configHashes(paths []string) map[string]string {
 		if len(hashes) >= 20 {
 			break
 		}
-		if !filepath.IsAbs(p) {
-			continue
-		}
-		fi, err := os.Lstat(p)
-		if err != nil || !fi.Mode().IsRegular() || fi.Size() > 1024*1024 {
-			continue
-		}
-		file, err := os.Open(p)
-		if err != nil {
-			continue
-		}
-		h := sha256.New()
-		_, err = io.Copy(h, io.LimitReader(file, 1024*1024+1))
-		file.Close()
-		if err == nil {
-			hashes[p] = hex.EncodeToString(h.Sum(nil))
+		if sum := configFileHash(p); sum != "" {
+			hashes[p] = sum
 		}
 	}
 	return hashes
 }
-func diskPercent(path string) float64 {
+func diskPercent(path string) (float64, bool) {
 	var s syscall.Statfs_t
 	if syscall.Statfs(path, &s) != nil || s.Blocks == 0 {
-		return 0
+		return 0, false
 	}
-	return clamp(100 * float64(s.Blocks-s.Bavail) / float64(s.Blocks))
+	return clamp(100 * float64(s.Blocks-s.Bavail) / float64(s.Blocks)), true
 }
 func clamp(v float64) float64 {
 	if v < 0 {
@@ -831,89 +907,114 @@ func parseMem(data []byte) map[string]uint64 {
 	}
 	return values
 }
-func memoryPercent(root string) float64 {
+func memoryPercent(root string) (float64, bool) {
 	data, err := os.ReadFile(filepath.Join(root, "meminfo"))
 	if err != nil {
-		return 0
+		return 0, false
 	}
 	m := parseMem(data)
-	if m["MemTotal"] == 0 || m["MemAvailable"] > m["MemTotal"] {
-		return 0
+	total, okTotal := m["MemTotal"]
+	avail, okAvail := m["MemAvailable"]
+	if !okTotal || !okAvail || total == 0 || avail > total {
+		return 0, false
 	}
-	return clamp(100 * float64(m["MemTotal"]-m["MemAvailable"]) / float64(m["MemTotal"]))
+	return clamp(100 * float64(total-avail) / float64(total)), true
 }
-func uptime(root string) uint64 {
+func uptime(root string) (uint64, bool) {
 	raw, err := os.ReadFile(filepath.Join(root, "uptime"))
 	if err != nil {
-		return 0
+		return 0, false
 	}
 	f := strings.Fields(string(raw))
 	if len(f) == 0 {
-		return 0
+		return 0, false
 	}
-	v, _ := strconv.ParseFloat(f[0], 64)
-	return uint64(v)
+	v, err := strconv.ParseFloat(f[0], 64)
+	if err != nil || v < 0 {
+		return 0, false
+	}
+	return uint64(v), true
 }
-func networkBytes(root string) (uint64, uint64) {
+func networkBytes(root string) (uint64, uint64, bool) {
 	data, err := os.ReadFile(filepath.Join(root, "net", "dev"))
 	if err != nil {
-		return 0, 0
+		return 0, 0, false
 	}
 	var rx, tx uint64
+	parsed := false
 	for _, line := range strings.Split(string(data), "\n") {
 		parts := strings.SplitN(line, ":", 2)
-		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "lo" {
+		if len(parts) != 2 {
 			continue
 		}
 		f := strings.Fields(parts[1])
 		if len(f) < 16 {
 			continue
 		}
-		r, _ := strconv.ParseUint(f[0], 10, 64)
-		t, _ := strconv.ParseUint(f[8], 10, 64)
+		r, errR := strconv.ParseUint(f[0], 10, 64)
+		t, errT := strconv.ParseUint(f[8], 10, 64)
+		if errR != nil || errT != nil {
+			return 0, 0, false
+		}
+		parsed = true
+		if strings.TrimSpace(parts[0]) == "lo" {
+			continue
+		}
 		rx += r
 		tx += t
 	}
-	return rx, tx
+	if !parsed {
+		return 0, 0, false
+	}
+	return rx, tx, true
 }
 
 type cpuSampler struct {
 	root                string
 	prevTotal, prevIdle uint64
+	primed              bool
 	mu                  sync.Mutex
 }
 
 func newCPUSampler(root string) *cpuSampler { return &cpuSampler{root: root} }
-func (c *cpuSampler) percent() float64 {
+
+// percent returns the CPU delta since the previous successful read.
+// The first successful read only primes that delta and returns ok=false.
+// A missing file or a parse failure is also ok=false and does not move the baseline.
+func (c *cpuSampler) percent() (float64, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	raw, err := os.ReadFile(filepath.Join(c.root, "stat"))
 	if err != nil {
-		return 0
+		return 0, false
 	}
 	first := strings.SplitN(string(raw), "\n", 2)[0]
 	fields := strings.Fields(first)
 	if len(fields) < 6 || fields[0] != "cpu" {
-		return 0
+		return 0, false
 	}
 	var total, idle uint64
 	for i := 1; i < len(fields) && i <= 8; i++ {
-		n, _ := strconv.ParseUint(fields[i], 10, 64)
+		n, err := strconv.ParseUint(fields[i], 10, 64)
+		if err != nil {
+			return 0, false
+		}
 		total += n
 		if i == 4 || i == 5 {
 			idle += n
 		}
 	}
-	if c.prevTotal == 0 {
+	if !c.primed {
 		c.prevTotal = total
 		c.prevIdle = idle
-		return 0
+		c.primed = true
+		return 0, false
 	}
 	dt, di := total-c.prevTotal, idle-c.prevIdle
 	c.prevTotal = total
 	c.prevIdle = idle
 	if dt == 0 {
-		return 0
+		return 0, true
 	}
-	return clamp(100 * float64(dt-di) / float64(dt))
+	return clamp(100 * float64(dt-di) / float64(dt)), true
 }

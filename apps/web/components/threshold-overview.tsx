@@ -1,9 +1,10 @@
 import { useEffect, useId, useRef, useState, type CSSProperties } from "react";
-import { finitePercent, SYSTEMD_STALE_AFTER_SECONDS, type EndpointMonitor, type Host, type HostList, type HostSystemdStatus } from "@opspilot/contracts";
+import { finitePercent, type EndpointMonitor, type Host, type HostList } from "@opspilot/contracts";
 import { api } from "../lib/api";
-import { endpointBadgeText, endpointBadgeTone, endpointExpiry, endpointOutcome, endpointRows as buildEndpointRows, type EndpointRow } from "../lib/endpoint-status";
-import { hasFreshSample, percent, pressure, resources, type Pressure, type Resource } from "../lib/host-pressure";
-import { HostSystemd, isSystemdReportCurrent, systemdCollection, systemdStates } from "./host-systemd";
+import { ENDPOINT_STALE_AFTER_MS, endpointBadgeText, endpointBadgeTone, endpointCounts, endpointExpiry, endpointRows as buildEndpointRows, type EndpointRow } from "../lib/endpoint-status";
+import { categoryForResource, hasFreshSample, nearLimitHeadroom, percent, pressure, resourcePressure, resources, type Pressure, type Resource } from "../lib/host-pressure";
+import { EndpointMonitorRow, EndpointProbeDetails } from "./endpoint-monitors";
+import { HostSystemd, systemdCollection, systemdReportCurrent, systemdStates } from "./host-systemd";
 import { AsciiCardReveal, AsciiCardSkeleton, AsciiLoading } from "./ascii-card-reveal";
 import { Badge, Button, ButtonLink } from "./ui";
 
@@ -31,12 +32,6 @@ type InvestigationRead =
   | { state: "loading" | "unavailable" }
   | { state: "loaded"; investigation: InvestigationSummary | null };
 
-const categoryByResource: Record<Resource, string> = {
-  cpu_percent: "cpu",
-  memory_percent: "memory",
-  disk_percent: "disk",
-};
-
 type Props = {
   fleet: HostList | null;
   fleetError: string;
@@ -51,8 +46,6 @@ type Props = {
   onInspectHost: (id: string, resource?: Resource) => void;
   refreshKey?: number;
 };
-
-type HostServiceEntry = { status: HostSystemdStatus | null; failed: boolean };
 
 type Risk = { host: Host; reading: Pressure };
 
@@ -119,23 +112,15 @@ function RiskBadge({ reading }: { reading: Pressure }) {
   return <Badge tone="warning" data-ascii="fade">Near limit</Badge>;
 }
 
-function RiskCard({ risk, serviceInfo, now, selected, inspectorId, onSelect }: {
+function RiskCard({ risk, refreshKey, now, selected, inspectorId, onSelect }: {
   risk: Risk;
-  serviceInfo?: HostServiceEntry;
+  refreshKey: number;
   now: number;
   selected: boolean;
   inspectorId: string;
   onSelect: () => void;
 }) {
   const { host, reading } = risk;
-  const status = serviceInfo?.status;
-  const service = status?.service;
-  const failed = Boolean(serviceInfo?.failed);
-  const expired = Boolean(
-    status?.report?.current &&
-    now - Date.parse(status.checked_at) >= SYSTEMD_STALE_AFTER_SECONDS * 1000 + Date.parse(status.report.observed_at) - Date.parse(status.checked_at),
-  );
-  const fresh = service?.freshness === "fresh" && isSystemdReportCurrent(status, expired, failed);
 
   return (
     <AsciiCardReveal as="li" className="overview-risk-item" lazy={true} {...cardReveal}>
@@ -152,29 +137,38 @@ function RiskCard({ risk, serviceInfo, now, selected, inspectorId, onSelect }: {
           <PressureReading reading={reading} />
         </div>
         {/* Async service arrival decodes in its own reveal so it never resizes the card reveal above. */}
-        {!serviceInfo ? (
-          <div className="overview-risk-services">
-            <AsciiLoading className="overview-service-skeleton" label="Service · Loading…" lines={1} widths={["72%"]} seed={11} />
-          </div>
-        ) : (
-          <AsciiCardReveal className="overview-risk-services" revealOnMount={true} {...cardReveal}>
-            {failed && !service ? (
-              <span className="overview-meta">Service · Unavailable</span>
-            ) : service ? (
-              <div className="overview-risk-service">
-                <span className="overview-meta">Service</span>
-                <strong>{service.name}</strong>
-                <Badge tone={fresh ? systemdStates[service.state].tone : "neutral"} dot data-ascii="fade">
-                  {systemdStates[service.state].label}{fresh ? "" : " · Stale"}
-                </Badge>
-              </div>
-            ) : status?.report && status.report.status !== "observed" ? (
-              <span className="overview-meta">{systemdCollection[status.report.status]}</span>
-            ) : (
-              <span className="overview-meta">Service · Not reported</span>
-            )}
-          </AsciiCardReveal>
-        )}
+        <HostSystemd hostId={host.id} refreshKey={refreshKey}>
+          {({ result, failed, loading }) => {
+            const service = result?.service;
+            const fresh = service?.freshness === "fresh" && systemdReportCurrent(result, now, failed);
+            if (loading) {
+              return (
+                <div className="overview-risk-services">
+                  <AsciiLoading className="overview-service-skeleton" label="Service · Loading…" lines={1} widths={["72%"]} seed={11} />
+                </div>
+              );
+            }
+            return (
+              <AsciiCardReveal className="overview-risk-services" revealOnMount={true} {...cardReveal}>
+                {failed && !service ? (
+                  <span className="overview-meta">Service · Unavailable</span>
+                ) : service ? (
+                  <div className="overview-risk-service">
+                    <span className="overview-meta">Service</span>
+                    <strong>{service.name}</strong>
+                    <Badge tone={fresh ? systemdStates[service.state].tone : "neutral"} dot data-ascii="fade">
+                      {systemdStates[service.state].label}{fresh ? "" : " · Stale"}
+                    </Badge>
+                  </div>
+                ) : result?.report && result.report.status !== "observed" ? (
+                  <span className="overview-meta">{systemdCollection[result.report.status]}</span>
+                ) : (
+                  <span className="overview-meta">Service · Not reported</span>
+                )}
+              </AsciiCardReveal>
+            );
+          }}
+        </HostSystemd>
       </div>
     </AsciiCardReveal>
   );
@@ -336,11 +330,12 @@ function SummaryReading({ label, value, state, loading }: { label: string; value
   );
 }
 
-function InventoryRow({ host, fresh, cached, thresholds, onInspectHost }: {
+function InventoryRow({ host, fresh, cached, fleet, now, onInspectHost }: {
   host: Host;
   fresh: boolean;
   cached: boolean;
-  thresholds: HostList["thresholds"] | undefined;
+  fleet: HostList | null;
+  now: number;
   onInspectHost: Props["onInspectHost"];
 }) {
   const statusTone = cached ? "warning" : host.status === "online" ? (fresh ? "success" : "warning") : "danger";
@@ -373,9 +368,9 @@ function InventoryRow({ host, fresh, cached, thresholds, onInspectHost }: {
         <dl className="overview-inventory-metrics" aria-label="Current readings and configured thresholds">
           {resources.map(({ key, label }) => {
             const value = fresh && finitePercent(host[key]) ? host[key] : null;
-            const limit = thresholds?.[key] ?? null;
-            const headroom = value !== null && limit !== null ? limit - value : null;
-            const pressureState = headroom === null ? undefined : headroom <= 0 ? "exceeded" : headroom <= 5 ? "near" : undefined;
+            const limit = fleet?.thresholds?.[key] ?? null;
+            const reading = !cached && fleet ? resourcePressure(host, fleet, now, key) : null;
+            const pressureState = reading && reading.state !== "within" ? reading.state : undefined;
             return (
               <div key={key} className="overview-inventory-metric" data-pressure={pressureState}>
                 <dt className="overview-inventory-metric-label">{label}</dt>
@@ -407,14 +402,6 @@ function InventoryRow({ host, fresh, cached, thresholds, onInspectHost }: {
   );
 }
 
-function EndpointBadge({ endpoint, status }: EndpointRow) {
-  return (
-    <Badge tone={endpointBadgeTone(status)} dot data-ascii="fade">
-      {endpointBadgeText(endpoint, status)}
-    </Badge>
-  );
-}
-
 function EndpointInspector({ row, checkingEndpointId, onCheckEndpoint }: Pick<Props, "checkingEndpointId" | "onCheckEndpoint"> & { row: EndpointRow }) {
   const { endpoint, status } = row;
   return (
@@ -423,16 +410,11 @@ function EndpointInspector({ row, checkingEndpointId, onCheckEndpoint }: Pick<Pr
         <div className="overview-inspector-head">
           <OverviewIcon name="globe" />
           <h3 className="overview-endpoint-name">{endpoint.name}</h3>
-          <EndpointBadge {...row} />
+          <Badge tone={endpointBadgeTone(status)} dot data-ascii="fade">{endpointBadgeText(endpoint, status)}</Badge>
         </div>
         <div className="overview-inspector-body">
           <dl className="overview-evidence">
-            <div className="overview-endpoint-target"><dt>Target URL</dt><dd>{endpoint.target_url}</dd></div>
-            {endpoint.service_name && <div><dt>Service</dt><dd>{endpoint.service_name}</dd></div>}
-            <div><dt>Probe location</dt><dd>{endpoint.probe_location}</dd></div>
-            <div><dt>Expected response</dt><dd>HTTP {endpoint.expected_status}</dd></div>
-            <div><dt>Last checked</dt><dd><SampleTime value={endpoint.last_checked_at} /></dd></div>
-            {status === "stale" && <div><dt>Last result</dt><dd>{endpointOutcome(endpoint)}</dd></div>}
+            <EndpointProbeDetails row={row} variant="overview" />
           </dl>
           <Button size="sm" data-ascii="fade" loading={checkingEndpointId === endpoint.id} onClick={() => onCheckEndpoint(endpoint.id)}>
             Check now
@@ -449,9 +431,9 @@ function EndpointReachability({ rows, servicesError, checkingEndpointId, onCheck
   inspectorId: string;
   onSelect: (id: string) => void;
 }) {
-  const counts = { up: 0, down: 0, pending: 0, stale: 0 };
-  for (const { status } of rows ?? []) counts[status]++;
+  const counts = endpointCounts(rows ?? []);
   const loading = !rows && !servicesError;
+  const staleSeconds = ENDPOINT_STALE_AFTER_MS / 1000;
 
   const content = (
     <section className="overview-endpoint-scope" data-ascii={loading ? undefined : "surface"} aria-labelledby="overview-endpoint-heading">
@@ -470,34 +452,21 @@ function EndpointReachability({ rows, servicesError, checkingEndpointId, onCheck
           <p role="status">{counts.up} up · {counts.down} down · {counts.pending} pending · {counts.stale} stale</p>
           <ul className="overview-endpoint-list" role="list">
             {rows.map((row) => (
-              <li key={row.endpoint.id} className="overview-endpoint-item" data-selected={selectedId === row.endpoint.id}>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="overview-endpoint-select"
-                  data-ascii="fade"
-                  aria-controls={inspectorId}
-                  aria-pressed={selectedId === row.endpoint.id}
-                  onClick={() => onSelect(row.endpoint.id)}
-                >
-                  <span className="overview-endpoint-name">{row.endpoint.name}</span>
-                  <EndpointBadge {...row} />
-                </Button>
-                <Button
-                  size="sm"
-                  data-ascii="fade"
-                  aria-label={`Check now: ${row.endpoint.name}`}
-                  loading={checkingEndpointId === row.endpoint.id}
-                  onClick={() => onCheckEndpoint(row.endpoint.id)}
-                >
-                  Check now
-                </Button>
-              </li>
+              <EndpointMonitorRow
+                key={row.endpoint.id}
+                row={row}
+                selected={selectedId === row.endpoint.id}
+                inspectorId={inspectorId}
+                checking={checkingEndpointId === row.endpoint.id}
+                onSelect={() => onSelect(row.endpoint.id)}
+                onCheck={() => onCheckEndpoint(row.endpoint.id)}
+                ascii
+              />
             ))}
           </ul>
         </>
       )}
-      <p>Probed independently of host metrics. A result becomes stale 60 seconds after its last check.</p>
+      <p>Probed independently of host metrics. A result becomes stale {staleSeconds} seconds after its last check.</p>
     </section>
   );
 
@@ -524,7 +493,6 @@ export function ThresholdOverview({
 }: Props) {
   const [clock, setClock] = useState(Date.now);
   const [selection, setSelection] = useState<DetailSelection | null>(null);
-  const [hostServices, setHostServices] = useState<Record<string, HostServiceEntry>>({});
   const [offlineOnly, setOfflineOnly] = useState(false);
   const inspectorId = useId();
   const inspector = useRef<HTMLElement>(null);
@@ -574,41 +542,6 @@ export function ThresholdOverview({
     return () => window.clearTimeout(timer);
   }, [nextExpiry]);
   risks.sort((a, b) => a.reading.headroom - b.reading.headroom || a.host.hostname.localeCompare(b.host.hostname));
-  const riskHostKeys = risks.map(r => r.host.id).join(",");
-
-  useEffect(() => {
-    const ids = riskHostKeys ? riskHostKeys.split(",") : [];
-    if (!ids.length) return;
-    let active = true;
-
-    async function load() {
-      const entries = await Promise.all(
-        ids.map(async (id): Promise<[string, HostServiceEntry]> => {
-          try {
-            const status: HostSystemdStatus = await api(`/hosts/${id}/services`);
-            return [id, { status, failed: false }];
-          } catch {
-            return [id, { status: null, failed: true }];
-          }
-        }),
-      );
-      if (!active) return;
-      setHostServices(prev => {
-        const next = { ...prev };
-        for (const [id, entry] of entries) {
-          next[id] = entry.failed && prev[id]?.status ? { status: prev[id].status, failed: true } : entry;
-        }
-        return next;
-      });
-    }
-
-    void load();
-    const poll = setInterval(() => void load(), 10_000);
-    return () => {
-      active = false;
-      clearInterval(poll);
-    };
-  }, [riskHostKeys, refreshKey]);
 
   const selectedEndpointId = selection?.kind === "endpoint" ? selection.id : undefined;
   const selectedEndpoint = endpointRows?.find(({ endpoint }) => endpoint.id === selectedEndpointId);
@@ -616,7 +549,7 @@ export function ThresholdOverview({
     ? risks.find(({ host }) => host.id === selection?.id) ?? risks[0]
     : undefined;
   const matchingIncidents = selectedRisk ? incidents.filter(i =>
-    i.agent_id === selectedRisk.host.id && i.category === categoryByResource[selectedRisk.reading.key],
+    i.agent_id === selectedRisk.host.id && i.category === categoryForResource(selectedRisk.reading.key),
   ) : [];
   const selectedIncident = matchingIncidents.find(i => i.status === "open") ?? matchingIncidents[0] ?? null;
   const visibleDevices = offlineOnly ? devices?.filter(({ host }) => host.status === "offline") : devices;
@@ -717,7 +650,7 @@ export function ThresholdOverview({
                   <RiskCard
                     key={risk.host.id}
                     risk={risk}
-                    serviceInfo={hostServices[risk.host.id]}
+                    refreshKey={refreshKey}
                     now={now}
                     selected={selectedRisk?.host.id === risk.host.id}
                     inspectorId={inspectorId}
@@ -744,7 +677,7 @@ export function ThresholdOverview({
                 ))}
               </div>
             ) : <p className="overview-empty">{emptyWatchlist}</p>}
-            <p className="overview-rule">Devices are ranked by smallest limit margin. Near limit means no more than 5 percentage points below the configured limit. Readings at or above it count toward the exceeded total.</p>
+            <p className="overview-rule">Devices are ranked by smallest limit margin. Near limit means no more than {nearLimitHeadroom} percentage points below the configured limit. Readings at or above it count toward the exceeded total.</p>
           </section>
           <EndpointReachability
             rows={endpointRows}
@@ -822,7 +755,8 @@ export function ThresholdOverview({
                   host={host}
                   fresh={fresh}
                   cached={cached}
-                  thresholds={thresholds}
+                  fleet={fleet}
+                  now={now}
                   onInspectHost={onInspectHost}
                 />
               ))}

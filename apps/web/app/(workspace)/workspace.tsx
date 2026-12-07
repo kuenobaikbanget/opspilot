@@ -2,7 +2,8 @@
 
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { usePathname, useRouter } from "next/navigation";
-import type { EndpointMonitor, HostList, ServicesPayload } from "@opspilot/contracts";
+import type { EndpointMonitor, ServicesPayload } from "@opspilot/contracts";
+import type { HostListPage } from "@opspilot/contracts/host-lifecycle";
 import { WorkspaceShell } from "../../components/workspace-shell";
 import { api, ApiError } from "../../lib/api";
 import type { Resource } from "../../lib/host-pressure";
@@ -12,7 +13,7 @@ export type Incident = { id: string; title: string; category: string; status: st
 export type WorkspaceSelection = { href: "/hosts"; id: string; resource?: Resource } | { href: "/incidents"; id: string };
 
 type WorkspaceReads = {
-  fleet: HostList | null;
+  fleet: HostListPage | null;
   fleetError: string;
   incidents: Incident[];
   incidentsError: string;
@@ -28,7 +29,7 @@ type WorkspaceReads = {
 };
 
 function useWorkspaceData(): WorkspaceReads {
-  const [fleet, setFleet] = useState<HostList | null>(null);
+  const [fleet, setFleet] = useState<HostListPage | null>(null);
   const [fleetError, setFleetError] = useState("");
   const [incidents, setIncidents] = useState<Incident[]>([]);
   const [incidentsError, setIncidentsError] = useState("");
@@ -86,7 +87,7 @@ function useWorkspaceData(): WorkspaceReads {
       if (pending) return;
       pending = true;
       try {
-        const next: HostList = await api("/hosts", "GET", undefined, signal);
+        const next: HostListPage = await api("/hosts", "GET", undefined, signal);
         if (signal.aborted) return;
         setFleet(next);
         setFleetError("");
@@ -122,7 +123,7 @@ type WorkspaceData = WorkspaceReads & {
   dismissSignOutError: () => void;
 };
 const WorkspaceContext = createContext<WorkspaceData | null>(null);
-const noHosts: HostList["hosts"] = [];
+const noHosts: HostListPage["hosts"] = [];
 
 export function useWorkspace() {
   const workspace = useContext(WorkspaceContext);

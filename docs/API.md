@@ -186,7 +186,7 @@ The frame carries exactly the 9 base keys, plus `sampledAt` only as an optional 
 Both sides run WebSocket ping/pong heartbeats so a silently partitioned TCP connection is detected instead of hanging forever:
 
 - The agent sets a 60 s read deadline, extends it whenever a ping or pong arrives (`SetPingHandler`/`SetPongHandler`), and sends a ping every 25 s. If no frame arrives within the deadline the read fails and the agent reconnects.
-- The Hub tracks per-socket liveness (`lastSeenMs`, refreshed by every inbound message) and runs an unref'd 30 s heartbeat sweep: sockets idle for at least one interval are pinged, and sockets silent for more than 90 s are closed with close code `4004` (`WS_CLOSE_LIVENESS_TIMEOUT`) so `agents.status`/`agentOnline()` do not stay falsely `online` after a silent drop.
+- The Hub tracks per-socket liveness (`lastSeenMs`, refreshed by every inbound message) and runs an unref'd 30 s heartbeat sweep: sockets idle for at least one interval are pinged, and sockets silent for more than 90 s are closed with close code `4004` (`WS_CLOSE_LIVENESS_TIMEOUT`) so `agentOnline()` does not stay falsely online after a silent drop. Liveness is the hub's connection map; `agents.status` is not written.
 - On disconnect the agent reconnects with bounded exponential backoff plus jitter: 2 s → 4 s → 8 s → 16 s → 32 s → 60 s cap, reset to 2 s after a successful handshake. If the Hub denies the upgrade with HTTP `401` (revoked or rotated credential), the agent logs that the credential was rejected and waits at least 60 s before retrying.
 - The agent shuts down gracefully on SIGINT/SIGTERM: the sampler, ping and connection loops stop, the WebSocket is closed cleanly and no reconnect is attempted.
 

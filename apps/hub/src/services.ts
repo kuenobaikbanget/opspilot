@@ -11,11 +11,8 @@ import {
   type EndpointRunsPayload,
   type ServicesPayload,
 } from "@opspilot/contracts";
-import { agentSession } from "./agents";
 import { audit, db } from "./db";
 import { aiOrigin, apiError, j, jsonBody, urlUUID } from "./http";
-import { readSystemdStatus } from "./systemd";
-import { readHostWorkloads, readWorkloadList } from "./workloads";
 
 type EndpointMonitorRow = Omit<EndpointMonitor, "last_checked_at" | "run_counts"> & {
   last_checked_at: Date | null;
@@ -111,32 +108,12 @@ async function agentExists(agentId: string): Promise<boolean> {
   return host.length > 0;
 }
 
-/** Serves bounded service inventory and endpoint monitor routes behind the admin auth guard. */
+/** Endpoint monitor routes. Host service and workload reads live on systemd.ts and workloads.ts. */
 export async function serviceRoutes(
   req: Request,
   path: string,
   method: string,
 ): Promise<Response | null> {
-  const hostMatch = path.match(/^\/api\/hosts\/([^/]+)\/services$/);
-  if (hostMatch && method === "GET") {
-    const id = hostMatch[1];
-    if (!urlUUID(id)) return apiError("Invalid host id", "invalid_request");
-    const status = await readSystemdStatus(id, agentSession);
-    return status ? j(status) : apiError("Host not found", "not_found", 404);
-  }
-
-  const workloadMatch = path.match(/^\/api\/hosts\/([^/]+)\/workloads$/);
-  if (workloadMatch && method === "GET") {
-    const id = workloadMatch[1];
-    if (!urlUUID(id)) return apiError("Invalid host id", "invalid_request");
-    const workloads = await readHostWorkloads(id, agentSession);
-    return workloads ? j(workloads) : apiError("Host not found", "not_found", 404);
-  }
-
-  if (path === "/api/workloads" && method === "GET") {
-    return j(await readWorkloadList(agentSession));
-  }
-
   if (path === "/api/services" && method === "GET") {
     const endpoints = await db<EndpointMonitorRow[]>`${db.unsafe(ENDPOINT_SELECT)} ORDER BY m.created_at DESC,m.id LIMIT 100`;
     const payload: ServicesPayload = { endpoints: endpoints.map(endpointDto) };

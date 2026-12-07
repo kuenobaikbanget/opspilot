@@ -39,43 +39,58 @@ if (!masterKey) {
   console.error("AI provider encryption is unavailable; AI jobs are paused. Configure AI_PROVIDER_ENCRYPTION_KEY.");
 }
 
-// Graceful shutdown: on SIGINT/SIGTERM finish the current tick cleanly, close the DB
+// Graceful shutdown: on SIGINT/SIGTERM finish the current ticks cleanly, close the DB
 // pool and exit 0 instead of being killed mid-write.
 let shuttingDown = false;
-let wake: (() => void) | null = null;
-const sleepUntilNextTick = () =>
-  Promise.race([
-    Bun.sleep(interval),
-    new Promise<void>((resolve) => {
-      wake = resolve;
-    }),
-  ]);
+const waiters = new Set<() => void>();
+const sleepUntilNextTick = () => {
+  let resolveWait: (() => void) | undefined;
+  const waiting = new Promise<void>((resolve) => {
+    resolveWait = resolve;
+    waiters.add(resolve);
+  });
+  return Promise.race([Bun.sleep(interval), waiting]).finally(() => {
+    if (resolveWait) waiters.delete(resolveWait);
+  });
+};
 const requestShutdown = (signal: string) => {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`Worker received ${signal}; finishing current tick and shutting down`);
-  wake?.();
+  for (const resolve of waiters) resolve();
+  waiters.clear();
 };
 process.on("SIGINT", () => requestShutdown("SIGINT"));
 process.on("SIGTERM", () => requestShutdown("SIGTERM"));
 
-// Never overlap polls in one worker; DB SKIP LOCKED protects multiple workers.
-while (!shuttingDown) {
-  try {
+// Investigations, provider tests, and embeddings stay in one series so two writers
+// do not update the same row. Endpoint probes and retention run on their own ticks
+// so they do not sit behind a provider call. SKIP LOCKED still separates workers.
+const tick = async (label: string, work: () => Promise<unknown>) => {
+  while (!shuttingDown) {
+    try {
+      await work();
+    } catch {
+      console.error(label);
+    }
+    if (shuttingDown) break;
+    await sleepUntilNextTick();
+  }
+};
+await Promise.all([
+  tick("Worker poll failed", async () => {
     await runOneInvestigation(db, masterKey, undefined, reliability);
     await runOneProviderTest(db, masterKey);
-    await runDueEndpointChecks(db);
-    await runMetricRetention(db);
-    await runOperationalRetention(db);
     // Opt-in embedding indexer: no-op unless OPSPILOT_MEMORY_EMBEDDINGS_ENABLED=true,
     // a master key exists and an embedding-capable provider is configured.
     await indexPendingMemoryEmbeddings(db, masterKey);
-  } catch {
-    console.error("Worker poll failed");
-  }
-  if (shuttingDown) break;
-  await sleepUntilNextTick();
-}
+  }),
+  tick("Endpoint probe tick failed", () => runDueEndpointChecks(db)),
+  tick("Retention tick failed", async () => {
+    await runMetricRetention(db);
+    await runOperationalRetention(db);
+  }),
+]);
 await db.close();
 console.log("Worker stopped cleanly");
 process.exit(0);

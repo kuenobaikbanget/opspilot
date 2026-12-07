@@ -1,9 +1,7 @@
 package agent
 
 import (
-	"context"
 	"io"
-	"os"
 	"strings"
 	"testing"
 )
@@ -14,6 +12,8 @@ func TestSystemdState(t *testing.T) {
 		{"stopped", "ActiveState=inactive\nLoadState=loaded\n", "stopped"},
 		{"failed", "LoadState=loaded\nActiveState=failed\n", "failed"},
 		{"transition", "LoadState=loaded\nActiveState=activating\n", "unknown"},
+		{"deactivating", "LoadState=loaded\nActiveState=deactivating\n", "unknown"},
+		{"maintenance", "LoadState=loaded\nActiveState=maintenance\n", "unknown"},
 		{"missing", "LoadState=not-found\nActiveState=inactive\n", ""},
 		{"masked", "LoadState=masked\nActiveState=inactive\n", ""},
 		{"truncated", "ActiveState=inactive\n", ""},
@@ -32,10 +32,7 @@ func TestSystemdState(t *testing.T) {
 func TestSystemdCollectorSkipsDisabledAndInvalidConfiguration(t *testing.T) {
 	for _, unit := range []string{"", "--all.service", "*.service", "nginx", "a.service,b.service", "a.service\n", "/tmp/a.service", strings.Repeat("a", 73) + ".service"} {
 		t.Run(unit, func(t *testing.T) {
-			r := collectSystemd(context.Background(), unit, func(context.Context, string) (string, error) {
-				t.Fatal("query invoked for disabled or invalid unit")
-				return "", nil
-			})
+			r := collectSystemd(unit, collectorResult{ok: true, entries: []workloadEntry{{Name: "other.service", Runtime: "systemd", State: "running"}}})
 			want := "unavailable"
 			if unit == "" {
 				want = "disabled"
@@ -48,26 +45,41 @@ func TestSystemdCollectorSkipsDisabledAndInvalidConfiguration(t *testing.T) {
 }
 
 func TestSystemdCollectorErrorsAreNotStates(t *testing.T) {
-	for want, queryError := range map[string]error{
-		"unsupported": errSystemdUnsupported,
-		"unavailable": os.ErrPermission,
+	unit := "opspilot-fixture@one.service"
+	for _, tc := range []struct {
+		want string
+		inv  collectorResult
+	}{
+		{"unsupported", collectorResult{unsupported: true, reason: "systemd_manager_missing"}},
+		{"unavailable", collectorResult{reason: "command_failed"}},
 	} {
-		t.Run(want, func(t *testing.T) {
-			r := collectSystemd(context.Background(), "opspilot-fixture@one.service", func(_ context.Context, unit string) (string, error) {
-				if unit != "opspilot-fixture@one.service" {
-					t.Fatalf("queried unexpected unit: %s", unit)
-				}
-				return "stopped", queryError
-			})
-			if r.Status != want || r.State != "" || r.Unit != "opspilot-fixture@one.service" {
-				t.Fatalf("got %+v; want status %s without a measurement", r, want)
+		t.Run(tc.want, func(t *testing.T) {
+			r := collectSystemd(unit, tc.inv)
+			if r.Status != tc.want || r.State != "" || r.Unit != unit {
+				t.Fatalf("got %+v; want status %s without a measurement", r, tc.want)
 			}
 		})
 	}
 }
 
-func TestSystemdOutputLimit(t *testing.T) {
-	var out systemdOutput
+func TestSystemdStatusUsesInventoryRow(t *testing.T) {
+	unit := "nginx.service"
+	r := collectSystemd(unit, collectorResult{ok: true, entries: []workloadEntry{
+		{Name: "other.service", Runtime: "systemd", State: "stopped"},
+		{Name: unit, Runtime: "systemd", State: "running"},
+	}})
+	if r.Type != "systemd_status" || r.Status != "observed" || r.Unit != unit || r.State != "running" {
+		t.Fatalf("opted-in unit must be that inventory row: %+v", r)
+	}
+	missing := collectSystemd(unit, collectorResult{ok: true})
+	if missing.Status != "unavailable" || missing.State != "" || missing.Unit != unit {
+		t.Fatalf("unit absent from inventory is unavailable: %+v", missing)
+	}
+}
+
+func TestBoundedOutputLimit(t *testing.T) {
+	var out boundedOutput
+	out.cap = 1024
 	if _, err := io.Copy(&out, strings.NewReader(strings.Repeat("x", 1024))); err != nil {
 		t.Fatal(err)
 	}

@@ -38,7 +38,10 @@ func TestFlushQueuePreservesSampledAt(t *testing.T) {
 	conn := &safeConn{ws: dial(t, recorder.server)}
 	beforeFlush := time.Now().UTC().Add(-2 * time.Second)
 	if !flushQueue(conn, queue) {
-		t.Fatal("flush did not drain the queue")
+		t.Fatal("flush did not write the queue")
+	}
+	if err := queue.confirmInflight(0); err != nil {
+		t.Fatal(err)
 	}
 
 	readFrame := func() telemetry {
@@ -184,7 +187,7 @@ func TestRunConnectionPingPongAndGracefulShutdown(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runConnection(ctx, ws, cfg, newCPUSampler(dir), nil, nil)
+		runConnection(ctx, ws, cfg, nil, nil)
 	}()
 
 	// Let the connection run well past pongWait (150ms): only possible if inbound pings
