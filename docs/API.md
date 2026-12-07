@@ -262,7 +262,13 @@ The Hub re-runs `redact()` on all received content before storing or diffing (ag
 {"type":"diagnostic_request","requestId":"uuid","tool":"service_status","service":"nginx"}
 ```
 
-Allowed tools: `service_status`, `recent_logs` (both require allowlisted `service`), `listening_ports`, `disk_usage`, `docker_status` (disabled unless explicitly enabled at agent).
+Allowed tools: `service_status`, `recent_logs` (both require allowlisted `service`), `listening_ports`, `disk_usage`, `docker_status` (disabled unless explicitly enabled at agent). The request body is `tool` plus `service` for the two service tools. Extra JSON fields (`path`, `since`, `lines`, or anything else) are ignored. The agent chooses a fixed argument vector; the Hub cannot supply a path, time window, line count, or other argument.
+
+- `disk_usage` runs `df -P` with no path, so every mount is included. The agent disk path is not an argument.
+- `listening_ports` runs `ss -lntp`. If that command fails, the agent runs `ss -lnt` and prefixes the content with `Process owners unavailable.` Failure of both commands is a failed result.
+- `recent_logs` runs `journalctl -u <allowlisted service> --since -15min -n 50 --no-pager --output short-iso`. The service name is the only variable, and only when it is on the agent allowlist.
+- `service_status` runs `systemctl is-active <allowlisted service>`.
+- `docker_status` runs `docker ps --format '{{.Names}} {{.Status}} {{.Ports}}'` only when the agent flag is enabled.
 
 ### Agent → Hub diagnostic result
 

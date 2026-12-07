@@ -112,10 +112,10 @@ Address policy references: [IANA IPv4](https://www.iana.org/assignments/iana-ipv
 
 Tools are fixed in source code:
 
-1. `disk_usage` → `df -h` on agent-configured path.
-2. `listening_ports` → `ss -lnt` (can expose internal service metadata).
+1. `disk_usage` → `df -P` with no path, so every mount is included. The agent-configured disk path is not an argument, and the Hub cannot supply one.
+2. `listening_ports` → `ss -lntp` (process owners; can expose internal service metadata). If that command fails, `ss -lnt` runs and the content is prefixed with `Process owners unavailable.` Both commands failing stays a failure.
 3. `service_status` → `systemctl is-active <allowlisted service>`.
-4. `recent_logs` → `journalctl -u <allowlisted service> -n 50`.
+4. `recent_logs` → `journalctl -u <allowlisted service> --since -15min -n 50 --no-pager --output short-iso`. The 15-minute window and 50-line cap are fixed. A Hub `since`, `path`, or `lines` field is ignored.
 5. `docker_status` → `docker ps`, **agent flag required**, no docker socket mount in default Compose.
 
 No arbitrary URL fetch, filesystem read, or shell script tool is permitted. Add filesystem restrictions before broad deployment.

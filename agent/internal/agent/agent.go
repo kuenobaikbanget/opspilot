@@ -817,10 +817,10 @@ func commandResult(args ...string) (bool, string) {
 
 func inspect(cfg config, r diagnosticRequest) (bool, string) {
 	if r.Tool == "disk_usage" {
-		return commandResult("df", "-h", cfg.DiskPath)
+		return commandResult("df", "-P")
 	}
 	if r.Tool == "listening_ports" {
-		return commandResult("ss", "-lnt")
+		return listeningPorts()
 	}
 	if r.Tool == "docker_status" {
 		if !cfg.Docker {
@@ -835,9 +835,23 @@ func inspect(cfg config, r diagnosticRequest) (bool, string) {
 		if r.Tool == "service_status" {
 			return commandResult("systemctl", "is-active", r.Service)
 		}
-		return commandResult("journalctl", "-u", r.Service, "-n", "50", "--no-pager", "--output", "short-iso")
+		return commandResult("journalctl", "-u", r.Service, "--since", "-15min", "-n", "50", "--no-pager", "--output", "short-iso")
 	}
 	return false, "Unknown diagnostic tool"
+}
+
+// listeningPorts prefers ss -lntp so the owning process is visible. When that
+// command fails, ss -lnt still runs and the content says process owners are
+// unavailable. Both commands failing stays a failure.
+func listeningPorts() (bool, string) {
+	if ok, out := commandResult("ss", "-lntp"); ok {
+		return true, out
+	}
+	ok, out := commandResult("ss", "-lnt")
+	if !ok {
+		return false, out
+	}
+	return true, "Process owners unavailable.\n" + out
 }
 
 // redactRule pairs a secret pattern with its replacement; ${1} refers to capture group 1
