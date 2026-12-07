@@ -308,3 +308,22 @@ test("resource history auto-follows newly arriving samples after selecting the l
   expect(latestSelected).toContain("55%");
   expect(afterNewSample).toContain("88%");
 });
+
+test("HostSignals marks cached signals stale on refresh failure and recovers on retry", async () => {
+  const { initialSignals, afterFailure, recovered } = await scenario("host-signals-refresh-failure");
+  expect(initialSignals).toContain("Live measured signal.");
+  expect(initialSignals).not.toContain("Host signals are unavailable.");
+  expect(afterFailure).toContain("Host signals are unavailable.");
+  expect(afterFailure).toContain("Stale measured signal. Not live.");
+  expect(afterFailure).not.toContain("Live measured signal.");
+  expect(recovered).toContain("Live measured signal.");
+  expect(recovered).not.toContain("Host signals are unavailable.");
+});
+
+test("HostSignals transitions from live to stale when its client-side stale timer fires", async () => {
+  const { initialSignals, afterTimer } = await scenario("host-signals-stale-timer");
+  expect(initialSignals).toContain("Live measured signal.");
+  expect(initialSignals).not.toContain("Stale measured signal. Not live.");
+  expect(afterTimer).toContain("Stale measured signal. Not live.");
+  expect(afterTimer).not.toContain("Live measured signal.");
+});

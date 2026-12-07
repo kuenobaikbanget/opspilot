@@ -1,7 +1,15 @@
 import { expect, test } from "bun:test";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { AGENT_CAPABILITIES, negotiateCapabilities, parseAgentHello, parseHostSignals } from "../packages/contracts/src/index";
+import {
+  AGENT_CAPABILITIES,
+  HOST_SIGNALS_STALE_AFTER_SECONDS,
+  negotiateCapabilities,
+  parseAgentHello,
+  parseHostSignals,
+  type HostSignalsSnapshot,
+} from "../packages/contracts/src/index";
+import { hostSignalsCurrent, hostSignalsObservedCurrent } from "../apps/web/components/host-signals";
 
 const root = new URL("../", import.meta.url).pathname;
 const now = Date.parse("2026-12-07T12:00:00.000Z");
@@ -62,6 +70,37 @@ test("parseHostSignals drops extra keys, a zero usedPercent, and a zero rate on 
   expect(parseHostSignals({ ...ok, status: "observed" }, now)).toBeNull();
   expect(parseHostSignals({ ...ok, observedAt: "2026-12-07T12:00:00Z" }, now)).toBeNull();
   expect(parseHostSignals({ type: "host_signals", version: 1, observedAt, status: "unavailable", reason: "command_failed" }, now)).toBeNull();
+});
+
+test("hostSignalsCurrent enforces !failed and client-side staleness against HOST_SIGNALS_STALE_AFTER_SECONDS", () => {
+  const freshAt = new Date(now - 10_000).toISOString();
+  const expiredAt = new Date(now - HOST_SIGNALS_STALE_AFTER_SECONDS * 1000).toISOString();
+  const snapshot: HostSignalsSnapshot = {
+    agent_id: "d0000000-0000-4000-8000-000000000001",
+    online: true,
+    checked_at: observedAt,
+    current: true,
+    stale_after_seconds: HOST_SIGNALS_STALE_AFTER_SECONDS,
+    report: {
+      status: "ok",
+      reason: null,
+      observed_at: freshAt,
+      load: { load1: 0.5, load5: 0.25, load15: 0.1 },
+      os: null,
+      mounts: [],
+      interfaces: [],
+    },
+  };
+
+  expect(hostSignalsObservedCurrent(freshAt, now)).toBe(true);
+  expect(hostSignalsObservedCurrent(expiredAt, now)).toBe(false);
+  expect(hostSignalsObservedCurrent("not-a-date", now)).toBe(false);
+
+  expect(hostSignalsCurrent(snapshot, now, false)).toBe(true);
+  expect(hostSignalsCurrent(snapshot, now, true)).toBe(false);
+  expect(hostSignalsCurrent({ ...snapshot, current: false }, now, false)).toBe(false);
+  expect(hostSignalsCurrent({ ...snapshot, report: null }, now, false)).toBe(false);
+  expect(hostSignalsCurrent(snapshot, Date.parse(freshAt) + HOST_SIGNALS_STALE_AFTER_SECONDS * 1000, false)).toBe(false);
 });
 
 test("019_host_signals.sql is the last listed migration and does not touch metric samples", async () => {

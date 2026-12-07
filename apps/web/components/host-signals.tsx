@@ -29,11 +29,24 @@ function usedText(mount: HostMount) {
   return `${mount.usedPercent}%`;
 }
 
+/** True while `now` is still inside the stale window that starts at `observedAt`. */
+export function hostSignalsObservedCurrent(observedAt: string, now: number) {
+  const observed = Date.parse(observedAt);
+  return Number.isFinite(observed) && now - observed < HOST_SIGNALS_STALE_AFTER_SECONDS * 1000;
+}
+
+/** A report stays live only while the payload says so, the observation has not aged out, and the latest read succeeded. */
+export function hostSignalsCurrent(snapshot: HostSignalsSnapshot | null | undefined, now: number, failed = false) {
+  const observedAt = snapshot?.report?.observed_at;
+  return Boolean(snapshot?.current && observedAt && hostSignalsObservedCurrent(observedAt, now) && !failed);
+}
+
 /** Measured load, distro, mounts, and interface rates for one host. */
 export function HostSignals({ hostId, refreshKey }: { hostId: string; refreshKey: number }) {
   const titleId = useId();
   const [result, setResult] = useState<HostSignalsSnapshot | null>(null);
   const [failed, setFailed] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
     let active = true;
@@ -46,6 +59,7 @@ export function HostSignals({ hostId, refreshKey }: { hostId: string; refreshKey
         if (!active) return;
         setResult(next);
         setFailed(false);
+        setNow(Date.now());
       } catch (cause) {
         if (active && !(cause instanceof ApiError && cause.status === 401)) setFailed(true);
       } finally {
@@ -60,8 +74,18 @@ export function HostSignals({ hostId, refreshKey }: { hostId: string; refreshKey
     };
   }, [hostId, refreshKey]);
 
+  useEffect(() => {
+    const observedAt = result?.report?.observed_at;
+    if (!result?.current || !observedAt) return;
+    const observed = Date.parse(observedAt);
+    if (!Number.isFinite(observed)) return;
+    const delay = observed + HOST_SIGNALS_STALE_AFTER_SECONDS * 1000 - Date.now() + 1;
+    const timer = window.setTimeout(() => setNow(Date.now()), Math.max(0, delay));
+    return () => window.clearTimeout(timer);
+  }, [result]);
+
   const report = result?.report ?? null;
-  const live = Boolean(result?.current && report);
+  const live = hostSignalsCurrent(result, now, failed);
   const mounts = report?.mounts ?? null;
   const interfaces = report?.interfaces ?? null;
   const shownMounts = mounts?.slice(0, 4) ?? [];
@@ -71,7 +95,7 @@ export function HostSignals({ hostId, refreshKey }: { hostId: string; refreshKey
       <h3 id={titleId}>Host signals</h3>
       {!result && !failed && <AsciiLoading label="Loading host signals…" lines={1} widths={["72%"]} />}
       {failed && <p className="muted small" role="status">Host signals are unavailable.</p>}
-      {result && !report && <p className="muted small">Not reported{result.online ? "" : " · Agent offline"}.</p>}
+      {!failed && result && !report && <p className="muted small">Not reported{result.online ? "" : " · Agent offline"}.</p>}
       {report && (
         <>
           <p className="tiny">
