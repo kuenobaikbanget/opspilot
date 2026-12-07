@@ -268,10 +268,12 @@ export const MIN_PROTOCOL_VERSION = 1;
 
 /**
  * Capabilities an agent may advertise; the Hub negotiates the intersection with this list.
- * `config_diffs` is opt-in: agents only advertise it when OPSPILOT_CONFIG_DIFFS=true, and
- * older agents that never advertise it simply keep hash-only drift tracking.
+ * `workloads` is opt-in and sits immediately before `config_diffs`: agents advertise it
+ * only when OPSPILOT_WORKLOADS_DOCKER or OPSPILOT_WORKLOADS_SYSTEMD is true. `config_diffs`
+ * is opt-in: agents only advertise it when OPSPILOT_CONFIG_DIFFS=true. Older agents that
+ * never advertise either name keep working. Hello ignores unknown names; enrollment rejects them.
  */
-export const AGENT_CAPABILITIES = ["telemetry", "systemd_status", "diagnostics", "config_diffs"] as const;
+export const AGENT_CAPABILITIES = ["telemetry", "systemd_status", "diagnostics", "workloads", "config_diffs"] as const;
 
 /** Union of advertised agent capability names. */
 export type AgentCapability = (typeof AGENT_CAPABILITIES)[number];

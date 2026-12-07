@@ -4,10 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os/exec"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 func staticQuery(stdout, stderr string, err error) commandQuery {
@@ -127,6 +132,207 @@ func TestParseSystemdUnits(t *testing.T) {
 			t.Fatalf("unit %s: got %q want %q", name, states[name], state)
 		}
 	}
+}
+
+func TestWorkloadsAdvertisedOnlyWhenOptedIn(t *testing.T) {
+	for _, c := range advertisedCapabilities {
+		if c == "workloads" {
+			t.Fatal("workloads must not be in the base advertised set")
+		}
+	}
+	off := capabilitiesFor(config{})
+	if len(off) != len(advertisedCapabilities) || containsCap(off, "workloads") {
+		t.Fatalf("flags off must advertise the base set only: %v", off)
+	}
+	for _, cfg := range []config{{WorkloadDocker: true}, {WorkloadSystemd: true}, {WorkloadDocker: true, WorkloadSystemd: true}} {
+		caps := capabilitiesFor(cfg)
+		if countCap(caps, "workloads") != 1 {
+			t.Fatalf("one workloads advertisement expected, got %v", caps)
+		}
+	}
+	both := capabilitiesFor(config{WorkloadDocker: true, ConfigDiffs: true})
+	if strings.Join(both, ",") != "telemetry,systemd_status,diagnostics,workloads,config_diffs" {
+		t.Fatalf("workloads must be appended immediately before config_diffs: %v", both)
+	}
+}
+
+func TestWorkloadsHeldUntilHelloAck(t *testing.T) {
+	caps := newCapabilitySet(capabilitiesFor(config{WorkloadDocker: true})...)
+	if caps.has("workloads") {
+		t.Fatal("workloads must stay off until hello_ack lists it")
+	}
+	if !caps.has("telemetry") {
+		t.Fatal("base capabilities stay on before hello_ack")
+	}
+	caps.applyAck(helloAck{Type: "hello_ack", ProtocolVersion: protocolVersion, Capabilities: []string{"telemetry", "shell"}})
+	if caps.has("workloads") || caps.has("shell") {
+		t.Fatal("ack without workloads must not enable it, and unknown ack names must not")
+	}
+	caps.applyAck(helloAck{Type: "hello_ack", ProtocolVersion: protocolVersion, Capabilities: []string{"not-a-capability", "workloads"}})
+	if !caps.has("workloads") || caps.has("not-a-capability") {
+		t.Fatal("ack including workloads enables it; an unknown extra name does not")
+	}
+	// Flags off: the name was never advertised, so an ack cannot turn it on.
+	unadvertised := newCapabilitySet(capabilitiesFor(config{})...)
+	unadvertised.applyAck(helloAck{Type: "hello_ack", ProtocolVersion: protocolVersion, Capabilities: []string{"workloads", "telemetry"}})
+	if unadvertised.has("workloads") {
+		t.Fatal("flags off must not gain workloads from hello_ack")
+	}
+}
+
+func TestRunConnectionWorkloadInventoryGate(t *testing.T) {
+	runCase := func(t *testing.T, cfg config, ackCaps []string, expectFrame bool) {
+		t.Helper()
+		received := make(chan map[string]any, 32)
+		sendAck := make(chan struct{}, 1)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+			ws, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer ws.Close()
+			go func() {
+				<-sendAck
+				_ = ws.WriteJSON(helloAck{
+					Type:            "hello_ack",
+					ProtocolVersion: protocolVersion,
+					Capabilities:    ackCaps,
+				})
+			}()
+			for {
+				var msg map[string]any
+				if err := ws.ReadJSON(&msg); err != nil {
+					return
+				}
+				received <- msg
+			}
+		}))
+		defer server.Close()
+
+		wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+		ws, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runConnection(context.Background(), ws, cfg, nil, nil)
+		}()
+		defer func() {
+			ws.Close()
+			<-done
+		}()
+
+		var helloCaps []any
+		deadline := time.After(2 * time.Second)
+		for helloCaps == nil {
+			select {
+			case msg := <-received:
+				if msg["type"] == "workload_inventory" {
+					t.Fatal("workload_inventory sent before hello_ack")
+				}
+				if msg["type"] == "hello" {
+					helloCaps, _ = msg["capabilities"].([]any)
+				}
+			case <-deadline:
+				t.Fatal("timed out waiting for hello")
+			}
+		}
+		optedIn := cfg.WorkloadDocker || cfg.WorkloadSystemd
+		if optedIn != containsAny(helloCaps, "workloads") {
+			t.Fatalf("hello workloads advertisement = %v, opted in = %v, caps %v", containsAny(helloCaps, "workloads"), optedIn, helloCaps)
+		}
+
+		preAck := time.After(80 * time.Millisecond)
+	preAckLoop:
+		for {
+			select {
+			case msg := <-received:
+				if msg["type"] == "workload_inventory" {
+					t.Fatal("workload_inventory sent before hello_ack was delivered")
+				}
+			case <-preAck:
+				break preAckLoop
+			}
+		}
+		sendAck <- struct{}{}
+
+		if expectFrame {
+			postAck := time.After(15 * time.Second)
+			for {
+				select {
+				case msg := <-received:
+					if msg["type"] != "workload_inventory" {
+						continue
+					}
+					status, _ := msg["status"].(string)
+					if status != "ok" && status != "unsupported" && status != "unavailable" {
+						t.Fatalf("negotiated inventory status = %q, want ok, unsupported, or unavailable", status)
+					}
+					return
+				case <-postAck:
+					t.Fatal("expected workload_inventory after hello_ack included workloads")
+				}
+			}
+		}
+
+		postAck := time.After(200 * time.Millisecond)
+		for {
+			select {
+			case msg := <-received:
+				if msg["type"] == "workload_inventory" {
+					t.Fatal("workload_inventory sent without a negotiated workloads capability")
+				}
+			case <-postAck:
+				return
+			}
+		}
+	}
+
+	base := config{Interval: time.Hour, ProcRoot: "/nonexistent-proc", DiskPath: t.TempDir()}
+	t.Run("flags off", func(t *testing.T) {
+		runCase(t, base, []string{"telemetry", "workloads"}, false)
+	})
+	t.Run("ack omits workloads", func(t *testing.T) {
+		cfg := base
+		cfg.WorkloadDocker = true
+		runCase(t, cfg, []string{"telemetry", "systemd_status", "diagnostics"}, false)
+	})
+	t.Run("ack includes workloads", func(t *testing.T) {
+		cfg := base
+		cfg.WorkloadDocker = true
+		runCase(t, cfg, []string{"telemetry", "workloads"}, true)
+	})
+}
+
+func containsCap(caps []string, name string) bool {
+	for _, c := range caps {
+		if c == name {
+			return true
+		}
+	}
+	return false
+}
+
+func countCap(caps []string, name string) int {
+	n := 0
+	for _, c := range caps {
+		if c == name {
+			n++
+		}
+	}
+	return n
+}
+
+func containsAny(caps []any, name string) bool {
+	for _, c := range caps {
+		if c == name {
+			return true
+		}
+	}
+	return false
 }
 
 func TestCollectWorkloadsDisabledByDefault(t *testing.T) {

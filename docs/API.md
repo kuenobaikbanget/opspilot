@@ -132,7 +132,7 @@ curl -X POST http://localhost:3001/api/agents/enroll \
 
 ## Agent HTTP and WebSocket
 
-**Enrollment:** `POST /api/agents/enroll` requires short-lived one-use token, browser `Origin` disallowed. Body is `{token,hostname,version,protocolVersion?,capabilities?}`; `protocolVersion` must be an integer 1..2 (default 1) and `capabilities` a deduplicated subset of `telemetry`, `systemd_status`, `diagnostics`, `config_diffs` — unknown names reject the whole request with 400. Returns `agentId`, `agentSecret` (random secret stored only as hash in DB).
+**Enrollment:** `POST /api/agents/enroll` requires short-lived one-use token, browser `Origin` disallowed. Body is `{token,hostname,version,protocolVersion?,capabilities?}`; `protocolVersion` must be an integer 1..2 (default 1) and `capabilities` a deduplicated subset of `telemetry`, `systemd_status`, `diagnostics`, `workloads`, `config_diffs` — unknown names reject the whole request with 400. Returns `agentId`, `agentSecret` (random secret stored only as hash in DB).
 
 `opspilot-agent enroll` is a finite local command using the same `{token,hostname,version,protocolVersion,capabilities}` / `{agentId,agentSecret}` contract, not a new HTTP operation. It requires an HTTPS origin, refuses redirects, validates returned credentials and atomically saves a 0600 identity. A valid existing identity avoids enrollment; a corrupt identity fails unchanged. No arguments retains the reconnecting monitor and local HTTP development compatibility. The running agent buffers telemetry durably in a bounded on-disk queue (`OPSPILOT_QUEUE_PATH`, default beside the identity file; caps `OPSPILOT_QUEUE_MAX_ENTRIES` default 2000 and `OPSPILOT_QUEUE_MAX_AGE_SECONDS` default 86400) and flushes it in order on reconnect, re-stamping each frame's `timestamp` at send time while preserving the original collection time in `sampledAt` (see the telemetry section).
 
@@ -159,7 +159,17 @@ The Hub rejects a `protocolVersion` above its own `PROTOCOL_VERSION` (2) with cl
 {"type":"hello_ack","protocolVersion":2,"capabilities":["telemetry","systemd_status","diagnostics"]}
 ```
 
-Agents treat a missing ack (older Hub) as "all advertised capabilities supported". The agent only sends collectors the ack included. Hello is optional for legacy agents; their `protocol_version` stays at the enrollment value and `capabilities` at the enrollment set.
+`workloads` is included only when the agent has `OPSPILOT_WORKLOADS_DOCKER` or `OPSPILOT_WORKLOADS_SYSTEMD` set, and then it is advertised immediately before `config_diffs`. Unknown capability names in hello are ignored; they do not fail the hello.
+
+```json
+{"type":"hello","protocolVersion":2,"agentVersion":"0.1.0","capabilities":["telemetry","systemd_status","diagnostics","workloads"]}
+```
+
+```json
+{"type":"hello_ack","protocolVersion":2,"capabilities":["telemetry","systemd_status","diagnostics","workloads"]}
+```
+
+Until `hello_ack` arrives, the agent uses its base capabilities and holds ack-gated ones (`workloads`, `config_diffs`). A missing ack leaves those held capabilities off. After an ack, the agent only sends collectors the ack included. Hello is optional for legacy agents; their `protocol_version` stays at the enrollment value and `capabilities` at the enrollment set.
 
 ### Agent → Hub telemetry
 
@@ -212,7 +222,7 @@ Maximum 512 UTF-8 bytes; no extra keys or unit arrays. Unit names are case-sensi
 
 ### Agent → Hub workload inventory v1
 
-Separate optional frame on the same authenticated socket at connection and every 60 seconds. The collectors are opt-in per agent (`OPSPILOT_WORKLOADS_DOCKER`, `OPSPILOT_WORKLOADS_SYSTEMD`, both default false); no Hub message configures, triggers or names inventory targets. Older agents may send telemetry only; older Hubs can ignore the new message. This frame is not derived from `docker_status` diagnostic output.
+Separate optional frame on the same authenticated socket. The agent advertises `workloads` only when `OPSPILOT_WORKLOADS_DOCKER` or `OPSPILOT_WORKLOADS_SYSTEMD` is true (both default false). It sends this frame on connect and every 60 seconds only after `hello_ack` includes `workloads`. When neither flag is set, or the ack omits `workloads`, the agent sends no `workload_inventory` frame at all, including no `disabled` status. No Hub message configures, triggers or names inventory targets. Older agents that never advertised `workloads` may still send the frame; the Hub accepts it. Older Hubs can ignore the message. This frame is not derived from `docker_status` diagnostic output.
 
 ```json
 {"type":"workload_inventory","version":1,"observedAt":"2026-11-26T12:00:00.123Z","status":"ok","workloads":[{"name":"web","runtime":"docker","state":"running","cpuPercent":1.5,"memoryBytes":67108864},{"name":"nginx.service","runtime":"systemd","state":"stopped"}],"skipped":["systemd"]}
@@ -221,7 +231,7 @@ Separate optional frame on the same authenticated socket at connection and every
 | `status` | Fields beyond `type`, `version`, `observedAt`, `status` |
 |---|---|
 | `ok` | Exactly `workloads` (array of 0–64 entries) plus optional `skipped`; at least one enabled collector measured |
-| `disabled` | None; no collector was opted in — an explicit capability statement, not a zero count |
+| `disabled` | None; no collector was opted in. Still a valid wire status for older agents. A current agent does not send this status to announce that the flags are off |
 | `unsupported` | Optional `reason`; the enabled runtime is absent on the host (no docker CLI / no systemd manager) |
 | `unavailable` | Required `reason`; every enabled collector failed. Never a process state |
 

@@ -137,6 +137,12 @@ integration("hello negotiates protocol/capabilities, telemetry validation is str
       send(socket, { type: "hello", protocolVersion: 2, agentVersion: "0.1.0", capabilities: ["telemetry", "systemd_status", "diagnostics", "shell"] });
       const ack = await nextMessage(socket);
       expect(ack).toEqual({ type: "hello_ack", protocolVersion: 2, capabilities: ["telemetry", "systemd_status", "diagnostics"] });
+      const workloadIdentity = await enroll(hub, "workload-host", { protocolVersion: 2, capabilities: ["telemetry", "workloads"] });
+      const workloadSocket = await openSocket(hub, workloadIdentity);
+      send(workloadSocket, { type: "hello", protocolVersion: 2, agentVersion: "0.1.0", capabilities: ["telemetry", "workloads", "not-a-capability"] });
+      const workloadAck = await nextMessage(workloadSocket);
+      expect(workloadAck).toEqual({ type: "hello_ack", protocolVersion: 2, capabilities: ["telemetry", "workloads"] });
+      workloadSocket.close();
       const listed = await eventually(async () => (await hub.api("/api/hosts")).json() as Promise<HostList>, fleet => {
         const host = fleet.hosts.find(h => h.id === id);
         return host?.protocol_version === 2 && host.capabilities.includes("diagnostics");
