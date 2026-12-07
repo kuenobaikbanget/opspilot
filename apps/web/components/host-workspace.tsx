@@ -8,6 +8,7 @@ import { api, ApiError } from "../lib/api";
 import { hasFreshSample, percent, pressure, resourcePressure, resources, type Resource } from "../lib/host-pressure";
 import { AsciiLoading } from "./ascii-card-reveal";
 import { HostControls } from "./host-controls";
+import { HostSignals } from "./host-signals";
 import { HostSystemd } from "./host-systemd";
 import { SeriesHistory } from "./series-history";
 import { Badge, Button, ButtonLink, Input, Notice, Panel } from "./ui";
@@ -472,6 +473,7 @@ export function HostWorkspace({
 
               <div className="inspector-context">
                 <HostSystemd key={host.id} hostId={host.id} refreshKey={refreshKey} />
+                <HostSignals key={`signals-${host.id}`} hostId={host.id} refreshKey={refreshKey} />
                 <section className="inspector-incident" aria-labelledby="related-incident-title">
                   <h3 id="related-incident-title">Related incident</h3>
                   {relatedIncident ? (

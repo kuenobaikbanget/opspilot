@@ -112,7 +112,8 @@ integration("Go wire, authenticated workload inventory frames and scoped reads i
       const fleetWorkloads = async (): Promise<WorkloadList> => (await api("/api/workloads")).json();
       const metrics = async (id: string) => (await api(`/api/hosts/${id}/metrics`)).json();
 
-      // A Go agent without the opt-in flags reports an explicit disabled capability.
+      // A Go agent without the opt-in flags omits the workloads capability and sends no
+      // workload_inventory frame at all (not even a "disabled" report), while telemetry flows.
       const child = Bun.spawn([binary], { stdout: "ignore", stderr: "inherit", env: {
         OPSPILOT_HUB_URL: base, OPSPILOT_AGENT_STATE_PATH: join(scratch, "identity.json"),
         OPSPILOT_ENROLL_TOKEN: await token(),
@@ -122,9 +123,15 @@ integration("Go wire, authenticated workload inventory frames and scoped reads i
       const identityPath = join(scratch, "identity.json");
       await eventually(() => Bun.file(identityPath).exists(), Boolean, "Go agent enrollment");
       const goId = (await Bun.file(identityPath).json() as Identity).agentId;
-      const disabled = await eventually(() => hostWorkloads(goId), row => row.collection?.status === "disabled", "Go disabled inventory report");
-      expect(disabled).toMatchObject({ online: true, collection: { current: true, reason: null }, workloads: [], counts: { total: 0, running: 0, stopped: 0, failed: 0, unknown: 0 } });
+      const goCaps = await eventually(
+        async () => (await db<{ capabilities: string[] }[]>`SELECT capabilities FROM agents WHERE id=${goId}`)[0]?.capabilities ?? [],
+        caps => caps.includes("telemetry"),
+        "Go agent hello negotiation",
+      );
+      expect(goCaps).not.toContain("workloads");
       expect((await eventually(() => metrics(goId), (rows: { length: number }) => rows.length > 0, "Go metrics"))[0].cpu_percent).toBeGreaterThanOrEqual(0);
+      const unopted = await hostWorkloads(goId);
+      expect(unopted).toMatchObject({ online: true, collection: null, workloads: [], counts: { total: 0, running: 0, stopped: 0, failed: 0, unknown: 0 } });
       await terminate();
       await eventually(() => hostWorkloads(goId), row => !row.online, "Go disconnect");
 
@@ -178,7 +185,11 @@ integration("Go wire, authenticated workload inventory frames and scoped reads i
       // and coexists with single-unit systemd reports sharing the same unit name.
       socket.send(JSON.stringify({ type: "systemd_status", version: 1, observedAt: okFrame.observedAt, status: "observed", unit: "nginx.service", state: "running" }));
       socket.send(JSON.stringify(okFrame));
-      const measured = await eventually(() => hostWorkloads(id), row => row.collection?.status === "ok" && row.workloads.length === 3, "live inventory");
+      const measured = await eventually(
+        () => hostWorkloads(id),
+        row => row.collection?.status === "ok" && row.workloads.length === 3 && row.workloads.some(workload => workload.selected),
+        "live inventory",
+      );
       expect(measured).toMatchObject({
         online: true,
         collection: { status: "ok", reason: null, skipped: [], current: true, observed_at: okFrame.observedAt },
@@ -186,17 +197,20 @@ integration("Go wire, authenticated workload inventory frames and scoped reads i
       });
       expect(measured.workloads).toContainEqual(expect.objectContaining({
         name: "web", runtime: "docker", state: "running", source: "agent_workloads", freshness: "fresh",
-        cpu_percent: 1.5, memory_bytes: 67108864, observed_at: okFrame.observedAt,
+        cpu_percent: 1.5, memory_bytes: 67108864, observed_at: okFrame.observedAt, selected: false,
       }));
       expect(measured.workloads).toContainEqual(expect.objectContaining({
         name: "nginx.service", runtime: "systemd", state: "stopped", freshness: "fresh",
-        cpu_percent: null, memory_bytes: null,
+        cpu_percent: null, memory_bytes: null, selected: true,
       }));
       expect(measured.workloads).toContainEqual(expect.objectContaining({
         name: "nginx.service", runtime: "docker", state: "running", source: "agent_workloads", freshness: "fresh",
+        selected: false,
       }));
       const systemdStatus = await (await api(`/api/hosts/${id}/services`)).json();
       expect(systemdStatus.service).toMatchObject({ name: "nginx.service", source: "agent_systemd", state: "running" });
+      expect((await db<{ count: number }[]>`SELECT COUNT(*)::int AS count FROM host_services WHERE agent_id=${id} AND source='agent_systemd'`)[0].count).toBe(0);
+      expect((await db<{ count: number }[]>`SELECT COUNT(*)::int AS count FROM host_services WHERE agent_id=${id} AND source='agent_workloads'`)[0].count).toBe(3);
       const fleet = await fleetWorkloads();
       expect(fleet).toMatchObject({
         total: 3, hosts_total: 3, hosts_online: 1, hosts_collecting: 1,
@@ -204,6 +218,8 @@ integration("Go wire, authenticated workload inventory frames and scoped reads i
         limit: 200, stale_after_seconds: 120,
       });
       expect(fleet.workloads).toHaveLength(3);
+      expect(fleet.workloads.every(row => typeof row.selected === "boolean")).toBe(true);
+      expect(fleet.workloads).toContainEqual(expect.objectContaining({ name: "nginx.service", runtime: "systemd", selected: true }));
 
       // A newer successful scan replaces the row set; an older frame cannot overwrite it.
       const next = frame({ status: "ok", workloads: [{ name: "web", runtime: "docker", state: "failed", cpuPercent: 0, memoryBytes: 0 }] }, new Date(Date.now() + 1000).toISOString());

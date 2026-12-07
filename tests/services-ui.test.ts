@@ -26,6 +26,11 @@ test("services reference case separates host CPU, process state and a fresh 503 
   expect(initial.workloads).toContain("Running");
   expect(initial.workloads).toContain("Fresh");
   expect(initial.workloads).toContain("not endpoint reachability");
+  expect(initial.workloads).toContain("highlighted when it appears");
+  expect(initial.workloads).not.toContain("Only the systemd unit configured");
+  expect(initial.selectedWorkloads.join(" ")).toContain("storefront-api.service");
+  expect(initial.selectedWorkloads.join(" ")).toContain("Selected unit");
+  expect(initial.selectedWorkloads.join(" ")).not.toContain("edge-proxy");
 
   // Endpoint list: distinct identities with truthful freshness; stale keeps its historical outcome.
   expect(initial.endpointPanel).toContain("1 up · 1 down · 1 pending · 1 stale of 4 configured");
@@ -58,6 +63,8 @@ test("an offline agent keeps its own historical state while its endpoint stays i
   expect(scoped.workloads).toContain("Agent offline");
   expect(scoped.workloads).toContain("Stale");
   expect(scoped.workloads).toContain("backup-web.service");
+  expect(scoped.workloads).toContain("Workload collection is disabled");
+  expect(scoped.workloads).not.toContain("The latest collection measured no workloads");
 
   // Scoped to backup-01: the endpoint count uses the scoped identity, not list-page length.
   expect(scoped.endpointPanel).toContain("backup-01: 1 up · 0 down · 0 pending · 0 stale of 1 configured");
@@ -88,6 +95,15 @@ test("unavailable endpoint list stays distinct from empty and recovers", async (
   expect(failed.endpointPanel).toContain("Fixture endpoints outage");
   expect(failed.endpointPanel).not.toContain("of 4 configured");
   expect(recovered.endpointPanel).toContain("1 up · 1 down · 1 pending · 1 stale of 4 configured");
+});
+
+test("a missing workload collection stays unavailable while the configured unit remains a separate observation", async () => {
+  const { workloads, selectedWorkloads } = await scenario("workloads-unreported");
+  expect(workloads).toContain("storefront-api.service");
+  expect(workloads).toContain("Workload inventory is unavailable");
+  expect(workloads).toContain("has not reported a collection");
+  expect(workloads).not.toContain("The latest collection measured no workloads");
+  expect(selectedWorkloads).toEqual([]);
 });
 
 test("a failed host service read reports unavailable instead of a process state", async () => {

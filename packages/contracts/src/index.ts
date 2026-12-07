@@ -268,10 +268,13 @@ export const MIN_PROTOCOL_VERSION = 1;
 
 /**
  * Capabilities an agent may advertise; the Hub negotiates the intersection with this list.
- * `config_diffs` is opt-in: agents only advertise it when OPSPILOT_CONFIG_DIFFS=true, and
- * older agents that never advertise it simply keep hash-only drift tracking.
+ * `workloads` is opt-in and sits immediately before `config_diffs`: agents advertise it
+ * only when OPSPILOT_WORKLOADS_DOCKER or OPSPILOT_WORKLOADS_SYSTEMD is true. `config_diffs`
+ * is opt-in: agents only advertise it when OPSPILOT_CONFIG_DIFFS=true. `host_signals` is
+ * always advertised and stays silent until hello_ack includes it. Older agents that never
+ * advertise a name keep working. Hello ignores unknown names; enrollment rejects them.
  */
-export const AGENT_CAPABILITIES = ["telemetry", "systemd_status", "diagnostics", "config_diffs"] as const;
+export const AGENT_CAPABILITIES = ["telemetry", "systemd_status", "diagnostics", "workloads", "config_diffs", "host_signals"] as const;
 
 /** Union of advertised agent capability names. */
 export type AgentCapability = (typeof AGENT_CAPABILITIES)[number];
@@ -753,6 +756,8 @@ export type Workload = {
   observed_at: string;
   cpu_percent: number | null;
   memory_bytes: number | null;
+  /** True only when this systemd row is the host's current observed unit. Not an agent wire field. */
+  selected: boolean;
 };
 
 /** Latest workload-inventory collection status for one host. */
@@ -935,3 +940,16 @@ export * from "./privacy";
 // Memory deduplication and provenance: canonical incident memories, source
 // attribution, per-investigation retrieved-memory attribution and the merge parser.
 export * from "./memory-provenance";
+
+export {
+  HOST_SIGNALS_STALE_AFTER_SECONDS,
+  MAX_HOST_SIGNALS_BYTES,
+  parseHostSignals,
+  type HostInterfaceRate,
+  type HostLoad,
+  type HostMount,
+  type HostOsIdentity,
+  type HostSignalUnavailableReason,
+  type HostSignalsReport,
+  type HostSignalsSnapshot,
+} from "./host-signals";

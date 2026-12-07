@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { AI_PROVIDER_PRESETS, MAX_CLOCK_SKEW_MS, MAX_QUEUED_TELEMETRY_AGE_MS, MAX_TELEMETRY_AGE_MS, PROTOCOL_VERSION, finitePercent, isProviderProtocol, negotiateCapabilities, parseAgentCapabilities, parseAgentHello, parseAgentTimestamp, parseCreateAiProviderRequest, parseEnrollRequest, parseInvestigateRequest, parseTelemetry, parseThresholdsUpdate, parseUpdateAiProviderRequest, safeTool } from "../packages/contracts/src/index";
+import { AGENT_CAPABILITIES, AI_PROVIDER_PRESETS, MAX_CLOCK_SKEW_MS, MAX_QUEUED_TELEMETRY_AGE_MS, MAX_TELEMETRY_AGE_MS, PROTOCOL_VERSION, finitePercent, isProviderProtocol, negotiateCapabilities, parseAgentCapabilities, parseAgentHello, parseAgentTimestamp, parseCreateAiProviderRequest, parseEnrollRequest, parseInvestigateRequest, parseTelemetry, parseThresholdsUpdate, parseUpdateAiProviderRequest, safeTool } from "../packages/contracts/src/index";
 import { redact } from "../packages/ai/src/index";
 
 test("only supported read-only diagnostics", () => {
@@ -220,6 +220,21 @@ test("hello requires supported protocol version and filters capabilities to the 
   expect(parseAgentCapabilities(["telemetry", "telemetry"])).toBeNull();
   expect(parseAgentCapabilities(["shell"])).toBeNull();
   expect(parseAgentCapabilities("telemetry")).toBeNull();
+});
+
+test("workloads is a known capability and an unknown hello name is ignored", () => {
+  expect(AGENT_CAPABILITIES).toEqual(["telemetry", "systemd_status", "diagnostics", "workloads", "config_diffs", "host_signals"]);
+  expect(negotiateCapabilities(["config_diffs", "workloads", "telemetry"])).toEqual(["telemetry", "workloads", "config_diffs"]);
+  expect(parseAgentCapabilities(["telemetry", "systemd_status", "diagnostics", "workloads", "config_diffs", "host_signals"])).toEqual([
+    "telemetry", "systemd_status", "diagnostics", "workloads", "config_diffs", "host_signals",
+  ]);
+  // Enrollment rejects an unknown name even when workloads is also present.
+  expect(parseEnrollRequest({ token: "t", hostname: "h", version: "0.1.0", protocolVersion: 2, capabilities: ["workloads"] }))
+    .toEqual({ token: "t", hostname: "h", version: "0.1.0", protocolVersion: 2, capabilities: ["workloads"] });
+  expect(parseEnrollRequest({ token: "t", hostname: "h", capabilities: ["workloads", "shell"] })).toBeNull();
+  // Hello keeps known names, including workloads, and drops unknown or duplicate names without failing.
+  expect(parseAgentHello({ type: "hello", protocolVersion: 2, agentVersion: "0.1.0", capabilities: ["workloads", "shell", "telemetry", "telemetry"] }))
+    .toEqual({ type: "hello", protocolVersion: 2, agentVersion: "0.1.0", capabilities: ["workloads", "telemetry"] });
 });
 
 test("enrollment parser accepts legacy 3-field bodies and rejects unknown capabilities", () => {

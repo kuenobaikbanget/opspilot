@@ -13,7 +13,7 @@ const scenario = process.argv[2];
 let sessionStatus = scenario === "unauthorized" || scenario === "deep-link-login" ? 401 : scenario === "session-recovery" ? 503 : 200;
 let incidentStatus = scenario === "cold-failure" || scenario === "recovery" ? 503 : 200;
 const requests: string[] = [];
-const hostOnline = scenario === "overview-services" || scenario === "overview-services-error" || scenario === "overview-services-stale-timer" || scenario === "ascii-loading-transition";
+const hostOnline = scenario === "overview-services" || scenario === "overview-services-error" || scenario === "overview-services-stale-timer" || scenario === "ascii-loading-transition" || scenario === "host-signals-refresh-failure" || scenario === "host-signals-stale-timer";
 const currentSample = scenario === "host-network-history" || scenario === "host-network-dense" || scenario === "host-resource-history" || scenario === "host-resource-autofollow" || hostOnline || scenario === "investigation-unavailable" || scenario === "unrelated-investigation";
 const deferredHosts = scenario === "ascii-loading-transition" ? Promise.withResolvers<Response>() : null;
 const deferredServices = scenario === "ascii-loading-transition" ? Promise.withResolvers<Response>() : null;
@@ -28,6 +28,7 @@ const sampleTime = currentSample ? new Date().toISOString() : timestamp;
 let metricPollCount = 0;
 let historyAborted = false;
 let failHistory = false;
+let failSignals = false;
 let deferHistory = false;
 let deferredHistory = Promise.withResolvers<Response>();
 const secondHostId = "d0000000-0000-4000-8000-000000000004";
@@ -169,6 +170,44 @@ const fixtureFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
             },
           }
         : { agent_id: hostId, online: false, checked_at: timestamp, report: null, service: null };
+      break;
+    case `/api/hosts/${hostId}/signals`:
+    case `/api/hosts/${secondHostId}/signals`:
+      if (path.endsWith(`${hostId}/signals`) && failSignals) {
+        status = 503;
+        value = { error: "Fixture signals outage" };
+        break;
+      }
+      if (path.endsWith(`${hostId}/signals`) && (scenario === "host-signals-refresh-failure" || scenario === "host-signals-stale-timer")) {
+        const signalsObservedAt = scenario === "host-signals-stale-timer"
+          ? new Date(Date.now() - 119_850).toISOString()
+          : new Date().toISOString();
+        value = {
+          agent_id: hostId,
+          online: true,
+          checked_at: new Date().toISOString(),
+          current: true,
+          stale_after_seconds: 120,
+          report: {
+            status: "ok",
+            reason: null,
+            observed_at: signalsObservedAt,
+            load: { load1: 0.42, load5: 0.31, load15: 0.19 },
+            os: { sysname: "Linux", release: "6.8.0", machine: "x86_64", distro: "Ubuntu 24.04" },
+            mounts: [{ mountpoint: "/", fstype: "ext4", totalBytes: 1000, usedBytes: 250, usedPercent: 25 }],
+            interfaces: [{ name: "eth0", rxBytes: 1000, txBytes: 2000, rxBytesPerSec: 128, txBytesPerSec: 256, rateStatus: "ok" }],
+          },
+        };
+        break;
+      }
+      value = {
+        agent_id: path.endsWith(`${secondHostId}/signals`) ? secondHostId : hostId,
+        online: false,
+        checked_at: sampleTime,
+        current: false,
+        stale_after_seconds: 120,
+        report: null,
+      };
       break;
     case "/api/ai/providers":
       value = { providers: [], encryptionConfigured: false };
@@ -330,6 +369,26 @@ try {
         afterRisk: document.querySelector(".overview-risk-services")?.textContent,
         afterInspector: document.querySelector(".overview-inspector .host-systemd")?.textContent,
       }));
+      break;
+    }
+    case "host-signals-refresh-failure": {
+      await follow("/hosts");
+      const initialSignals = document.querySelector(".host-signals")?.textContent;
+      failSignals = true;
+      await click("Refresh");
+      const afterFailure = document.querySelector(".host-signals")?.textContent;
+      failSignals = false;
+      await click("Refresh");
+      const recovered = document.querySelector(".host-signals")?.textContent;
+      console.log(JSON.stringify({ initialSignals, afterFailure, recovered }));
+      break;
+    }
+    case "host-signals-stale-timer": {
+      await follow("/hosts");
+      const initialSignals = document.querySelector(".host-signals")?.textContent;
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 250)); });
+      const afterTimer = document.querySelector(".host-signals")?.textContent;
+      console.log(JSON.stringify({ initialSignals, afterTimer }));
       break;
     }
     case "investigation-unavailable":

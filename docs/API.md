@@ -113,11 +113,11 @@ The current display freshness policy is `stale_after_seconds: 60`. An online con
 
 History returns `sampled_at`, host CPU/memory/disk percentages and cumulative `network_rx_bytes`/`network_tx_bytes`; counters are not network rates. Without query parameters samples are neither aggregated nor interpolated. With `from`/`to`, `resolution=raw` returns raw rows in the range; `resolution=hourly` returns one row per hour from `metric_samples_hourly` (percentages are hour averages, network counters are the last sample in the hour) — `auto` selects hourly once the span exceeds the raw retention window (`METRIC_RAW_RETENTION_HOURS`, default 168h).
 
-`HostSystemdStatus` returns `{agent_id,online,checked_at,report,service}`. `report` is null until an accepted v1 report; otherwise it has `{status,observed_at,current}`. `service` is null until there is an actual observation, or a `HostService` with `runtime:"systemd"`, `source:"agent_systemd"` and `freshness:"fresh"|"stale"`. `fresh` requires a measured report from the current authenticated socket and an observation at most 60 seconds old. `checked_at` is the read time, not the observation time. Disconnect/replacement or a current collection error can make a previous sample stale without changing its observed state/time. An explicit disabled report or change of configured unit removes the previous unit from the selected-host view. Synthetic `host_services` rows are excluded.
+`HostSystemdStatus` returns `{agent_id,online,checked_at,report,service}`. `report` is null until an accepted v1 report; otherwise it has `{status,observed_at,current}`. `service` is null unless that report's `status` is `observed` and both `unit` and `state` are stored; then it is a `HostService` with `runtime:"systemd"`, `source:"agent_systemd"`, `id` equal to the host id, and `freshness:"fresh"|"stale"`. Migration 018 stores that nullable `unit` and `state` on `host_systemd_reports`. An accepted `systemd_status` does not insert `host_services`; it deletes leftover rows for that host where `source='agent_systemd'`. Workload inventory remains the only writer of `host_services`. `fresh` requires an observed report from the current authenticated socket and an observation at most 60 seconds old. `checked_at` is the read time, not the observation time. Disconnect, socket replacement, or an observation older than 60 seconds makes that observed sample stale without changing its unit or state. A `disabled`, `unsupported`, or `unavailable` report stores no measured state and does not present a service, so a collection failure is never shown as a stopped unit. A new observed unit replaces the previous one. Synthetic `host_services` rows are not read as this observation.
 
-`HostWorkloads` returns `{agent_id,online,checked_at,collection,workloads,counts}`. `collection` is null until an accepted v1 inventory report; otherwise `{status,reason,skipped,observed_at,current}` where `status` is `ok`/`disabled`/`unsupported`/`unavailable`, `reason` is a fixed enum present only on `unavailable` (optional on `unsupported`), `skipped` lists enabled collectors that failed during an otherwise ok report, and `current` means the report came from the current authenticated socket and is at most 120 seconds old. `workloads` are `Workload` rows with `source:"agent_workloads"`, nullable `cpu_percent`/`memory_bytes` and `freshness:"fresh"|"stale"` (fresh only when the collection is current and `ok`). `counts` covers only that host's workloads. `checked_at` is the read time.
+`HostWorkloads` returns `{agent_id,online,checked_at,collection,workloads,counts}`. `collection` is null until an accepted v1 inventory report; otherwise `{status,reason,skipped,observed_at,current}` where `status` is `ok`/`disabled`/`unsupported`/`unavailable`, `reason` is a fixed enum present only on `unavailable` (optional on `unsupported`), `skipped` lists enabled collectors that failed during an otherwise ok report, and `current` means the report came from the current authenticated socket and is at most 120 seconds old. `workloads` are `Workload` rows with `source:"agent_workloads"`, nullable `cpu_percent`/`memory_bytes`, `freshness:"fresh"|"stale"` (fresh only when the collection is current and `ok`), and `selected`. `selected` is `true` only when `runtime` is `systemd` and `name` equals that host's current observed unit on `host_systemd_reports` (`status='observed'` with both unit and state). It is `false` for every other workload. `selected` is not a `workload_inventory` wire field. `counts` covers only that host's workloads. `checked_at` is the read time.
 
-`GET /api/workloads` returns `WorkloadList`: at most 200 newest `Workload` rows fleet-wide, with `total` and `counts` computed over all fleet workload rows (not the capped page), `hosts_total`/`hosts_online` over the entire enrolled fleet, `hosts_collecting` counting hosts whose latest report is `ok`, fresh and from their current socket, plus `limit`, `observed_at` and `stale_after_seconds: 120`. A successful empty scan (`ok` with `workloads: []`) removes the host's rows; `disabled`/`unsupported`/`unavailable` also remove them and keep only the collection status, so a failure is never presented as a measured empty fleet. Workload state is a process/container observation, not endpoint availability.
+`GET /api/workloads` returns `WorkloadList`: at most 200 newest `Workload` rows fleet-wide, each with the same `selected` boolean as the host read model, with `total` and `counts` computed over all fleet workload rows (not the capped page), `hosts_total`/`hosts_online` over the entire enrolled fleet, `hosts_collecting` counting hosts whose latest report is `ok`, fresh and from their current socket, plus `limit`, `observed_at` and `stale_after_seconds: 120`. A successful empty scan (`ok` with `workloads: []`) removes the host's rows; `disabled`/`unsupported`/`unavailable` also remove them and keep only the collection status, so a failure is never presented as a measured empty fleet. Workload state is a process/container observation, not endpoint availability.
 
 Example agent install / Hub interaction:
 
@@ -132,7 +132,7 @@ curl -X POST http://localhost:3001/api/agents/enroll \
 
 ## Agent HTTP and WebSocket
 
-**Enrollment:** `POST /api/agents/enroll` requires short-lived one-use token, browser `Origin` disallowed. Body is `{token,hostname,version,protocolVersion?,capabilities?}`; `protocolVersion` must be an integer 1..2 (default 1) and `capabilities` a deduplicated subset of `telemetry`, `systemd_status`, `diagnostics`, `config_diffs` — unknown names reject the whole request with 400. Returns `agentId`, `agentSecret` (random secret stored only as hash in DB).
+**Enrollment:** `POST /api/agents/enroll` requires short-lived one-use token, browser `Origin` disallowed. Body is `{token,hostname,version,protocolVersion?,capabilities?}`; `protocolVersion` must be an integer 1..2 (default 1) and `capabilities` a deduplicated subset of `telemetry`, `systemd_status`, `diagnostics`, `workloads`, `config_diffs`, `host_signals` — unknown names reject the whole request with 400. Returns `agentId`, `agentSecret` (random secret stored only as hash in DB).
 
 `opspilot-agent enroll` is a finite local command using the same `{token,hostname,version,protocolVersion,capabilities}` / `{agentId,agentSecret}` contract, not a new HTTP operation. It requires an HTTPS origin, refuses redirects, validates returned credentials and atomically saves a 0600 identity. A valid existing identity avoids enrollment; a corrupt identity fails unchanged. No arguments retains the reconnecting monitor and local HTTP development compatibility. The running agent buffers telemetry durably in a bounded on-disk queue (`OPSPILOT_QUEUE_PATH`, default beside the identity file; caps `OPSPILOT_QUEUE_MAX_ENTRIES` default 2000 and `OPSPILOT_QUEUE_MAX_AGE_SECONDS` default 86400) and flushes it in order on reconnect, re-stamping each frame's `timestamp` at send time while preserving the original collection time in `sampledAt` (see the telemetry section).
 
@@ -150,16 +150,26 @@ The Hub verifies the hashed secret in constant time against the stored SHA-256 h
 **Hello / capability negotiation:** immediately after connecting, an agent sends one hello frame:
 
 ```json
-{"type":"hello","protocolVersion":2,"agentVersion":"0.1.0","capabilities":["telemetry","systemd_status","diagnostics"]}
+{"type":"hello","protocolVersion":2,"agentVersion":"0.1.0","capabilities":["telemetry","systemd_status","diagnostics","host_signals"]}
 ```
 
 The Hub rejects a `protocolVersion` above its own `PROTOCOL_VERSION` (2) with close code `4000`. Otherwise it records the agent version, protocol version and the negotiated intersection on the `agents` row and replies:
 
 ```json
-{"type":"hello_ack","protocolVersion":2,"capabilities":["telemetry","systemd_status","diagnostics"]}
+{"type":"hello_ack","protocolVersion":2,"capabilities":["telemetry","systemd_status","diagnostics","host_signals"]}
 ```
 
-Agents treat a missing ack (older Hub) as "all advertised capabilities supported". The agent only sends collectors the ack included. Hello is optional for legacy agents; their `protocol_version` stays at the enrollment value and `capabilities` at the enrollment set.
+`workloads` is included only when the agent has `OPSPILOT_WORKLOADS_DOCKER` or `OPSPILOT_WORKLOADS_SYSTEMD` set, and then it is advertised immediately before `config_diffs`. Unknown capability names in hello are ignored; they do not fail the hello.
+
+```json
+{"type":"hello","protocolVersion":2,"agentVersion":"0.1.0","capabilities":["telemetry","systemd_status","diagnostics","host_signals","workloads"]}
+```
+
+```json
+{"type":"hello_ack","protocolVersion":2,"capabilities":["telemetry","systemd_status","diagnostics","workloads","host_signals"]}
+```
+
+Until `hello_ack` arrives, the agent uses its base capabilities and holds ack-gated ones (`workloads`, `config_diffs`, `host_signals`). `host_signals` is always advertised. A missing ack leaves those held capabilities off. After an ack, the agent only sends collectors the ack included. Hello is optional for legacy agents; their `protocol_version` stays at the enrollment value and `capabilities` at the enrollment set.
 
 ### Agent → Hub telemetry
 
@@ -212,7 +222,7 @@ Maximum 512 UTF-8 bytes; no extra keys or unit arrays. Unit names are case-sensi
 
 ### Agent → Hub workload inventory v1
 
-Separate optional frame on the same authenticated socket at connection and every 60 seconds. The collectors are opt-in per agent (`OPSPILOT_WORKLOADS_DOCKER`, `OPSPILOT_WORKLOADS_SYSTEMD`, both default false); no Hub message configures, triggers or names inventory targets. Older agents may send telemetry only; older Hubs can ignore the new message. This frame is not derived from `docker_status` diagnostic output.
+Separate optional frame on the same authenticated socket. The agent advertises `workloads` only when `OPSPILOT_WORKLOADS_DOCKER` or `OPSPILOT_WORKLOADS_SYSTEMD` is true (both default false). It sends this frame on connect and every 60 seconds only after `hello_ack` includes `workloads`. When neither flag is set, or the ack omits `workloads`, the agent sends no `workload_inventory` frame at all, including no `disabled` status. No Hub message configures, triggers or names inventory targets. Older agents that never advertised `workloads` may still send the frame; the Hub accepts it. Older Hubs can ignore the message. This frame is not derived from `docker_status` diagnostic output.
 
 ```json
 {"type":"workload_inventory","version":1,"observedAt":"2026-11-26T12:00:00.123Z","status":"ok","workloads":[{"name":"web","runtime":"docker","state":"running","cpuPercent":1.5,"memoryBytes":67108864},{"name":"nginx.service","runtime":"systemd","state":"stopped"}],"skipped":["systemd"]}
@@ -221,13 +231,40 @@ Separate optional frame on the same authenticated socket at connection and every
 | `status` | Fields beyond `type`, `version`, `observedAt`, `status` |
 |---|---|
 | `ok` | Exactly `workloads` (array of 0–64 entries) plus optional `skipped`; at least one enabled collector measured |
-| `disabled` | None; no collector was opted in — an explicit capability statement, not a zero count |
+| `disabled` | None; no collector was opted in. Still a valid wire status for older agents. A current agent does not send this status to announce that the flags are off |
 | `unsupported` | Optional `reason`; the enabled runtime is absent on the host (no docker CLI / no systemd manager) |
 | `unavailable` | Required `reason`; every enabled collector failed. Never a process state |
 
 Each entry has exactly `name`, `runtime` (`docker`|`systemd`), `state` (`running`|`stopped`|`failed`|`unknown`) and optional nullable `cpuPercent` (finite, 0–25600) and `memoryBytes` (safe integer ≥ 0); resource fields are docker stats only and are null/absent for systemd units. Docker names are 1–128 chars starting alphanumeric with `[A-Za-z0-9_.-]`; systemd names are literal `.service` units per the systemd v1 rules. `(runtime,name)` pairs must be unique. `reason` is one of `docker_cli_missing`, `docker_daemon_unreachable`, `systemd_manager_missing`, `permission_denied`, `command_failed`, `command_timeout`, `output_overflow`. `skipped` lists at most the two collector names that failed during an ok report.
 
 Maximum 16 KiB UTF-8 per frame (well below the 64 KiB WS limit); no extra keys. `observedAt` follows the same canonical UTC millisecond rule and ±120s/+5s clock window as systemd v1. Equal/older timestamps are ignored; the Hub admits at most one in-flight inventory write per host and identity comes only from the current authenticated socket. A `disabled`/`unsupported`/`unavailable` report removes the host's persisted `agent_workloads` rows; only `ok` (including an empty array) writes rows.
+
+### Agent → Hub host signals v1
+
+Separate read-only frame on the same authenticated socket. It is not part of telemetry: telemetry keeps its exact key set, and these fields are not folded into that frame. Current agents advertise `host_signals` on every connection. The frame is sent only after `hello_ack` includes that name. A missing ack, or an ack that omits it, sends nothing. Older Hubs ignore the frame type. No Hub message configures or triggers the collector. `PROTOCOL_VERSION` is unchanged.
+
+```json
+{"type":"host_signals","version":1,"observedAt":"2026-12-07T12:00:00.000Z","status":"ok","load":{"load1":0.5,"load5":0.25,"load15":0.1},"os":{"sysname":"Linux","release":"6.8.0","machine":"x86_64","distro":"Ubuntu 24.04"},"mounts":[{"mountpoint":"/","fstype":"ext4","totalBytes":1000,"usedBytes":250,"usedPercent":25}],"interfaces":[{"name":"eth0","rxBytes":1100,"txBytes":2050,"rxBytesPerSec":100,"txBytesPerSec":50,"rateStatus":"ok"}]}
+```
+
+```json
+{"type":"host_signals","version":1,"observedAt":"2026-12-07T12:00:00.000Z","status":"unavailable","reason":"probe_failed"}
+```
+
+| `status` | Fields beyond `type`, `version`, `observedAt`, `status` |
+|---|---|
+| `ok` | Exactly `load`, `os`, `mounts`, `interfaces`. A failed subset is `null` (or an empty array when the probe ran and found nothing). Status stays `ok` when at least one subset was measured |
+| `unavailable` | Exactly `reason`: `probe_failed` or `output_overflow`. No subset fields. Used only when every probe failed, or the encoded `ok` frame would exceed 16 KiB |
+
+`load` is `load1`, `load5`, `load15`, each finite and ≥ 0, from `/proc/loadavg`. It is `null` when that file cannot be read. `os` is `sysname`, `release`, `machine`, `distro`. Distro is `PRETTY_NAME`, or `NAME` when pretty name is absent, from `/etc/os-release` only (read capped at 4 KiB). The other fields come from `uname`, with `release` also allowed from `/proc/sys/kernel/osrelease`. Strings are trimmed, at most 128 characters, and contain no control characters. `os` is `null` when nothing could be read. No other path is read.
+
+`mounts` has at most 16 real filesystems from `/proc/self/mounts` plus `statfs`. `proc`, `sysfs`, `devtmpfs`, `devpts`, `cgroup`, `cgroup2`, `overlay`, `squashfs`, `autofs`, `bpf`, `tracefs`, `securityfs`, `pstore`, `mqueue`, `hugetlbfs`, `debugfs`, `configfs`, `fusectl`, and `ramfs` are skipped. Each item is `mountpoint`, `fstype`, `totalBytes`, `usedBytes`, `usedPercent`. `usedPercent` is `null` when `totalBytes` is 0. A failed `statfs` is skipped and is not reported as 0 percent.
+
+`interfaces` has at most 16 entries from `/proc/net/dev`, excluding `lo`. Each item is `name`, `rxBytes`, `txBytes`, `rxBytesPerSec`, `txBytesPerSec`, `rateStatus` (`ok` or `unavailable`). The first sample, a gap longer than two collection intervals, or a counter decrease sets `rateStatus` to `unavailable` and both per-second fields to `null`. Counters stay the measured values. Those cases do not store a rate of 0.
+
+Maximum 16 KiB UTF-8. No extra keys. Malformed frames are dropped whole. `observedAt` is canonical UTC RFC 3339 with milliseconds, at most 120 seconds past or 5 seconds ahead of Hub time, the same window as systemd reports. The Hub stores one latest row per agent in `host_signal_reports` and does not write `metric_samples`. Equal or older timestamps are ignored. Identity comes only from the current authenticated socket.
+
+`GET /api/hosts/:id/signals` requires the admin session (`401` without it, `400` for a bad id, `404` for an unknown host). There is no mutation route. The read model includes `current` (`true` or `false`) and `stale_after_seconds` of 120. A row from a previous socket, or older than 120 seconds, is not live.
 
 ### Agent → Hub config snapshot v1
 
@@ -262,7 +299,13 @@ The Hub re-runs `redact()` on all received content before storing or diffing (ag
 {"type":"diagnostic_request","requestId":"uuid","tool":"service_status","service":"nginx"}
 ```
 
-Allowed tools: `service_status`, `recent_logs` (both require allowlisted `service`), `listening_ports`, `disk_usage`, `docker_status` (disabled unless explicitly enabled at agent).
+Allowed tools: `service_status`, `recent_logs` (both require allowlisted `service`), `listening_ports`, `disk_usage`, `docker_status` (disabled unless explicitly enabled at agent). The request body is `tool` plus `service` for the two service tools. Extra JSON fields (`path`, `since`, `lines`, or anything else) are ignored. The agent chooses a fixed argument vector; the Hub cannot supply a path, time window, line count, or other argument.
+
+- `disk_usage` runs `df -P` with no path, so every mount is included. The agent disk path is not an argument.
+- `listening_ports` runs `ss -lntp`. If that command fails, the agent runs `ss -lnt` and prefixes the content with `Process owners unavailable.` Failure of both commands is a failed result.
+- `recent_logs` runs `journalctl -u <allowlisted service> --since -15min -n 50 --no-pager --output short-iso`. The service name is the only variable, and only when it is on the agent allowlist.
+- `service_status` runs `systemctl is-active <allowlisted service>`.
+- `docker_status` runs `docker ps --format '{{.Names}} {{.Status}} {{.Ports}}'` only when the agent flag is enabled.
 
 ### Agent → Hub diagnostic result
 
@@ -284,7 +327,7 @@ Wire protocol is versioned with `PROTOCOL_VERSION` (currently 2) in `packages/co
 
 ## Fleet & services contract boundary (planned)
 
-The current host list provides typed host observations and full-fleet enrolled/connected counts. The host-scoped systemd read adds one opted-in process observation, and the opt-in workload inventory above adds bounded typed Docker/systemd rows with source timestamps, capability/unavailable reasons, a 120-second stale policy and fleet-scoped aggregate counts. Endpoint monitors are implemented as described below. OS/capacity metadata and broader alert-policy metadata remain outside this slice.
+The current host list provides typed host observations and full-fleet enrolled/connected counts. The host-scoped systemd read adds one opted-in process observation, and the opt-in workload inventory above adds bounded typed Docker/systemd rows with source timestamps, capability/unavailable reasons, a 120-second stale policy and fleet-scoped aggregate counts. Endpoint monitors are implemented as described below. Load, OS identity, mount usage, and per-interface rates are the host signals section above. Broader alert-policy metadata remains outside this slice.
 
 ### Endpoint monitors (implemented)
 

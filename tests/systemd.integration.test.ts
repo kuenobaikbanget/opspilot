@@ -168,7 +168,9 @@ integration("Go wire, authenticated systemd snapshots and selected-host reads in
 
       socket.send(JSON.stringify(running));
       const measured = await eventually(() => status(id), row => row.service?.state === "running", "live snapshot");
-      expect(measured.service).toMatchObject({ name: "verify.service", agent_id: id, source: "agent_systemd", freshness: "fresh", observed_at: running.observedAt });
+      expect(measured.service).toMatchObject({ name: "verify.service", agent_id: id, source: "agent_systemd", freshness: "fresh", observed_at: running.observedAt, id });
+      expect((await db<{ count: number }[]>`SELECT COUNT(*)::int AS count FROM host_services WHERE agent_id=${id} AND source='agent_systemd'`)[0].count).toBe(0);
+      expect((await db<{ count: number }[]>`SELECT COUNT(*)::int AS count FROM host_services WHERE agent_id=${id} AND name='demo.service' AND source='demo_fixture'`)[0].count).toBe(1);
       const next = frame("stopped");
       socket.send(JSON.stringify(next));
       await eventually(() => status(id), row => row.service?.state === "stopped", "newer stopped snapshot");
@@ -185,17 +187,22 @@ integration("Go wire, authenticated systemd snapshots and selected-host reads in
       await eventually(() => status(id), row => row.service?.freshness === "fresh" && row.service.state === "failed", "new session snapshot");
       const expiredAt = new Date(Date.now() - 61_000).toISOString();
       await db`UPDATE host_systemd_reports SET observed_at=${expiredAt} WHERE agent_id=${id}`;
-      await db`UPDATE host_services SET observed_at=${expiredAt} WHERE agent_id=${id} AND source='agent_systemd'`;
-      expect(await status(id)).toMatchObject({ online: true, report: { current: false }, service: { state: "failed", freshness: "stale" } });
+      expect(await status(id)).toMatchObject({
+        online: true, report: { current: false, observed_at: expiredAt },
+        service: { state: "failed", freshness: "stale", observed_at: expiredAt, source: "agent_systemd" },
+      });
       socket.send(JSON.stringify({ type: "systemd_status", version: 1, observedAt: new Date().toISOString(), status: "unavailable", unit: "verify.service" }));
       const lostAccess = await eventually(() => status(id), row => row.report?.status === "unavailable", "collection failure");
-      expect(lostAccess.service).toMatchObject({ state: "failed", observed_at: expiredAt, freshness: "stale" });
+      expect(lostAccess).toMatchObject({ online: true, report: { status: "unavailable", current: true }, service: null });
+      expect((await db<{ count: number }[]>`SELECT COUNT(*)::int AS count FROM host_services WHERE agent_id=${id} AND source='agent_systemd'`)[0].count).toBe(0);
       socket.close();
       const offline = await eventually(() => status(id), row => !row.online, "legacy disconnect");
       expect(offline.service).toEqual(lostAccess.service);
       socket = await openConnection(socketUrl, legacy);
       socket.send(JSON.stringify({ type: "systemd_status", version: 1, observedAt: new Date().toISOString(), status: "disabled" }));
-      expect((await eventually(() => status(id), row => row.report?.status === "disabled", "explicit collector removal")).service).toBeNull();
+      const removed = await eventually(() => status(id), row => row.report?.status === "disabled", "explicit collector removal");
+      expect(removed.service).toBeNull();
+      expect((await db<{ count: number }[]>`SELECT COUNT(*)::int AS count FROM host_services WHERE agent_id=${id} AND source='agent_systemd'`)[0].count).toBe(0);
       expect((await status(other.agentId)).service).toBeNull();
     } finally {
       try { for (const close of [...stop].reverse()) await close(); }

@@ -451,6 +451,14 @@ async function investigateIncident(req: Request, incidentId: string): Promise<Re
   if (agentOnline(preflight.agentId)) {
     const observedServices = await db<{ name: string; runtime: string }[]>`
       SELECT DISTINCT name,runtime FROM host_services WHERE agent_id=${preflight.agentId} ORDER BY runtime,name LIMIT ${MAX_OBSERVED_SERVICES}`;
+    // The opted-in unit lives on the systemd report. Include it when inventory has no systemd row for that unit.
+    if (observedServices.length < MAX_OBSERVED_SERVICES) {
+      const [reported] = await db<{ unit: string }[]>`SELECT unit FROM host_systemd_reports
+        WHERE agent_id=${preflight.agentId} AND status='observed' AND unit IS NOT NULL AND state IS NOT NULL LIMIT 1`;
+      if (reported && !observedServices.some(service => service.runtime === "systemd" && service.name === reported.unit)) {
+        observedServices.push({ name: reported.unit, runtime: "systemd" });
+      }
+    }
     const tools = planInvestigationTools(preflight.category, observedServices);
     await Promise.allSettled(
       tools.map(([tool, service]) => requestDiagnostics(preflight.agentId, incidentId, tool, service)),

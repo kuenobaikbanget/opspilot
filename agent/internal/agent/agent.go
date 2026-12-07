@@ -60,15 +60,20 @@ const protocolVersion = 2
 var agentVersion = "0.1.0"
 
 // advertisedCapabilities lists what this agent can do by default; the Hub negotiates the
-// intersection. `config_diffs` is appended only when the operator opted in via
-// OPSPILOT_CONFIG_DIFFS=true (see capabilitiesFor).
-var advertisedCapabilities = []string{"telemetry", "systemd_status", "diagnostics"}
+// intersection. `host_signals` is always advertised and stays silent until hello_ack
+// includes it. `workloads` and `config_diffs` are not in this base list: capabilitiesFor
+// appends them only when the operator opted in locally.
+var advertisedCapabilities = []string{"telemetry", "systemd_status", "diagnostics", "host_signals"}
 
 // capabilitiesFor returns the capabilities this agent advertises for the given config:
-// the base set plus "config_diffs" only when controlled config diffs are enabled locally.
+// the base set, then "workloads" when either workload collector is enabled, then
+// "config_diffs" when controlled config diffs are enabled.
 func capabilitiesFor(cfg config) []string {
-	caps := make([]string, 0, len(advertisedCapabilities)+1)
+	caps := make([]string, 0, len(advertisedCapabilities)+2)
 	caps = append(caps, advertisedCapabilities...)
+	if cfg.WorkloadDocker || cfg.WorkloadSystemd {
+		caps = append(caps, "workloads")
+	}
 	if cfg.ConfigDiffs {
 		caps = append(caps, "config_diffs")
 	}
@@ -89,14 +94,17 @@ type helloAck struct {
 }
 
 // capabilitiesRequiringAck lists opt-in capabilities that must be explicitly confirmed in
-// hello_ack before the agent emits their frames (older Hubs without hello_ack or without
-// the capability never receive them).
+// hello_ack before the agent emits their frames. A missing ack leaves these off and keeps
+// the base advertised set; older Hubs that omit the name never receive the frames.
 var capabilitiesRequiringAck = map[string]bool{
+	"workloads":    true,
 	"config_diffs": true,
+	"host_signals": true,
 }
 
 // capabilitySet tracks the negotiated capabilities; before any ack it defaults to all
-// advertised base capabilities while holding back opt-in ack-gated ones like config_diffs.
+// advertised base capabilities while holding back opt-in ack-gated ones like workloads
+// and config_diffs.
 type capabilitySet struct {
 	mu         sync.Mutex
 	advertised []string
@@ -675,13 +683,45 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 		return
 	}
 
-	// One scheduler for every periodic frame. config_diffs is not held until hello_ack,
-	// so drift does not emit on connect. telemetry and systemd_status do, when negotiated.
-	// workload_inventory is registered on every connection and is not capability-gated.
-	// status "disabled" is sent when no collector is opted in: it is the capability
-	// statement, not a measured empty scan.
+	// One scheduler for every periodic frame. workloads and config_diffs are held until
+	// hello_ack lists them, so the scheduler's connect tick does not emit them. telemetry
+	// and systemd_status do, when negotiated. workload_inventory is sent only when a
+	// collector flag is on and the ack includes workloads: ok, unsupported, or unavailable
+	// on that ack (the connect report) and again every workloadInterval. Flags off, or an
+	// ack that omits workloads, sends no frame at all, including no status "disabled" announcement.
 	drift := newDriftTracker()
 	poller := newSystemdPoller(time.Second)
+	// sendWorkloads collects and sends one inventory frame. The ack handler and the
+	// scheduler can both cross the connect boundary; busy/skipUntil collapses that into
+	// a single collection. Later interval ticks are farther apart than the skip window.
+	var workloadMu sync.Mutex
+	var workloadBusy bool
+	var workloadSkipUntil time.Time
+	sendWorkloads := func() bool {
+		workloadMu.Lock()
+		if workloadBusy || time.Now().Before(workloadSkipUntil) {
+			workloadMu.Unlock()
+			return true
+		}
+		workloadBusy = true
+		workloadMu.Unlock()
+		defer func() {
+			workloadMu.Lock()
+			workloadBusy = false
+			workloadSkipUntil = time.Now().Add(2 * time.Second)
+			workloadMu.Unlock()
+		}()
+		report := collectWorkloads(ctx, cfg, systemdManagerBooted(), runBoundedCommand, poller.command)
+		if ctx.Err() != nil {
+			return false
+		}
+		if err := conn.send(report); err != nil {
+			log.Printf("workload inventory send failed: %v", err)
+			return false
+		}
+		return true
+	}
+	hostSignals := newHostSignalCollector(cfg.ProcRoot, cfg.Interval)
 	tasks := []scheduledTask{
 		{
 			interval:   cfg.Interval,
@@ -724,14 +764,23 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 			},
 		},
 		{
-			interval: workloadInterval,
+			interval:   workloadInterval,
+			capability: "workloads",
+			run:        sendWorkloads,
+		},
+		{
+			interval:   cfg.Interval,
+			capability: "host_signals",
 			run: func() bool {
-				report := collectWorkloads(ctx, cfg, systemdManagerBooted(), runBoundedCommand, poller.command)
 				if ctx.Err() != nil {
 					return false
 				}
-				if err := conn.send(report); err != nil {
-					log.Printf("workload inventory send failed: %v", err)
+				frame := hostSignals.collect()
+				if ctx.Err() != nil {
+					return false
+				}
+				if err := conn.send(frame); err != nil {
+					log.Printf("host signals send failed: %v", err)
 					return false
 				}
 				return true
@@ -766,6 +815,11 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 			// Re-sync after negotiation so snapshots are only sent when the Hub actually
 			// negotiated "config_diffs" (no-op when nothing changed since connect).
 			if !drift.sync(conn, cfg, caps) {
+				return
+			}
+			// Emit the connect-time inventory once workloads is negotiated. The scheduler
+			// tick before this ack skipped it; sendWorkloads collapses an in-flight overlap.
+			if caps.has("workloads") && !sendWorkloads() {
 				return
 			}
 		case "diagnostic_request":
@@ -817,10 +871,10 @@ func commandResult(args ...string) (bool, string) {
 
 func inspect(cfg config, r diagnosticRequest) (bool, string) {
 	if r.Tool == "disk_usage" {
-		return commandResult("df", "-h", cfg.DiskPath)
+		return commandResult("df", "-P")
 	}
 	if r.Tool == "listening_ports" {
-		return commandResult("ss", "-lnt")
+		return listeningPorts()
 	}
 	if r.Tool == "docker_status" {
 		if !cfg.Docker {
@@ -835,9 +889,23 @@ func inspect(cfg config, r diagnosticRequest) (bool, string) {
 		if r.Tool == "service_status" {
 			return commandResult("systemctl", "is-active", r.Service)
 		}
-		return commandResult("journalctl", "-u", r.Service, "-n", "50", "--no-pager", "--output", "short-iso")
+		return commandResult("journalctl", "-u", r.Service, "--since", "-15min", "-n", "50", "--no-pager", "--output", "short-iso")
 	}
 	return false, "Unknown diagnostic tool"
+}
+
+// listeningPorts prefers ss -lntp so the owning process is visible. When that
+// command fails, ss -lnt still runs and the content says process owners are
+// unavailable. Both commands failing stays a failure.
+func listeningPorts() (bool, string) {
+	if ok, out := commandResult("ss", "-lntp"); ok {
+		return true, out
+	}
+	ok, out := commandResult("ss", "-lnt")
+	if !ok {
+		return false, out
+	}
+	return true, "Process owners unavailable.\n" + out
 }
 
 // redactRule pairs a secret pattern with its replacement; ${1} refers to capture group 1
