@@ -75,7 +75,11 @@ export async function readHostWorkloads(
     FROM agents a LEFT JOIN host_workload_reports r ON r.agent_id=a.id WHERE a.id=${agentId}`;
   if (!row) return null;
   const rows = await db<WorkloadRow[]>`SELECT id,agent_id,name,runtime,state,source,observed_at,cpu_percent,
-      memory_bytes::double precision AS memory_bytes
+      memory_bytes::double precision AS memory_bytes,
+      COALESCE(runtime = 'systemd' AND name IS NOT DISTINCT FROM (
+        SELECT unit FROM host_systemd_reports
+        WHERE agent_id=${agentId} AND status='observed' AND unit IS NOT NULL AND state IS NOT NULL
+      ), false) AS selected
     FROM host_services WHERE agent_id=${agentId} AND source=${source} ORDER BY runtime,name LIMIT ${WORKLOAD_LIST_LIMIT}`;
   const session = getSession(row.agent_id);
   const now = new Date();
@@ -92,7 +96,12 @@ export async function readHostWorkloads(
   const counts = { total: rows.length, running: 0, stopped: 0, failed: 0, unknown: 0 };
   const workloads = rows.map(w => {
     counts[w.state as WorkloadState] += 1;
-    return { ...w, observed_at: w.observed_at.toISOString(), freshness: fresh ? "fresh" as const : "stale" as const };
+    return {
+      ...w,
+      observed_at: w.observed_at.toISOString(),
+      freshness: fresh ? "fresh" as const : "stale" as const,
+      selected: w.runtime === "systemd" && w.selected === true,
+    };
   });
   return {
     agent_id: row.agent_id,
@@ -111,9 +120,12 @@ export async function readWorkloadList(
   const now = new Date();
   const [hostCount, rows, countRows, reportRows] = await Promise.all([
     db<{ count: number }[]>`SELECT COUNT(*)::int AS count FROM agents`,
-    db<WorkloadRow[]>`SELECT id,agent_id,name,runtime,state,source,observed_at,cpu_percent,
-        memory_bytes::double precision AS memory_bytes
-      FROM host_services WHERE source=${source} ORDER BY observed_at DESC,id LIMIT ${WORKLOAD_LIST_LIMIT}`,
+    db<WorkloadRow[]>`SELECT s.id,s.agent_id,s.name,s.runtime,s.state,s.source,s.observed_at,s.cpu_percent,
+        s.memory_bytes::double precision AS memory_bytes,
+        COALESCE(s.runtime = 'systemd' AND r.status = 'observed' AND r.unit IS NOT NULL AND r.state IS NOT NULL
+          AND s.name IS NOT DISTINCT FROM r.unit, false) AS selected
+      FROM host_services s LEFT JOIN host_systemd_reports r ON r.agent_id=s.agent_id
+      WHERE s.source=${source} ORDER BY s.observed_at DESC,s.id LIMIT ${WORKLOAD_LIST_LIMIT}`,
     db<WorkloadList["counts"][]>`SELECT COUNT(*)::int AS total,
         COUNT(*) FILTER (WHERE state='running')::int AS running,
         COUNT(*) FILTER (WHERE state='stopped')::int AS stopped,
@@ -125,7 +137,11 @@ export async function readWorkloadList(
   ]);
   const counts = countRows[0] ?? { total: 0, running: 0, stopped: 0, failed: 0, unknown: 0 };
   return {
-    workloads: rows.map(w => ({ ...w, observed_at: w.observed_at.toISOString() })),
+    workloads: rows.map(w => ({
+      ...w,
+      observed_at: w.observed_at.toISOString(),
+      selected: w.runtime === "systemd" && w.selected === true,
+    })),
     total: counts.total,
     hosts_total: Number(hostCount[0]?.count ?? 0),
     hosts_online: connectedAgentCount(),

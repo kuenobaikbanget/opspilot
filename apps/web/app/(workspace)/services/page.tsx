@@ -4,6 +4,7 @@ import { useState } from "react";
 import { AsciiLoading } from "../../../components/ascii-card-reveal";
 import { EndpointMonitors } from "../../../components/endpoint-monitors";
 import { HostSystemd } from "../../../components/host-systemd";
+import { HostWorkloads } from "../../../components/host-workloads";
 import { ButtonLink, Field, Panel, Select } from "../../../components/ui";
 import { WorkspaceIcon } from "../../../components/workspace-shell";
 import { useWorkspace } from "../workspace";
@@ -28,7 +29,7 @@ export default function ServicesPage() {
         <div className="panel-head">
           <div>
             <h2 id="services-workloads-title">Host workloads</h2>
-            <p className="muted">Only the systemd unit configured on the selected agent is monitored.</p>
+            <p className="muted">Measured workload inventory for the selected host. The systemd unit configured on the agent is highlighted when it appears in that inventory.</p>
           </div>
         </div>
         {hosts.length > 0 ? (
@@ -39,8 +40,12 @@ export default function ServicesPage() {
                 {hosts.map(host => <option value={host.id} key={host.id}>{host.hostname}</option>)}
               </Select>
             </Field>
-            {serviceHost ? <HostSystemd key={serviceHost.id} hostId={serviceHost.id} refreshKey={hostRefresh} />
-              : <p className="muted" role="status">The selected host is no longer in the loaded inventory.</p>}
+            {serviceHost ? (
+              <div style={{ display: "grid", gap: "var(--space-4)" }}>
+                <HostSystemd key={`${serviceHost.id}:systemd`} hostId={serviceHost.id} refreshKey={hostRefresh} />
+                <HostWorkloads key={`${serviceHost.id}:workloads`} hostId={serviceHost.id} refreshKey={hostRefresh} />
+              </div>
+            ) : <p className="muted" role="status">The selected host is no longer in the loaded inventory.</p>}
           </div>
         ) : !fleet && !fleetError ? <AsciiLoading label="Loading host inventory…" />
           : <p className="muted" role="status">{fleetError ? "Host inventory is unavailable." : "Connect a host to view its service observations."}</p>}

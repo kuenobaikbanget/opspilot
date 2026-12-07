@@ -753,6 +753,8 @@ export type Workload = {
   observed_at: string;
   cpu_percent: number | null;
   memory_bytes: number | null;
+  /** True only when this systemd row is the host's current observed unit. Not an agent wire field. */
+  selected: boolean;
 };
 
 /** Latest workload-inventory collection status for one host. */
