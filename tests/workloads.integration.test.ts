@@ -178,7 +178,11 @@ integration("Go wire, authenticated workload inventory frames and scoped reads i
       // and coexists with single-unit systemd reports sharing the same unit name.
       socket.send(JSON.stringify({ type: "systemd_status", version: 1, observedAt: okFrame.observedAt, status: "observed", unit: "nginx.service", state: "running" }));
       socket.send(JSON.stringify(okFrame));
-      const measured = await eventually(() => hostWorkloads(id), row => row.collection?.status === "ok" && row.workloads.length === 3, "live inventory");
+      const measured = await eventually(
+        () => hostWorkloads(id),
+        row => row.collection?.status === "ok" && row.workloads.length === 3 && row.workloads.some(workload => workload.selected),
+        "live inventory",
+      );
       expect(measured).toMatchObject({
         online: true,
         collection: { status: "ok", reason: null, skipped: [], current: true, observed_at: okFrame.observedAt },
@@ -186,17 +190,20 @@ integration("Go wire, authenticated workload inventory frames and scoped reads i
       });
       expect(measured.workloads).toContainEqual(expect.objectContaining({
         name: "web", runtime: "docker", state: "running", source: "agent_workloads", freshness: "fresh",
-        cpu_percent: 1.5, memory_bytes: 67108864, observed_at: okFrame.observedAt,
+        cpu_percent: 1.5, memory_bytes: 67108864, observed_at: okFrame.observedAt, selected: false,
       }));
       expect(measured.workloads).toContainEqual(expect.objectContaining({
         name: "nginx.service", runtime: "systemd", state: "stopped", freshness: "fresh",
-        cpu_percent: null, memory_bytes: null,
+        cpu_percent: null, memory_bytes: null, selected: true,
       }));
       expect(measured.workloads).toContainEqual(expect.objectContaining({
         name: "nginx.service", runtime: "docker", state: "running", source: "agent_workloads", freshness: "fresh",
+        selected: false,
       }));
       const systemdStatus = await (await api(`/api/hosts/${id}/services`)).json();
       expect(systemdStatus.service).toMatchObject({ name: "nginx.service", source: "agent_systemd", state: "running" });
+      expect((await db<{ count: number }[]>`SELECT COUNT(*)::int AS count FROM host_services WHERE agent_id=${id} AND source='agent_systemd'`)[0].count).toBe(0);
+      expect((await db<{ count: number }[]>`SELECT COUNT(*)::int AS count FROM host_services WHERE agent_id=${id} AND source='agent_workloads'`)[0].count).toBe(3);
       const fleet = await fleetWorkloads();
       expect(fleet).toMatchObject({
         total: 3, hosts_total: 3, hosts_online: 1, hosts_collecting: 1,
@@ -204,6 +211,8 @@ integration("Go wire, authenticated workload inventory frames and scoped reads i
         limit: 200, stale_after_seconds: 120,
       });
       expect(fleet.workloads).toHaveLength(3);
+      expect(fleet.workloads.every(row => typeof row.selected === "boolean")).toBe(true);
+      expect(fleet.workloads).toContainEqual(expect.objectContaining({ name: "nginx.service", runtime: "systemd", selected: true }));
 
       // A newer successful scan replaces the row set; an older frame cannot overwrite it.
       const next = frame({ status: "ok", workloads: [{ name: "web", runtime: "docker", state: "failed", cpuPercent: 0, memoryBytes: 0 }] }, new Date(Date.now() + 1000).toISOString());

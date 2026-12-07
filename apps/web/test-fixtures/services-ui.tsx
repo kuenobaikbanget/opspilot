@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { AppRouterContext, type AppRouterInstance } from "next/dist/shared/lib/app-router-context.shared-runtime";
 import { PathnameContext } from "next/dist/shared/lib/hooks-client-context.shared-runtime";
-import type { EndpointMonitor, HostList, HostSystemdStatus } from "../../../packages/contracts/src/index";
+import type { EndpointMonitor, HostList, HostSystemdStatus, HostWorkloads } from "../../../packages/contracts/src/index";
 import WorkspaceLayout from "../app/(workspace)/layout";
 import ServicesPage from "../app/(workspace)/services/page";
 import NewMonitorPage from "../app/(workspace)/new-monitor/page";
@@ -97,6 +97,42 @@ const systemd = (id: string): HostSystemdStatus => id === webId
       },
     };
 
+const workloadPayload = (id: string): HostWorkloads => {
+  const checked_at = iso(now());
+  if (scenario === "workloads-unreported") {
+    return {
+      agent_id: id, online: id === webId, checked_at, collection: null, workloads: [],
+      counts: { total: 0, running: 0, stopped: 0, failed: 0, unknown: 0 },
+    };
+  }
+  if (id !== webId) {
+    return {
+      agent_id: id, online: false, checked_at,
+      collection: { status: "disabled", reason: null, skipped: [], observed_at: iso(now() - 600_000), current: false },
+      workloads: [],
+      counts: { total: 0, running: 0, stopped: 0, failed: 0, unknown: 0 },
+    };
+  }
+  const observed_at = iso(now());
+  return {
+    agent_id: id, online: true, checked_at,
+    collection: { status: "ok", reason: null, skipped: [], observed_at, current: true },
+    workloads: [
+      {
+        id: "w0000000-0000-4000-8000-000000000001", agent_id: id, name: "storefront-api.service",
+        runtime: "systemd", state: "running", source: "agent_workloads", observed_at,
+        cpu_percent: null, memory_bytes: null, freshness: "fresh", selected: true,
+      },
+      {
+        id: "w0000000-0000-4000-8000-000000000002", agent_id: id, name: "edge-proxy",
+        runtime: "docker", state: "running", source: "agent_workloads", observed_at,
+        cpu_percent: 1.5, memory_bytes: 4096, freshness: "fresh", selected: false,
+      },
+    ],
+    counts: { total: 2, running: 2, stopped: 0, failed: 0, unknown: 0 },
+  };
+};
+
 const fixtureFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(String(input), window.location.href);
   const path = url.pathname;
@@ -121,6 +157,8 @@ const fixtureFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     };
     return json({ endpoint: updated });
   }
+  const hostWorkloads = /^\/api\/hosts\/([^/]+)\/workloads$/.exec(path);
+  if (hostWorkloads) return json(workloadPayload(hostWorkloads[1]));
   const hostServices = /^\/api\/hosts\/([^/]+)\/services$/.exec(path);
   if (hostServices) {
     if (hostServices[1] === backupId && backupServicesStatus !== 200) return json({ error: "Host not found" }, backupServicesStatus);
@@ -165,6 +203,7 @@ function renderRoute(pathname: string) {
 
 const snapshot = () => ({
   workloads: document.querySelector('[aria-labelledby="services-workloads-title"]')?.textContent,
+  selectedWorkloads: [...document.querySelectorAll("[data-selected='true']")].map(element => element.textContent),
   endpointPanel: document.querySelector('[aria-labelledby="services-endpoints-title"]')?.textContent,
   inspector: document.querySelector(".services-endpoint-inspector")?.textContent,
   alerts: [...document.querySelectorAll('[role="alert"]')].map(element => element.textContent),
@@ -219,6 +258,10 @@ try {
       break;
     }
     case "empty": {
+      console.log(JSON.stringify(snapshot()));
+      break;
+    }
+    case "workloads-unreported": {
       console.log(JSON.stringify(snapshot()));
       break;
     }
