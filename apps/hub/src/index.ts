@@ -3,6 +3,7 @@ import { isDevLoopbackInstallEnabled, loadHttpsAgentInstaller, readAgentInstallC
 import {
   agentAdminRoutes,
   authenticateAgent,
+  closeAgentSocket,
   enrollAgent,
   socketClosed,
   socketHeartbeat,
@@ -12,9 +13,9 @@ import {
 } from "./agents";
 import { authenticateRequest, authRoutes, checkCsrfToken, isAuthDisabled } from "./auth";
 import { changeRoutes } from "./changes";
-import { db } from "./db";
+import { audit, db } from "./db";
 import { driftRoutes } from "./drift";
-import { hostLifecycleRoutes } from "./host-lifecycle";
+import { createHostLifecycleRoutes } from "./host-lifecycle";
 import { hostRoutes } from "./hosts";
 import { apiError, body, HttpError, invalid, j } from "./http";
 import { incidentRoutes } from "./incidents";
@@ -27,6 +28,7 @@ import { systemdRoutes } from "./systemd";
 import { workloadRoutes } from "./workloads";
 
 const port = Number(process.env.PORT || 3001);
+const hostLifecycleRoutes = createHostLifecycleRoutes({ db, audit, closeAgentSocket });
 if (process.env.NODE_ENV === "production" && !process.env.ADMIN_PASSWORD_HASH) {
   throw new Error("ADMIN_PASSWORD_HASH required in production");
 }

@@ -1,8 +1,18 @@
+import type { SQL } from "bun";
 import { WS_CLOSE_AGENT_REVOKED } from "@opspilot/contracts";
 import type { DeleteHostResponse } from "@opspilot/contracts/host-lifecycle";
-import { closeAgentSocket } from "./agents";
-import { audit, db } from "./db";
 import { aiOrigin, j, invalid, urlUUID } from "./http";
+
+/**
+ * Dependencies for host deletion. Passed in so unit tests can supply fakes
+ * without Bun's process-global `mock.module`, which is never restored and leaks
+ * into every other file in the same `bun test` process.
+ */
+export type HostLifecycleDeps = {
+  db: SQL;
+  audit: (action: string, targetId: string | null, data?: object) => Promise<void>;
+  closeAgentSocket: (agentId: string, code: number, reason: string) => boolean;
+};
 
 /**
  * Guard for `DELETE /api/hosts/:id`: the request must carry exactly the configured
@@ -24,20 +34,22 @@ export function guardDeleteHost(req: Request, id: string): Response | null {
  * deletes or in-flight WebSocket reconnects cannot race), then closes any active
  * WebSocket and writes a non-secret audit event.
  */
-export async function hostLifecycleRoutes(req: Request, path: string, method: string): Promise<Response | null> {
-  const match = path.match(/^\/api\/hosts\/([^/]+)$/);
-  if (match && method === "DELETE") {
-    const id = match[1];
-    const guard = guardDeleteHost(req, id);
-    if (guard) return guard;
-    const deleted = await db<{ id: string; hostname: string }[]>`DELETE FROM agents WHERE id=${id} RETURNING id,hostname`;
-    if (!deleted.length) {
-      return invalid("Host not found", 404);
+export function createHostLifecycleRoutes(deps: HostLifecycleDeps) {
+  return async function hostLifecycleRoutes(req: Request, path: string, method: string): Promise<Response | null> {
+    const match = path.match(/^\/api\/hosts\/([^/]+)$/);
+    if (match && method === "DELETE") {
+      const id = match[1];
+      const guard = guardDeleteHost(req, id);
+      if (guard) return guard;
+      const deleted = await deps.db<{ id: string; hostname: string }[]>`DELETE FROM agents WHERE id=${id} RETURNING id,hostname`;
+      if (!deleted.length) {
+        return invalid("Host not found", 404);
+      }
+      deps.closeAgentSocket(id, WS_CLOSE_AGENT_REVOKED, "Host deleted");
+      await deps.audit("host.deleted", id, { hostname: deleted[0].hostname });
+      const response: DeleteHostResponse = { ok: true, id };
+      return j(response, 200);
     }
-    closeAgentSocket(id, WS_CLOSE_AGENT_REVOKED, "Host deleted");
-    await audit("host.deleted", id, { hostname: deleted[0].hostname });
-    const response: DeleteHostResponse = { ok: true, id };
-    return j(response, 200);
-  }
-  return null;
+    return null;
+  };
 }

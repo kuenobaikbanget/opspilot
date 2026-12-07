@@ -1,10 +1,8 @@
-import { expect, mock, test } from "bun:test";
+import type { SQL } from "bun";
+import { expect, test } from "bun:test";
+import { createHostLifecycleRoutes, guardDeleteHost } from "../apps/hub/src/host-lifecycle";
 
-// Hub modules validate env at import time; the pools they create are never used here
-// because db/agents are mocked below before host-lifecycle is imported.
-process.env.DATABASE_URL = "postgres://opspilot:opspilot@127.0.0.1:5433/opspilot";
-process.env.SESSION_SECRET = "opspilot-host-lifecycle-unit-session-secret";
-process.env.NODE_ENV = "test";
+// aiOrigin reads ALLOWED_ORIGIN on each request.
 process.env.ALLOWED_ORIGIN = "https://ops.example.test";
 
 const {
@@ -147,10 +145,9 @@ test("planInvestigationTools skips malformed or unsafe unit names", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Hub: DELETE /api/hosts/:id guard and route (db + agents mocked)
+// Hub: DELETE /api/hosts/:id guard and route (db, audit, and socket fakes)
 // ---------------------------------------------------------------------------
 
-const HUB = new URL("../apps/hub/src/", import.meta.url).pathname;
 const VALID_ID = "a0000000-0000-4000-8000-0000000000a1";
 
 type AuditCall = { action: string; targetId: string | null; data: object };
@@ -176,23 +173,18 @@ const fakeDb = Object.assign(
   { close: async () => {}, begin: async (fn: (tx: unknown) => Promise<unknown>) => fn(fakeDb) },
 );
 
-mock.module(`${HUB}db.ts`, () => ({
-  db: fakeDb,
+const hostLifecycleRoutes = createHostLifecycleRoutes({
+  db: fakeDb as unknown as SQL,
   audit: async (action: string, targetId: string | null, data: object = {}) => {
     events.push(`audit:${action}`);
     auditCalls.push({ action, targetId, data });
   },
-  hashSecret: (s: string) => `hashed:${s}`,
-}));
-mock.module(`${HUB}agents.ts`, () => ({
   closeAgentSocket: (id: string, code: number, reason: string) => {
     events.push("closeAgentSocket");
     socketClosures.push({ id, code, reason });
     return true;
   },
-}));
-
-const { guardDeleteHost, hostLifecycleRoutes } = await import(`${HUB}host-lifecycle.ts`);
+});
 
 const deleteRequest = (id: string, origin?: string) =>
   new Request(`http://hub.test/api/hosts/${id}`, {
