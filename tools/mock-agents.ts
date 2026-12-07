@@ -195,22 +195,18 @@ async function seedMockDatabase(sql: SQL, seedOnly: boolean) {
       if (host.systemd && (seedOnly || !host.connect)) {
         const observedAt = new Date(nowMs - host.ageMs);
         const status = host.systemd.kind;
+        const unit = host.systemd.kind === "disabled" ? null : host.systemd.unit;
+        const state = host.systemd.kind === "observed" ? host.systemd.state : null;
         await tx`
-          INSERT INTO host_systemd_reports(agent_id, session_id, status, observed_at)
-          VALUES(${host.id}, ${mockId(8, Number(host.id.slice(-2)))}, ${status}, ${observedAt})
+          INSERT INTO host_systemd_reports(agent_id, session_id, status, observed_at, unit, state)
+          VALUES(${host.id}, ${mockId(8, Number(host.id.slice(-2)))}, ${status}, ${observedAt}, ${unit}, ${state})
           ON CONFLICT (agent_id) DO UPDATE SET
             status=excluded.status,
+            unit=excluded.unit,
+            state=excluded.state,
             observed_at=GREATEST(host_systemd_reports.observed_at, excluded.observed_at)
         `;
-        if (host.systemd.kind === "observed") {
-          await tx`
-            INSERT INTO host_services(agent_id, name, runtime, state, source, observed_at)
-            VALUES(${host.id}, ${host.systemd.unit}, 'systemd', ${host.systemd.state}, 'agent_systemd', ${observedAt})
-            ON CONFLICT (agent_id, source, runtime, name) DO UPDATE SET
-              state=excluded.state,
-              observed_at=GREATEST(host_services.observed_at, excluded.observed_at)
-          `;
-        }
+        await tx`DELETE FROM host_services WHERE agent_id=${host.id} AND source='agent_systemd'`;
       }
     }
 
