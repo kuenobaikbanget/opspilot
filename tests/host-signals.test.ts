@@ -1,0 +1,132 @@
+import { expect, test } from "bun:test";
+import { readdir } from "node:fs/promises";
+import { join } from "node:path";
+import { AGENT_CAPABILITIES, negotiateCapabilities, parseAgentHello, parseHostSignals } from "../packages/contracts/src/index";
+
+const root = new URL("../", import.meta.url).pathname;
+const now = Date.parse("2026-12-07T12:00:00.000Z");
+const observedAt = "2026-12-07T12:00:00.000Z";
+
+const ok = {
+  type: "host_signals",
+  version: 1,
+  observedAt,
+  status: "ok",
+  load: { load1: 0.5, load5: 0.25, load15: 0.1 },
+  os: { sysname: "Linux", release: "6.8.0", machine: "x86_64", distro: "Ubuntu 24.04" },
+  mounts: [{ mountpoint: "/", fstype: "ext4", totalBytes: 1000, usedBytes: 250, usedPercent: 25 }],
+  interfaces: [{ name: "eth0", rxBytes: 1100, txBytes: 2050, rxBytesPerSec: 100, txBytesPerSec: 50, rateStatus: "ok" }],
+};
+
+test("host_signals is appended after config_diffs and is not workloads", () => {
+  expect(AGENT_CAPABILITIES).toEqual(["telemetry", "systemd_status", "diagnostics", "config_diffs", "host_signals"]);
+  expect(parseAgentHello({
+    type: "hello",
+    protocolVersion: 2,
+    agentVersion: "0.1.0",
+    capabilities: ["shell", "host_signals", "host_signals", "telemetry"],
+  })?.capabilities).toEqual(["host_signals", "telemetry"]);
+  expect(negotiateCapabilities(["host_signals", "telemetry"])).toEqual(["telemetry", "host_signals"]);
+});
+
+test("parseHostSignals accepts an exact ok frame and an unavailable frame", () => {
+  expect(parseHostSignals(ok, now)).toEqual(ok);
+  expect(parseHostSignals({
+    type: "host_signals", version: 1, observedAt, status: "ok",
+    load: null, os: null, mounts: [], interfaces: null,
+  }, now)?.status).toBe("ok");
+  expect(parseHostSignals({
+    type: "host_signals", version: 1, observedAt, status: "unavailable", reason: "probe_failed",
+  }, now)).toEqual({ type: "host_signals", version: 1, observedAt, status: "unavailable", reason: "probe_failed" });
+  expect(parseHostSignals({
+    ...ok,
+    mounts: [{ mountpoint: "/empty", fstype: "ext4", totalBytes: 0, usedBytes: 0, usedPercent: null }],
+    interfaces: [{ name: "eth0", rxBytes: 4000, txBytes: 8000, rxBytesPerSec: null, txBytesPerSec: null, rateStatus: "unavailable" }],
+  }, now)?.status).toBe("ok");
+});
+
+test("parseHostSignals drops extra keys, a zero usedPercent, and a zero rate on reset", () => {
+  expect(parseHostSignals({ ...ok, extra: true }, now)).toBeNull();
+  expect(parseHostSignals({
+    ...ok,
+    mounts: [{ mountpoint: "/empty", fstype: "ext4", totalBytes: 0, usedBytes: 0, usedPercent: 0 }],
+  }, now)).toBeNull();
+  expect(parseHostSignals({
+    ...ok,
+    interfaces: [{ name: "eth0", rxBytes: 4000, txBytes: 8000, rxBytesPerSec: 0, txBytesPerSec: 0, rateStatus: "unavailable" }],
+  }, now)).toBeNull();
+  expect(parseHostSignals({
+    type: "host_signals", version: 1, observedAt, status: "ok",
+    load: null, os: null, mounts: null, interfaces: null,
+  }, now)).toBeNull();
+  expect(parseHostSignals({ ...ok, status: "observed" }, now)).toBeNull();
+  expect(parseHostSignals({ ...ok, observedAt: "2026-12-07T12:00:00Z" }, now)).toBeNull();
+  expect(parseHostSignals({ type: "host_signals", version: 1, observedAt, status: "unavailable", reason: "command_failed" }, now)).toBeNull();
+});
+
+test("019_host_signals.sql is the last listed migration and does not touch metric samples", async () => {
+  const names = (await readdir(join(root, "infra/db"))).filter((name) => /^\d+_.+\.sql$/.test(name)).sort();
+  expect(names.at(-1)).toBe("019_host_signals.sql");
+  expect(names).not.toContain("018_host_signals.sql");
+  const source = await Bun.file(join(root, "tests/ai-provider-migrations.integration.test.ts")).text();
+  const list = source.match(/const migrationNames = \[([\s\S]*?)\];/)?.[1] ?? "";
+  const listed = [...list.matchAll(/"(\d+_[^"]+\.sql)"/g)].map((match) => match[1]);
+  expect(listed.at(-1)).toBe("019_host_signals.sql");
+  expect(listed).toEqual(names);
+  const sql = await Bun.file(join(root, "infra/db/019_host_signals.sql")).text();
+  expect(sql).toContain("host_signal_reports");
+  expect(sql.toLowerCase()).not.toContain("metric_samples");
+});
+
+test("unauthenticated GET /api/hosts/:id/signals is 401", async () => {
+  const hub = Bun.spawn([process.execPath, "--no-env-file", "-e", `
+    const serve = Bun.serve;
+    Bun.serve = options => serve({ ...options, hostname: "127.0.0.1" });
+    await import("./apps/hub/src/index.ts");
+  `], {
+    cwd: root,
+    stdout: "pipe",
+    stderr: "pipe",
+    env: {
+      PATH: process.env.PATH ?? "",
+      HOME: process.env.HOME ?? "/tmp",
+      DATABASE_URL: "postgres://127.0.0.1:1/opspilot_host_signals_unused",
+      PORT: "0",
+      NODE_ENV: "development",
+      SESSION_SECRET: "disposable-host-signals-route-test-secret",
+      COOKIE_SECURE: "false",
+    },
+  });
+  let stderr = "";
+  const stderrTask = new Response(hub.stderr).text().then((text) => { stderr = text; });
+  try {
+    const reader = hub.stdout.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    let port = "";
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline && !port) {
+      const next = await Promise.race([
+        reader.read(),
+        new Promise<{ done: true; value?: undefined }>((resolve) => setTimeout(() => resolve({ done: true }), 200)),
+      ]);
+      if (next.value) buf += decoder.decode(next.value);
+      port = buf.match(/localhost:(\d+)/)?.[1] ?? "";
+      if (next.done && !port) break;
+    }
+    await reader.cancel().catch(() => {});
+    if (!port) {
+      hub.kill(9);
+      await hub.exited;
+      await stderrTask;
+      throw new Error(`Hub did not listen. ${stderr}`);
+    }
+    const response = await fetch(`http://127.0.0.1:${port}/api/hosts/d0000000-0000-4000-8000-000000000001/signals`);
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual({ error: "Unauthorized" });
+  } finally {
+    hub.kill(9);
+    await hub.exited;
+    await stderrTask;
+  }
+}, 20_000);

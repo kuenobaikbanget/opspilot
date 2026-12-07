@@ -270,8 +270,9 @@ export const MIN_PROTOCOL_VERSION = 1;
  * Capabilities an agent may advertise; the Hub negotiates the intersection with this list.
  * `config_diffs` is opt-in: agents only advertise it when OPSPILOT_CONFIG_DIFFS=true, and
  * older agents that never advertise it simply keep hash-only drift tracking.
+ * `host_signals` is a separate read-only frame. Hubs that do not know the name ignore it.
  */
-export const AGENT_CAPABILITIES = ["telemetry", "systemd_status", "diagnostics", "config_diffs"] as const;
+export const AGENT_CAPABILITIES = ["telemetry", "systemd_status", "diagnostics", "config_diffs", "host_signals"] as const;
 
 /** Union of advertised agent capability names. */
 export type AgentCapability = (typeof AGENT_CAPABILITIES)[number];
@@ -935,3 +936,16 @@ export * from "./privacy";
 // Memory deduplication and provenance: canonical incident memories, source
 // attribution, per-investigation retrieved-memory attribution and the merge parser.
 export * from "./memory-provenance";
+
+export {
+  HOST_SIGNALS_STALE_AFTER_SECONDS,
+  MAX_HOST_SIGNALS_BYTES,
+  parseHostSignals,
+  type HostInterfaceRate,
+  type HostLoad,
+  type HostMount,
+  type HostOsIdentity,
+  type HostSignalUnavailableReason,
+  type HostSignalsReport,
+  type HostSignalsSnapshot,
+} from "./host-signals";

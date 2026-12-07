@@ -60,9 +60,10 @@ const protocolVersion = 2
 var agentVersion = "0.1.0"
 
 // advertisedCapabilities lists what this agent can do by default; the Hub negotiates the
-// intersection. `config_diffs` is appended only when the operator opted in via
+// intersection. `host_signals` is always advertised and stays silent until hello_ack
+// includes it. `config_diffs` is appended only when the operator opted in via
 // OPSPILOT_CONFIG_DIFFS=true (see capabilitiesFor).
-var advertisedCapabilities = []string{"telemetry", "systemd_status", "diagnostics"}
+var advertisedCapabilities = []string{"telemetry", "systemd_status", "diagnostics", "host_signals"}
 
 // capabilitiesFor returns the capabilities this agent advertises for the given config:
 // the base set plus "config_diffs" only when controlled config diffs are enabled locally.
@@ -93,6 +94,7 @@ type helloAck struct {
 // the capability never receive them).
 var capabilitiesRequiringAck = map[string]bool{
 	"config_diffs": true,
+	"host_signals": true,
 }
 
 // capabilitySet tracks the negotiated capabilities; before any ack it defaults to all
@@ -682,6 +684,7 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 	// statement, not a measured empty scan.
 	drift := newDriftTracker()
 	poller := newSystemdPoller(time.Second)
+	hostSignals := newHostSignalCollector(cfg.ProcRoot, cfg.Interval)
 	tasks := []scheduledTask{
 		{
 			interval:   cfg.Interval,
@@ -732,6 +735,24 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 				}
 				if err := conn.send(report); err != nil {
 					log.Printf("workload inventory send failed: %v", err)
+					return false
+				}
+				return true
+			},
+		},
+		{
+			interval:   cfg.Interval,
+			capability: "host_signals",
+			run: func() bool {
+				if ctx.Err() != nil {
+					return false
+				}
+				frame := hostSignals.collect()
+				if ctx.Err() != nil {
+					return false
+				}
+				if err := conn.send(frame); err != nil {
+					log.Printf("host signals send failed: %v", err)
 					return false
 				}
 				return true

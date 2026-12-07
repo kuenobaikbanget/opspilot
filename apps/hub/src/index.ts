@@ -15,6 +15,7 @@ import { changeRoutes } from "./changes";
 import { db } from "./db";
 import { driftRoutes } from "./drift";
 import { hostLifecycleRoutes } from "./host-lifecycle";
+import { hostSignalRoutes } from "./host-signals";
 import { hostRoutes } from "./hosts";
 import { apiError, body, HttpError, invalid, j } from "./http";
 import { incidentRoutes } from "./incidents";
@@ -112,6 +113,8 @@ async function router(req: Request, remote?: RemoteInfo): Promise<Response> {
   if (systemdResponse) return systemdResponse;
   const workloadResponse = await workloadRoutes(req, path, method);
   if (workloadResponse) return workloadResponse;
+  const hostSignalResponse = await hostSignalRoutes(req, path, method);
+  if (hostSignalResponse) return hostSignalResponse;
   const driftResponse = await driftRoutes(req, path, method);
   if (driftResponse) return driftResponse;
   const changeResponse = await changeRoutes(req, path, method);
