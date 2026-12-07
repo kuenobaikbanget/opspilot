@@ -140,6 +140,7 @@ test("package import command ignores retained .env but validates explicitly expo
       "packages/contracts/src/index.ts",
       "packages/contracts/src/drift.ts",
       "packages/contracts/src/changes.ts",
+      "packages/contracts/src/host-signals.ts",
       "packages/contracts/src/memory.ts",
       "packages/contracts/src/memory-provenance.ts",
       "packages/contracts/src/privacy.ts",

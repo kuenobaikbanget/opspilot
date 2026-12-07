@@ -62,8 +62,11 @@ export function urlUUID(s: string): boolean {
 export const apiError = (error: string, code: string, status = 400) =>
   j({ error, code }, status);
 
-export function aiOrigin(req: Request): Response | null {
-  return req.headers.get("origin") === (process.env.ALLOWED_ORIGIN || "http://localhost:3000")
+export function aiOrigin(
+  req: Request,
+  allowedOrigin = process.env.ALLOWED_ORIGIN || "http://localhost:3000",
+): Response | null {
+  return req.headers.get("origin") === allowedOrigin
     ? null
     : apiError("Forbidden origin", "forbidden_origin", 403);
 }

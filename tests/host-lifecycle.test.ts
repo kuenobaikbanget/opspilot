@@ -1,13 +1,6 @@
-import { expect, mock, test } from "bun:test";
-
-// Hub modules validate env at import time; the pools they create are never used here
-// because db/agents are mocked below before host-lifecycle is imported.
-process.env.DATABASE_URL = "postgres://opspilot:opspilot@127.0.0.1:5433/opspilot";
-process.env.SESSION_SECRET = "opspilot-host-lifecycle-unit-session-secret";
-process.env.NODE_ENV = "test";
-process.env.ALLOWED_ORIGIN = "https://ops.example.test";
-
-const {
+import { expect, test } from "bun:test";
+import type { SQL } from "bun";
+import {
   LIST_DEFAULT_LIMIT,
   LIST_MAX_LIMIT,
   HOST_QUERY_MAX_LENGTH,
@@ -19,9 +12,10 @@ const {
   parseListQuery,
   parseResolveIncidentRequest,
   planInvestigationTools,
-} = await import("../packages/contracts/src/host-lifecycle");
-const { WS_CLOSE_AGENT_REVOKED } = await import("../packages/contracts/src/index");
-const { sessionPermissions } = await import("../apps/web/components/session-manager");
+} from "../packages/contracts/src/host-lifecycle";
+import { WS_CLOSE_AGENT_REVOKED } from "../packages/contracts/src/index";
+import { sessionPermissions } from "../apps/web/components/session-manager";
+import { guardDeleteHost, hostLifecycleRoutes, type HostLifecycleDeps } from "../apps/hub/src/host-lifecycle";
 
 const params = (entries: Record<string, string>) => ({
   get: (name: string) => (name in entries ? entries[name] : null),
@@ -147,52 +141,52 @@ test("planInvestigationTools skips malformed or unsafe unit names", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Hub: DELETE /api/hosts/:id guard and route (db + agents mocked)
+// Hub: DELETE /api/hosts/:id guard and route (dependencies injected, no global mocks)
 // ---------------------------------------------------------------------------
 
-const HUB = new URL("../apps/hub/src/", import.meta.url).pathname;
 const VALID_ID = "a0000000-0000-4000-8000-0000000000a1";
+const ALLOWED_ORIGIN = "https://ops.example.test";
 
 type AuditCall = { action: string; targetId: string | null; data: object };
-const auditCalls: AuditCall[] = [];
-const dbStatements: string[] = [];
-const socketClosures: { id: string; code: number; reason: string }[] = [];
-let hostRow: { id: string; hostname: string } | null = { id: VALID_ID, hostname: "web-01" };
 
-const events: string[] = [];
+function makeLifecycleFixture(initialHost: { id: string; hostname: string } | null = { id: VALID_ID, hostname: "web-01" }) {
+  const auditCalls: AuditCall[] = [];
+  const dbStatements: string[] = [];
+  const socketClosures: { id: string; code: number; reason: string }[] = [];
+  const events: string[] = [];
+  let hostRow = initialHost ? { ...initialHost } : null;
 
-const fakeDb = Object.assign(
-  (strings: TemplateStringsArray, ..._values: unknown[]) => {
-    const sql = strings.join("?");
-    dbStatements.push(sql);
-    events.push(`db:${sql.trim().split(/\s+/)[0]}`);
-    if (/DELETE FROM agents WHERE id=/.test(sql) && /RETURNING/i.test(sql)) {
-      const deleted = hostRow ? [{ ...hostRow }] : [];
-      hostRow = null;
-      return Promise.resolve(deleted);
-    }
-    return Promise.resolve([]);
-  },
-  { close: async () => {}, begin: async (fn: (tx: unknown) => Promise<unknown>) => fn(fakeDb) },
-);
+  const fakeDb = Object.assign(
+    (strings: TemplateStringsArray, ..._values: unknown[]) => {
+      const sql = strings.join("?");
+      dbStatements.push(sql);
+      events.push(`db:${sql.trim().split(/\s+/)[0]}`);
+      if (/DELETE FROM agents WHERE id=/.test(sql) && /RETURNING/i.test(sql)) {
+        const deleted = hostRow ? [{ ...hostRow }] : [];
+        hostRow = null;
+        return Promise.resolve(deleted);
+      }
+      return Promise.resolve([]);
+    },
+    { close: async () => {}, begin: async (fn: (tx: unknown) => Promise<unknown>) => fn(fakeDb) },
+  ) as unknown as SQL;
 
-mock.module(`${HUB}db.ts`, () => ({
-  db: fakeDb,
-  audit: async (action: string, targetId: string | null, data: object = {}) => {
-    events.push(`audit:${action}`);
-    auditCalls.push({ action, targetId, data });
-  },
-  hashSecret: (s: string) => `hashed:${s}`,
-}));
-mock.module(`${HUB}agents.ts`, () => ({
-  closeAgentSocket: (id: string, code: number, reason: string) => {
-    events.push("closeAgentSocket");
-    socketClosures.push({ id, code, reason });
-    return true;
-  },
-}));
+  const deps: HostLifecycleDeps = {
+    db: fakeDb,
+    audit: async (action: string, targetId: string | null, data: object = {}) => {
+      events.push(`audit:${action}`);
+      auditCalls.push({ action, targetId, data });
+    },
+    closeAgentSocket: (id: string, code: number, reason: string) => {
+      events.push("closeAgentSocket");
+      socketClosures.push({ id, code, reason });
+      return true;
+    },
+    allowedOrigin: ALLOWED_ORIGIN,
+  };
 
-const { guardDeleteHost, hostLifecycleRoutes } = await import(`${HUB}host-lifecycle.ts`);
+  return { deps, auditCalls, dbStatements, socketClosures, events };
+}
 
 const deleteRequest = (id: string, origin?: string) =>
   new Request(`http://hub.test/api/hosts/${id}`, {
@@ -202,25 +196,26 @@ const deleteRequest = (id: string, origin?: string) =>
 
 test("guardDeleteHost requires the exact ALLOWED_ORIGIN, rejecting absent or mismatched Origin", () => {
   // Absent Origin is rejected here (stricter than the generic state-changing check).
-  expect(guardDeleteHost(deleteRequest(VALID_ID), VALID_ID)?.status).toBe(403);
-  expect(guardDeleteHost(deleteRequest(VALID_ID, "https://evil.example"), VALID_ID)?.status).toBe(403);
-  expect(guardDeleteHost(deleteRequest(VALID_ID, "http://localhost:3000"), VALID_ID)?.status).toBe(403);
+  expect(guardDeleteHost(deleteRequest(VALID_ID), VALID_ID, ALLOWED_ORIGIN)?.status).toBe(403);
+  expect(guardDeleteHost(deleteRequest(VALID_ID, "https://evil.example"), VALID_ID, ALLOWED_ORIGIN)?.status).toBe(403);
+  expect(guardDeleteHost(deleteRequest(VALID_ID, "http://localhost:3000"), VALID_ID, ALLOWED_ORIGIN)?.status).toBe(403);
   // With the exact allowed origin, an invalid UUID is a 400 and a valid UUID passes.
-  expect(guardDeleteHost(deleteRequest(VALID_ID, process.env.ALLOWED_ORIGIN!), "not-a-uuid")?.status).toBe(400);
-  expect(guardDeleteHost(deleteRequest(VALID_ID, process.env.ALLOWED_ORIGIN!), VALID_ID)).toBeNull();
+  expect(guardDeleteHost(deleteRequest(VALID_ID, ALLOWED_ORIGIN), "not-a-uuid", ALLOWED_ORIGIN)?.status).toBe(400);
+  expect(guardDeleteHost(deleteRequest(VALID_ID, ALLOWED_ORIGIN), VALID_ID, ALLOWED_ORIGIN)).toBeNull();
 });
 
 test("hostLifecycleRoutes ignores unrelated paths and methods", async () => {
-  expect(await hostLifecycleRoutes(new Request("http://hub.test/api/hosts"), "/api/hosts", "GET")).toBeNull();
-  expect(await hostLifecycleRoutes(deleteRequest(VALID_ID, process.env.ALLOWED_ORIGIN!), "/api/hosts", "POST")).toBeNull();
-  expect(await hostLifecycleRoutes(deleteRequest(VALID_ID, process.env.ALLOWED_ORIGIN!), "/api/other/a0000000-0000-4000-8000-0000000000a1", "DELETE")).toBeNull();
+  const { deps } = makeLifecycleFixture();
+  expect(await hostLifecycleRoutes(new Request("http://hub.test/api/hosts"), "/api/hosts", "GET", deps)).toBeNull();
+  expect(await hostLifecycleRoutes(deleteRequest(VALID_ID, ALLOWED_ORIGIN), "/api/hosts", "POST", deps)).toBeNull();
+  expect(await hostLifecycleRoutes(deleteRequest(VALID_ID, ALLOWED_ORIGIN), "/api/other/a0000000-0000-4000-8000-0000000000a1", "DELETE", deps)).toBeNull();
 });
 
 test("DELETE /api/hosts/:id rejects bad origin (403) and bad UUID (400) before touching the DB", async () => {
-  dbStatements.length = 0;
-  let res = await hostLifecycleRoutes(deleteRequest(VALID_ID, "https://evil.example"), `/api/hosts/${VALID_ID}`, "DELETE");
+  const { deps, dbStatements, socketClosures, auditCalls } = makeLifecycleFixture();
+  let res = await hostLifecycleRoutes(deleteRequest(VALID_ID, "https://evil.example"), `/api/hosts/${VALID_ID}`, "DELETE", deps);
   expect(res?.status).toBe(403);
-  res = await hostLifecycleRoutes(deleteRequest("nope", process.env.ALLOWED_ORIGIN!), "/api/hosts/nope", "DELETE");
+  res = await hostLifecycleRoutes(deleteRequest("nope", ALLOWED_ORIGIN), "/api/hosts/nope", "DELETE", deps);
   expect(res?.status).toBe(400);
   expect(dbStatements).toEqual([]);
   expect(socketClosures).toEqual([]);
@@ -228,11 +223,8 @@ test("DELETE /api/hosts/:id rejects bad origin (403) and bad UUID (400) before t
 });
 
 test("DELETE /api/hosts/:id returns 404 for an unknown host", async () => {
-  hostRow = null;
-  dbStatements.length = 0;
-  socketClosures.length = 0;
-  auditCalls.length = 0;
-  const res = await hostLifecycleRoutes(deleteRequest(VALID_ID, process.env.ALLOWED_ORIGIN!), `/api/hosts/${VALID_ID}`, "DELETE");
+  const { deps, dbStatements, socketClosures, auditCalls } = makeLifecycleFixture(null);
+  const res = await hostLifecycleRoutes(deleteRequest(VALID_ID, ALLOWED_ORIGIN), `/api/hosts/${VALID_ID}`, "DELETE", deps);
   expect(res?.status).toBe(404);
   expect(dbStatements.some(sql => /DELETE FROM agents/.test(sql))).toBe(true);
   expect(socketClosures).toEqual([]);
@@ -240,12 +232,8 @@ test("DELETE /api/hosts/:id returns 404 for an unknown host", async () => {
 });
 
 test("DELETE /api/hosts/:id atomically deletes first, then closes the socket and audits without secrets", async () => {
-  hostRow = { id: VALID_ID, hostname: "web-01" };
-  dbStatements.length = 0;
-  socketClosures.length = 0;
-  auditCalls.length = 0;
-  events.length = 0;
-  const res = await hostLifecycleRoutes(deleteRequest(VALID_ID, process.env.ALLOWED_ORIGIN!), `/api/hosts/${VALID_ID}`, "DELETE");
+  const { deps, dbStatements, socketClosures, auditCalls, events } = makeLifecycleFixture();
+  const res = await hostLifecycleRoutes(deleteRequest(VALID_ID, ALLOWED_ORIGIN), `/api/hosts/${VALID_ID}`, "DELETE", deps);
   expect(res?.status).toBe(200);
   expect(await res!.json()).toEqual({ ok: true, id: VALID_ID });
   expect(events).toEqual(["db:DELETE", "closeAgentSocket", "audit:host.deleted"]);
@@ -257,13 +245,10 @@ test("DELETE /api/hosts/:id atomically deletes first, then closes the socket and
 });
 
 test("DELETE /api/hosts/:id concurrent requests only succeed and audit once", async () => {
-  hostRow = { id: VALID_ID, hostname: "web-01" };
-  dbStatements.length = 0;
-  socketClosures.length = 0;
-  auditCalls.length = 0;
+  const { deps, socketClosures, auditCalls } = makeLifecycleFixture();
   const [r1, r2] = await Promise.all([
-    hostLifecycleRoutes(deleteRequest(VALID_ID, process.env.ALLOWED_ORIGIN!), `/api/hosts/${VALID_ID}`, "DELETE"),
-    hostLifecycleRoutes(deleteRequest(VALID_ID, process.env.ALLOWED_ORIGIN!), `/api/hosts/${VALID_ID}`, "DELETE"),
+    hostLifecycleRoutes(deleteRequest(VALID_ID, ALLOWED_ORIGIN), `/api/hosts/${VALID_ID}`, "DELETE", deps),
+    hostLifecycleRoutes(deleteRequest(VALID_ID, ALLOWED_ORIGIN), `/api/hosts/${VALID_ID}`, "DELETE", deps),
   ]);
   expect([r1?.status, r2?.status].sort()).toEqual([200, 404]);
   expect(socketClosures).toHaveLength(1);

@@ -7,6 +7,9 @@ import {
 import { agentSession } from "./agents";
 import { db } from "./db";
 import { apiError, j, urlUUID } from "./http";
+import { reportIsCurrent } from "./report-freshness";
+
+export { reportIsCurrent };
 
 const source = "agent_systemd";
 
@@ -75,16 +78,4 @@ export async function systemdRoutes(_req: Request, path: string, method: string)
   if (!urlUUID(id)) return apiError("Invalid host id", "invalid_request");
   const status = await readSystemdStatus(id, agentSession);
   return status ? j(status) : apiError("Host not found", "not_found", 404);
-}
-
-/** True when a stored report came from the agent's current socket and is inside the stale window. */
-export function reportIsCurrent(
-  sessionId: string | null,
-  currentSession: string | undefined,
-  observedAt: Date,
-  staleAfterSeconds: number,
-  now = new Date(),
-): boolean {
-  return sessionId !== null && sessionId === currentSession &&
-    now.getTime() - observedAt.getTime() <= staleAfterSeconds * 1000;
 }

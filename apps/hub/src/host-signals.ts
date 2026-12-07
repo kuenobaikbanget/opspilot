@@ -1,13 +1,18 @@
+import type { SQL } from "bun";
 import {
   HOST_SIGNALS_STALE_AFTER_SECONDS,
   parseHostSignals,
   type HostSignalsReport,
   type HostSignalsSnapshot,
 } from "@opspilot/contracts";
-import { agentSession } from "./agents";
-import { db } from "./db";
 import { apiError, j, urlUUID } from "./http";
-import { reportIsCurrent } from "./systemd";
+import { reportIsCurrent } from "./report-freshness";
+
+export type HostSignalRouteDeps = {
+  db?: SQL;
+  agentSession?: (id: string) => string | undefined;
+  now?: () => Date;
+};
 
 type SignalRow = {
   agent_id: string;
@@ -36,7 +41,13 @@ function observedDate(value: Date | string): Date | null {
 }
 
 /** Persists the latest accepted host_signals frame. Older or equal observations do not replace it. */
-export async function storeHostSignals(agentId: string, sessionId: string, report: HostSignalsReport) {
+export async function storeHostSignals(
+  agentId: string,
+  sessionId: string,
+  report: HostSignalsReport,
+  executor?: SQL,
+) {
+  const db = executor ?? (await import("./db")).db;
   const reason = report.status === "unavailable" ? report.reason : null;
   const load = report.status === "ok" ? report.load : null;
   const os = report.status === "ok" ? report.os : null;
@@ -56,7 +67,9 @@ export async function readHostSignals(
   agentId: string,
   getSession: (id: string) => string | undefined,
   now = new Date(),
+  executor?: SQL,
 ): Promise<HostSignalsSnapshot | null> {
+  const db = executor ?? (await import("./db")).db;
   const [row] = await db<SignalRow[]>`SELECT a.id AS agent_id, r.session_id, r.status, r.reason, r.observed_at,
       r.load, r.os, r.mounts, r.interfaces
     FROM agents a LEFT JOIN host_signal_reports r ON r.agent_id = a.id WHERE a.id = ${agentId}`;
@@ -120,11 +133,18 @@ export async function readHostSignals(
 }
 
 /** GET /api/hosts/:id/signals. Returns null when the path is not this read. */
-export async function hostSignalRoutes(_req: Request, path: string, method: string): Promise<Response | null> {
+export async function hostSignalRoutes(
+  _req: Request,
+  path: string,
+  method: string,
+  deps: HostSignalRouteDeps = {},
+): Promise<Response | null> {
   const match = path.match(/^\/api\/hosts\/([^/]+)\/signals$/);
   if (!(match && method === "GET")) return null;
   const id = match[1];
   if (!urlUUID(id)) return apiError("Invalid host id", "invalid_request");
-  const snapshot = await readHostSignals(id, agentSession);
+  const getSession = deps.agentSession ?? (await import("./agents")).agentSession;
+  const now = deps.now ? deps.now() : new Date();
+  const snapshot = await readHostSignals(id, getSession, now, deps.db);
   return snapshot ? j(snapshot) : apiError("Host not found", "not_found", 404);
 }

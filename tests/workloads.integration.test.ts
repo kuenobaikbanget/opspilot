@@ -112,7 +112,8 @@ integration("Go wire, authenticated workload inventory frames and scoped reads i
       const fleetWorkloads = async (): Promise<WorkloadList> => (await api("/api/workloads")).json();
       const metrics = async (id: string) => (await api(`/api/hosts/${id}/metrics`)).json();
 
-      // A Go agent without the opt-in flags reports an explicit disabled capability.
+      // A Go agent without the opt-in flags omits the workloads capability and sends no
+      // workload_inventory frame at all (not even a "disabled" report), while telemetry flows.
       const child = Bun.spawn([binary], { stdout: "ignore", stderr: "inherit", env: {
         OPSPILOT_HUB_URL: base, OPSPILOT_AGENT_STATE_PATH: join(scratch, "identity.json"),
         OPSPILOT_ENROLL_TOKEN: await token(),
@@ -122,9 +123,15 @@ integration("Go wire, authenticated workload inventory frames and scoped reads i
       const identityPath = join(scratch, "identity.json");
       await eventually(() => Bun.file(identityPath).exists(), Boolean, "Go agent enrollment");
       const goId = (await Bun.file(identityPath).json() as Identity).agentId;
-      const disabled = await eventually(() => hostWorkloads(goId), row => row.collection?.status === "disabled", "Go disabled inventory report");
-      expect(disabled).toMatchObject({ online: true, collection: { current: true, reason: null }, workloads: [], counts: { total: 0, running: 0, stopped: 0, failed: 0, unknown: 0 } });
+      const goCaps = await eventually(
+        async () => (await db<{ capabilities: string[] }[]>`SELECT capabilities FROM agents WHERE id=${goId}`)[0]?.capabilities ?? [],
+        caps => caps.includes("telemetry"),
+        "Go agent hello negotiation",
+      );
+      expect(goCaps).not.toContain("workloads");
       expect((await eventually(() => metrics(goId), (rows: { length: number }) => rows.length > 0, "Go metrics"))[0].cpu_percent).toBeGreaterThanOrEqual(0);
+      const unopted = await hostWorkloads(goId);
+      expect(unopted).toMatchObject({ online: true, collection: null, workloads: [], counts: { total: 0, running: 0, stopped: 0, failed: 0, unknown: 0 } });
       await terminate();
       await eventually(() => hostWorkloads(goId), row => !row.online, "Go disconnect");
 
