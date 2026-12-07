@@ -270,10 +270,11 @@ export const MIN_PROTOCOL_VERSION = 1;
  * Capabilities an agent may advertise; the Hub negotiates the intersection with this list.
  * `workloads` is opt-in and sits immediately before `config_diffs`: agents advertise it
  * only when OPSPILOT_WORKLOADS_DOCKER or OPSPILOT_WORKLOADS_SYSTEMD is true. `config_diffs`
- * is opt-in: agents only advertise it when OPSPILOT_CONFIG_DIFFS=true. Older agents that
- * never advertise either name keep working. Hello ignores unknown names; enrollment rejects them.
+ * is opt-in: agents only advertise it when OPSPILOT_CONFIG_DIFFS=true. `host_signals` is
+ * always advertised and stays silent until hello_ack includes it. Older agents that never
+ * advertise a name keep working. Hello ignores unknown names; enrollment rejects them.
  */
-export const AGENT_CAPABILITIES = ["telemetry", "systemd_status", "diagnostics", "workloads", "config_diffs"] as const;
+export const AGENT_CAPABILITIES = ["telemetry", "systemd_status", "diagnostics", "workloads", "config_diffs", "host_signals"] as const;
 
 /** Union of advertised agent capability names. */
 export type AgentCapability = (typeof AGENT_CAPABILITIES)[number];
@@ -937,3 +938,16 @@ export * from "./privacy";
 // Memory deduplication and provenance: canonical incident memories, source
 // attribution, per-investigation retrieved-memory attribution and the merge parser.
 export * from "./memory-provenance";
+
+export {
+  HOST_SIGNALS_STALE_AFTER_SECONDS,
+  MAX_HOST_SIGNALS_BYTES,
+  parseHostSignals,
+  type HostInterfaceRate,
+  type HostLoad,
+  type HostMount,
+  type HostOsIdentity,
+  type HostSignalUnavailableReason,
+  type HostSignalsReport,
+  type HostSignalsSnapshot,
+} from "./host-signals";

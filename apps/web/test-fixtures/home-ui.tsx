@@ -170,6 +170,17 @@ const fixtureFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
           }
         : { agent_id: hostId, online: false, checked_at: timestamp, report: null, service: null };
       break;
+    case `/api/hosts/${hostId}/signals`:
+    case `/api/hosts/${secondHostId}/signals`:
+      value = {
+        agent_id: path.endsWith(`${secondHostId}/signals`) ? secondHostId : hostId,
+        online: false,
+        checked_at: sampleTime,
+        current: false,
+        stale_after_seconds: 120,
+        report: null,
+      };
+      break;
     case "/api/ai/providers":
       value = { providers: [], encryptionConfigured: false };
       break;

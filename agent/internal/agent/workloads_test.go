@@ -151,7 +151,7 @@ func TestWorkloadsAdvertisedOnlyWhenOptedIn(t *testing.T) {
 		}
 	}
 	both := capabilitiesFor(config{WorkloadDocker: true, ConfigDiffs: true})
-	if strings.Join(both, ",") != "telemetry,systemd_status,diagnostics,workloads,config_diffs" {
+	if strings.Join(both, ",") != "telemetry,systemd_status,diagnostics,host_signals,workloads,config_diffs" {
 		t.Fatalf("workloads must be appended immediately before config_diffs: %v", both)
 	}
 }

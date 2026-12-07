@@ -2,6 +2,7 @@ import type { ServerWebSocket } from "bun";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import {
   MAX_CONFIG_SNAPSHOT_BYTES,
+  MAX_HOST_SIGNALS_BYTES,
   MAX_QUEUED_TELEMETRY_AGE_MS,
   MAX_SYSTEMD_REPORT_BYTES,
   MAX_TELEMETRY_AGE_MS,
@@ -16,6 +17,7 @@ import {
   parseAgentHello,
   parseAgentTimestamp,
   parseConfigSnapshot,
+  parseHostSignals,
   parseSystemdReport,
   parseTelemetry,
   parseWorkloadInventory,
@@ -29,6 +31,7 @@ import { db, hashSecret, audit } from "./db";
 import { recordConfigTransition, type ConfigTransitionOptions } from "./drift";
 import { invalid, j, urlUUID } from "./http";
 import { checkThresholds, addEvidence } from "./incidents";
+import { storeHostSignals } from "./host-signals";
 import { storeSystemdReport } from "./systemd";
 import { storeWorkloadInventory } from "./workloads";
 
@@ -312,7 +315,7 @@ export function socketHeartbeat(ws: ServerWebSocket<SocketData>): void {
   if (connections.get(ws.data.agentId) === ws) touchSocket(ws.data.agentId);
 }
 
-/** Processes bounded telemetry, systemd status, workload inventory, and diagnostic results from an agent WebSocket. */
+/** Processes bounded telemetry, systemd status, workload inventory, host signals, and diagnostic results from an agent WebSocket. */
 export async function socketMessage(
   ws: ServerWebSocket<SocketData>,
   message: string | Buffer,
@@ -365,6 +368,17 @@ export async function socketMessage(
     writingFrames.add(key);
     try {
       await storeWorkloadInventory(agentId, ws.data.sessionId, report);
+    } finally {
+      writingFrames.delete(key);
+    }
+  } else if (msg.type === "host_signals") {
+    const key = frameKey(agentId, "host_signals");
+    if (bytes > MAX_HOST_SIGNALS_BYTES || connections.get(agentId) !== ws || writingFrames.has(key)) return;
+    const report = parseHostSignals(msg);
+    if (!report) return;
+    writingFrames.add(key);
+    try {
+      await storeHostSignals(agentId, ws.data.sessionId, report);
     } finally {
       writingFrames.delete(key);
     }

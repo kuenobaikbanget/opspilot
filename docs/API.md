@@ -132,7 +132,7 @@ curl -X POST http://localhost:3001/api/agents/enroll \
 
 ## Agent HTTP and WebSocket
 
-**Enrollment:** `POST /api/agents/enroll` requires short-lived one-use token, browser `Origin` disallowed. Body is `{token,hostname,version,protocolVersion?,capabilities?}`; `protocolVersion` must be an integer 1..2 (default 1) and `capabilities` a deduplicated subset of `telemetry`, `systemd_status`, `diagnostics`, `workloads`, `config_diffs` — unknown names reject the whole request with 400. Returns `agentId`, `agentSecret` (random secret stored only as hash in DB).
+**Enrollment:** `POST /api/agents/enroll` requires short-lived one-use token, browser `Origin` disallowed. Body is `{token,hostname,version,protocolVersion?,capabilities?}`; `protocolVersion` must be an integer 1..2 (default 1) and `capabilities` a deduplicated subset of `telemetry`, `systemd_status`, `diagnostics`, `workloads`, `config_diffs`, `host_signals` — unknown names reject the whole request with 400. Returns `agentId`, `agentSecret` (random secret stored only as hash in DB).
 
 `opspilot-agent enroll` is a finite local command using the same `{token,hostname,version,protocolVersion,capabilities}` / `{agentId,agentSecret}` contract, not a new HTTP operation. It requires an HTTPS origin, refuses redirects, validates returned credentials and atomically saves a 0600 identity. A valid existing identity avoids enrollment; a corrupt identity fails unchanged. No arguments retains the reconnecting monitor and local HTTP development compatibility. The running agent buffers telemetry durably in a bounded on-disk queue (`OPSPILOT_QUEUE_PATH`, default beside the identity file; caps `OPSPILOT_QUEUE_MAX_ENTRIES` default 2000 and `OPSPILOT_QUEUE_MAX_AGE_SECONDS` default 86400) and flushes it in order on reconnect, re-stamping each frame's `timestamp` at send time while preserving the original collection time in `sampledAt` (see the telemetry section).
 
@@ -150,26 +150,26 @@ The Hub verifies the hashed secret in constant time against the stored SHA-256 h
 **Hello / capability negotiation:** immediately after connecting, an agent sends one hello frame:
 
 ```json
-{"type":"hello","protocolVersion":2,"agentVersion":"0.1.0","capabilities":["telemetry","systemd_status","diagnostics"]}
+{"type":"hello","protocolVersion":2,"agentVersion":"0.1.0","capabilities":["telemetry","systemd_status","diagnostics","host_signals"]}
 ```
 
 The Hub rejects a `protocolVersion` above its own `PROTOCOL_VERSION` (2) with close code `4000`. Otherwise it records the agent version, protocol version and the negotiated intersection on the `agents` row and replies:
 
 ```json
-{"type":"hello_ack","protocolVersion":2,"capabilities":["telemetry","systemd_status","diagnostics"]}
+{"type":"hello_ack","protocolVersion":2,"capabilities":["telemetry","systemd_status","diagnostics","host_signals"]}
 ```
 
 `workloads` is included only when the agent has `OPSPILOT_WORKLOADS_DOCKER` or `OPSPILOT_WORKLOADS_SYSTEMD` set, and then it is advertised immediately before `config_diffs`. Unknown capability names in hello are ignored; they do not fail the hello.
 
 ```json
-{"type":"hello","protocolVersion":2,"agentVersion":"0.1.0","capabilities":["telemetry","systemd_status","diagnostics","workloads"]}
+{"type":"hello","protocolVersion":2,"agentVersion":"0.1.0","capabilities":["telemetry","systemd_status","diagnostics","host_signals","workloads"]}
 ```
 
 ```json
-{"type":"hello_ack","protocolVersion":2,"capabilities":["telemetry","systemd_status","diagnostics","workloads"]}
+{"type":"hello_ack","protocolVersion":2,"capabilities":["telemetry","systemd_status","diagnostics","workloads","host_signals"]}
 ```
 
-Until `hello_ack` arrives, the agent uses its base capabilities and holds ack-gated ones (`workloads`, `config_diffs`). A missing ack leaves those held capabilities off. After an ack, the agent only sends collectors the ack included. Hello is optional for legacy agents; their `protocol_version` stays at the enrollment value and `capabilities` at the enrollment set.
+Until `hello_ack` arrives, the agent uses its base capabilities and holds ack-gated ones (`workloads`, `config_diffs`, `host_signals`). `host_signals` is always advertised. A missing ack leaves those held capabilities off. After an ack, the agent only sends collectors the ack included. Hello is optional for legacy agents; their `protocol_version` stays at the enrollment value and `capabilities` at the enrollment set.
 
 ### Agent → Hub telemetry
 
@@ -239,6 +239,33 @@ Each entry has exactly `name`, `runtime` (`docker`|`systemd`), `state` (`running
 
 Maximum 16 KiB UTF-8 per frame (well below the 64 KiB WS limit); no extra keys. `observedAt` follows the same canonical UTC millisecond rule and ±120s/+5s clock window as systemd v1. Equal/older timestamps are ignored; the Hub admits at most one in-flight inventory write per host and identity comes only from the current authenticated socket. A `disabled`/`unsupported`/`unavailable` report removes the host's persisted `agent_workloads` rows; only `ok` (including an empty array) writes rows.
 
+### Agent → Hub host signals v1
+
+Separate read-only frame on the same authenticated socket. It is not part of telemetry: telemetry keeps its exact key set, and these fields are not folded into that frame. Current agents advertise `host_signals` on every connection. The frame is sent only after `hello_ack` includes that name. A missing ack, or an ack that omits it, sends nothing. Older Hubs ignore the frame type. No Hub message configures or triggers the collector. `PROTOCOL_VERSION` is unchanged.
+
+```json
+{"type":"host_signals","version":1,"observedAt":"2026-12-07T12:00:00.000Z","status":"ok","load":{"load1":0.5,"load5":0.25,"load15":0.1},"os":{"sysname":"Linux","release":"6.8.0","machine":"x86_64","distro":"Ubuntu 24.04"},"mounts":[{"mountpoint":"/","fstype":"ext4","totalBytes":1000,"usedBytes":250,"usedPercent":25}],"interfaces":[{"name":"eth0","rxBytes":1100,"txBytes":2050,"rxBytesPerSec":100,"txBytesPerSec":50,"rateStatus":"ok"}]}
+```
+
+```json
+{"type":"host_signals","version":1,"observedAt":"2026-12-07T12:00:00.000Z","status":"unavailable","reason":"probe_failed"}
+```
+
+| `status` | Fields beyond `type`, `version`, `observedAt`, `status` |
+|---|---|
+| `ok` | Exactly `load`, `os`, `mounts`, `interfaces`. A failed subset is `null` (or an empty array when the probe ran and found nothing). Status stays `ok` when at least one subset was measured |
+| `unavailable` | Exactly `reason`: `probe_failed` or `output_overflow`. No subset fields. Used only when every probe failed, or the encoded `ok` frame would exceed 16 KiB |
+
+`load` is `load1`, `load5`, `load15`, each finite and ≥ 0, from `/proc/loadavg`. It is `null` when that file cannot be read. `os` is `sysname`, `release`, `machine`, `distro`. Distro is `PRETTY_NAME`, or `NAME` when pretty name is absent, from `/etc/os-release` only (read capped at 4 KiB). The other fields come from `uname`, with `release` also allowed from `/proc/sys/kernel/osrelease`. Strings are trimmed, at most 128 characters, and contain no control characters. `os` is `null` when nothing could be read. No other path is read.
+
+`mounts` has at most 16 real filesystems from `/proc/self/mounts` plus `statfs`. `proc`, `sysfs`, `devtmpfs`, `devpts`, `cgroup`, `cgroup2`, `overlay`, `squashfs`, `autofs`, `bpf`, `tracefs`, `securityfs`, `pstore`, `mqueue`, `hugetlbfs`, `debugfs`, `configfs`, `fusectl`, and `ramfs` are skipped. Each item is `mountpoint`, `fstype`, `totalBytes`, `usedBytes`, `usedPercent`. `usedPercent` is `null` when `totalBytes` is 0. A failed `statfs` is skipped and is not reported as 0 percent.
+
+`interfaces` has at most 16 entries from `/proc/net/dev`, excluding `lo`. Each item is `name`, `rxBytes`, `txBytes`, `rxBytesPerSec`, `txBytesPerSec`, `rateStatus` (`ok` or `unavailable`). The first sample, a gap longer than two collection intervals, or a counter decrease sets `rateStatus` to `unavailable` and both per-second fields to `null`. Counters stay the measured values. Those cases do not store a rate of 0.
+
+Maximum 16 KiB UTF-8. No extra keys. Malformed frames are dropped whole. `observedAt` is canonical UTC RFC 3339 with milliseconds, at most 120 seconds past or 5 seconds ahead of Hub time, the same window as systemd reports. The Hub stores one latest row per agent in `host_signal_reports` and does not write `metric_samples`. Equal or older timestamps are ignored. Identity comes only from the current authenticated socket.
+
+`GET /api/hosts/:id/signals` requires the admin session (`401` without it, `400` for a bad id, `404` for an unknown host). There is no mutation route. The read model includes `current` (`true` or `false`) and `stale_after_seconds` of 120. A row from a previous socket, or older than 120 seconds, is not live.
+
 ### Agent → Hub config snapshot v1
 
 Optional, strictly opt-in frame on the same authenticated socket. The agent advertises the `config_diffs` capability only when the local operator sets `OPSPILOT_CONFIG_DIFFS=true` (default `false`); the Hub negotiates it like any other capability, and agents that never advertise it keep hash-only drift tracking. The agent sends a `config_snapshot` frame on connect and whenever the SHA-256 of an allowlisted file changes (checked every 15 s), only for absolute paths already listed in the agent-local `OPSPILOT_CONFIG_FILES` allowlist (max 20 files). The Hub never requests file paths; there is no generic file-read or shell tool.
@@ -300,7 +327,7 @@ Wire protocol is versioned with `PROTOCOL_VERSION` (currently 2) in `packages/co
 
 ## Fleet & services contract boundary (planned)
 
-The current host list provides typed host observations and full-fleet enrolled/connected counts. The host-scoped systemd read adds one opted-in process observation, and the opt-in workload inventory above adds bounded typed Docker/systemd rows with source timestamps, capability/unavailable reasons, a 120-second stale policy and fleet-scoped aggregate counts. Endpoint monitors are implemented as described below. OS/capacity metadata and broader alert-policy metadata remain outside this slice.
+The current host list provides typed host observations and full-fleet enrolled/connected counts. The host-scoped systemd read adds one opted-in process observation, and the opt-in workload inventory above adds bounded typed Docker/systemd rows with source timestamps, capability/unavailable reasons, a 120-second stale policy and fleet-scoped aggregate counts. Endpoint monitors are implemented as described below. Load, OS identity, mount usage, and per-interface rates are the host signals section above. Broader alert-policy metadata remains outside this slice.
 
 ### Endpoint monitors (implemented)
 
