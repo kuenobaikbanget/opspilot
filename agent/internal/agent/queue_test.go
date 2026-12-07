@@ -482,3 +482,29 @@ func TestTelemetrySamplerQueuesSamplesWhileOffline(t *testing.T) {
 		t.Fatalf("expected >=2 durable samples on disk, got %d", reopened.len())
 	}
 }
+
+func TestTelemetrySamplerQueuesRealSampleBeforeInterval(t *testing.T) {
+	dir := t.TempDir()
+	proc := filepath.Join(dir, "proc")
+	writeProcFixtures(t, proc)
+	queue := openMemoryQueue(100, time.Hour)
+	cfg := config{ProcRoot: proc, DiskPath: dir, Interval: time.Hour}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startTelemetrySampler(ctx, cfg, newCPUSampler(proc), queue, make(chan struct{}, 1))
+	if got := queue.len(); got != 1 {
+		t.Fatalf("startup must queue the post-prime sample before the interval, got %d", got)
+	}
+}
+
+func TestTelemetrySamplerSkipsUnreadableProc(t *testing.T) {
+	empty := t.TempDir()
+	queue := openMemoryQueue(100, time.Hour)
+	cfg := config{ProcRoot: empty, DiskPath: empty, Interval: time.Hour}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startTelemetrySampler(ctx, cfg, newCPUSampler(empty), queue, make(chan struct{}, 1))
+	if got := queue.len(); got != 0 {
+		t.Fatalf("unreadable probes must not queue a sample, got %d", got)
+	}
+}

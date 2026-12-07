@@ -405,21 +405,27 @@ func EnrollOnly() error {
 }
 
 func startTelemetrySampler(ctx context.Context, cfg config, sampler *cpuSampler, queue *diskQueue, notify chan<- struct{}) {
-	pushSample := func() {
+	pushSample := func() bool {
 		t, ok := sample(cfg, sampler)
 		if !ok {
-			return
+			return false
 		}
 		if err := queue.push(t); err != nil {
 			log.Printf("telemetry queue write failed: %v", err)
-			return
+			return false
 		}
 		select {
 		case notify <- struct{}{}:
 		default:
 		}
+		return true
 	}
-	pushSample()
+	// The first CPU read only primes the delta and is not queued. Read again
+	// immediately so a real sample is waiting before Interval; connect can flush
+	// it without waiting OPSPILOT_INTERVAL_SECONDS.
+	if !pushSample() {
+		pushSample()
+	}
 	go func() {
 		tick := time.NewTicker(cfg.Interval)
 		defer tick.Stop()
@@ -672,6 +678,8 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 	// One scheduler for every periodic frame. config_diffs is not held until hello_ack,
 	// so drift does not emit on connect. telemetry and systemd_status do, when negotiated.
 	// workload_inventory is registered on every connection and is not capability-gated.
+	// status "disabled" is sent when no collector is opted in: it is the capability
+	// statement, not a measured empty scan.
 	drift := newDriftTracker()
 	poller := newSystemdPoller(time.Second)
 	tasks := []scheduledTask{
@@ -721,10 +729,6 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 				report := collectWorkloads(ctx, cfg, systemdManagerBooted(), runBoundedCommand, poller.command)
 				if ctx.Err() != nil {
 					return false
-				}
-				// Neither collector is opted in. Do not emit status "disabled".
-				if report.Status == "disabled" {
-					return true
 				}
 				if err := conn.send(report); err != nil {
 					log.Printf("workload inventory send failed: %v", err)
