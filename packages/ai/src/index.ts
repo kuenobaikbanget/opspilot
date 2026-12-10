@@ -14,6 +14,8 @@ export {
   utf8ByteLength,
   countLines,
   DIAGNOSTIC_MINIMIZATION_RULES,
+  DEFAULT_MINIMIZATION_RULE,
+  diagnosticMinimizationRule,
   MAX_DIAGNOSTIC_INPUT_CHARS,
 } from "./redaction";
 export type {

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import type { SQL } from "bun";
 import {
   MAX_DIAGNOSTIC_RESULT_CONTENT_CHARS,
   MAX_WS_MESSAGE_BYTES,
@@ -128,6 +129,14 @@ test("matrix: sanitizeText strips ANSI escapes, control chars and NUL but keeps 
   const again = sanitizeText(text);
   expect(again.text).toBe(text);
   expect(again.ansiEscapesRemoved).toBe(0);
+
+  // NUL inside an OSC escape sequence must not make controlCharsRemoved negative
+  // or undercount control chars that appear outside the OSC sequence.
+  const nulInOsc = sanitizeText("\x1b]0;a\x00b\x07");
+  expect(nulInOsc).toEqual({ text: "", ansiEscapesRemoved: 1, controlCharsRemoved: 0, nullBytesRemoved: 0 });
+
+  const nulInOscWithTrailing = sanitizeText("\x1b]0;a\x00b\x07\x00\x07");
+  expect(nulInOscWithTrailing).toEqual({ text: "", ansiEscapesRemoved: 1, controlCharsRemoved: 1, nullBytesRemoved: 1 });
 });
 
 test("matrix: normalizeWhitespace is deterministic and preserves alignment", () => {
@@ -165,6 +174,90 @@ test("matrix: minimizeDiagnosticOutput applies deterministic per-tool caps", () 
   const huge = minimizeDiagnosticOutput("x".repeat(20_000), "recent_logs");
   expect(huge.text.length).toBeLessThanOrEqual(12_000);
   expect(huge.summary.truncated).toBe(true);
+
+  // recent_logs > MAX_DIAGNOSTIC_INPUT_CHARS (16,000) must keep the tail, not drop it before rule lookup.
+  const oversizedRecentLogs = [
+    "HEAD_MARKER_OLDEST",
+    ...Array.from({ length: 25 }, (_, i) => `line-${i}-${"a".repeat(800)}`),
+    "TAIL_MARKER_NEWEST",
+  ].join("\n");
+  expect(oversizedRecentLogs.length).toBeGreaterThan(16_000);
+  const keptTail = minimizeDiagnosticOutput(oversizedRecentLogs, "recent_logs");
+  expect(keptTail.text).toContain("TAIL_MARKER_NEWEST");
+  expect(keptTail.text).not.toContain("HEAD_MARKER_OLDEST");
+  expect(keptTail.text.length).toBeLessThanOrEqual(12_000);
+  expect(keptTail.summary.truncated).toBe(true);
+});
+
+test("matrix: addEvidence preserves recent_logs tail and per-tool char limits", async () => {
+  process.env.DATABASE_URL ??= "postgres://opspilot:opspilot@127.0.0.1:5433/opspilot";
+  const { addEvidence } = await import("../apps/hub/src/incidents");
+
+  const runAdd = async (
+    source: string,
+    content: string,
+    sanitization?: ReturnType<typeof minimizeDiagnosticOutput>["summary"],
+  ) => {
+    const inserted: { content: string; sanitization: Record<string, unknown> }[] = [];
+    const exec = (strings: TemplateStringsArray, ...values: unknown[]) => {
+      const sqlText = strings.join("?");
+      if (sqlText.includes("FROM privacy_settings")) {
+        return Promise.resolve([{
+          ai_egress_consent_granted: true,
+          consent_version: "opspilot-privacy-consent-v1",
+          consented_at: new Date("2026-06-01T00:00:00.000Z"),
+          consented_by: "test",
+          redact_pii: false,
+          updated_at: new Date("2026-06-01T00:00:00.000Z"),
+        }]);
+      }
+      if (sqlText.includes("INSERT INTO evidence")) {
+        inserted.push({
+          content: values[2] as string,
+          sanitization: values[4] as Record<string, unknown>,
+        });
+      }
+      return Promise.resolve([]);
+    };
+    const sql = Object.assign(exec, { begin: async (cb: (tx: unknown) => unknown) => cb(exec) }) as unknown as SQL;
+    await addEvidence("00000000-0000-4000-8000-000000000001", source, content, sql, { sanitization });
+    expect(inserted).toHaveLength(1);
+    return inserted[0]!;
+  };
+
+  // recent_logs between 6,000 and 12,000 chars survives intact with its tail and wrapper prefix.
+  const recentBody = `${"x".repeat(9_400)}\nTAIL_MARKER`;
+  const minimizedRecent = minimizeDiagnosticOutput(recentBody, "recent_logs");
+  const recentStored = await runAdd("tool:recent_logs", `success=true; output=${minimizedRecent.text}`, minimizedRecent.summary);
+  expect(recentStored.content.startsWith("success=true; output=")).toBe(true);
+  expect(recentStored.content).toContain("TAIL_MARKER");
+  expect(recentStored.content.length).toBe("success=true; output=".length + recentBody.length);
+  expect(recentStored.sanitization.truncated).toBe(false);
+
+  // recent_logs exceeding 12,000 chars (e.g. direct call or redaction expansion) trims from the head, keeping prefix + tail.
+  const overflowRecent = `success=true; output=HEAD_MARKER\n${"y".repeat(12_500)}\nTAIL_MARKER`;
+  const overflowStored = await runAdd("tool:recent_logs", overflowRecent);
+  expect(overflowStored.content.startsWith("success=true; output=")).toBe(true);
+  expect(overflowStored.content).toContain("TAIL_MARKER");
+  expect(overflowStored.content).not.toContain("HEAD_MARKER");
+  expect(overflowStored.content.length).toBe("success=true; output=".length + 12_000);
+  expect(overflowStored.sanitization.truncated).toBe(true);
+
+  // 8,000-char tools (e.g. listening_ports) are not truncated at 6,000 chars.
+  const portsBody = `HEAD_PORTS\n${"z".repeat(7_400)}\nTAIL_PORTS`;
+  const minimizedPorts = minimizeDiagnosticOutput(portsBody, "listening_ports");
+  const portsStored = await runAdd("tool:listening_ports", `success=true; output=${minimizedPorts.text}`, minimizedPorts.summary);
+  expect(portsStored.content).toContain("HEAD_PORTS");
+  expect(portsStored.content).toContain("TAIL_PORTS");
+  expect(portsStored.sanitization.truncated).toBe(false);
+
+  // Non-tool evidence still keeps the 6,000-char head cap.
+  const genericStored = await runAdd("journal", `HEAD_GENERIC\n${"g".repeat(7_000)}\nTAIL_GENERIC`);
+  expect(genericStored.content.length).toBe(6000);
+  expect(genericStored.content).toContain("HEAD_GENERIC");
+  expect(genericStored.content).not.toContain("TAIL_GENERIC");
+  expect(genericStored.sanitization.truncated).toBe(true);
+  expect(genericStored.sanitization.tool).toBeNull();
 });
 
 test("matrix: malicious diagnostic output is sanitized and redacted before storage shape", () => {

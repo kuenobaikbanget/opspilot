@@ -257,6 +257,7 @@ const ANSI_ESCAPE_PATTERN =
  * removing them can never corrupt multi-byte UTF-8 characters.
  */
 const CONTROL_CHAR_PATTERN = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f]/g;
+const NON_NULL_CONTROL_CHAR_PATTERN = /[\x01-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f]/g;
 const NULL_BYTE_PATTERN = /\x00/g;
 
 /** Non-secret sanitization/minimization counters recorded alongside stored evidence. */
@@ -311,11 +312,11 @@ export function sanitizeText(text: string): {
   nullBytesRemoved: number;
 } {
   const ansiEscapesRemoved = (text.match(ANSI_ESCAPE_PATTERN) ?? []).length;
-  const nullBytesRemoved = (text.match(NULL_BYTE_PATTERN) ?? []).length;
   let output = text.replace(ANSI_ESCAPE_PATTERN, "");
-  const controlMatches = output.match(CONTROL_CHAR_PATTERN) ?? [];
-  // NUL bytes are C0 controls too; report them separately and do not double count.
-  const controlCharsRemoved = controlMatches.length - nullBytesRemoved;
+  const nullBytesRemoved = (output.match(NULL_BYTE_PATTERN) ?? []).length;
+  // Count remaining non-NUL controls directly after stripping ANSI escapes so NUL bytes
+  // inside OSC sequences never push controlCharsRemoved negative or undercount controls.
+  const controlCharsRemoved = (output.match(NON_NULL_CONTROL_CHAR_PATTERN) ?? []).length;
   output = output.replace(CONTROL_CHAR_PATTERN, "");
   return { text: output, ansiEscapesRemoved, controlCharsRemoved, nullBytesRemoved };
 }
@@ -360,7 +361,12 @@ export const DIAGNOSTIC_MINIMIZATION_RULES: Record<string, DiagnosticMinimizatio
   disk_usage: { maxLines: 33, maxChars: 8_000, keep: "head" },
 };
 
-const DEFAULT_MINIMIZATION_RULE: DiagnosticMinimizationRule = { maxLines: 100, maxChars: 12_000, keep: "head" };
+export const DEFAULT_MINIMIZATION_RULE: DiagnosticMinimizationRule = { maxLines: 100, maxChars: 12_000, keep: "head" };
+
+/** Resolves the deterministic minimization rule for a diagnostic tool name. */
+export function diagnosticMinimizationRule(tool: string): DiagnosticMinimizationRule {
+  return DIAGNOSTIC_MINIMIZATION_RULES[tool] ?? DEFAULT_MINIMIZATION_RULE;
+}
 
 /**
  * Sanitizes and minimizes one diagnostic tool output: strips ANSI/control/NUL,
@@ -372,7 +378,13 @@ export function minimizeDiagnosticOutput(content: string, tool: string): { text:
   summary.bytesBefore = utf8ByteLength(content);
   summary.linesBefore = countLines(content);
 
-  let text = content.length > MAX_DIAGNOSTIC_INPUT_CHARS ? content.slice(0, MAX_DIAGNOSTIC_INPUT_CHARS) : content;
+  const rule = diagnosticMinimizationRule(tool);
+  let text =
+    content.length > MAX_DIAGNOSTIC_INPUT_CHARS
+      ? rule.keep === "tail"
+        ? content.slice(content.length - MAX_DIAGNOSTIC_INPUT_CHARS)
+        : content.slice(0, MAX_DIAGNOSTIC_INPUT_CHARS)
+      : content;
   if (text.length < content.length) summary.truncated = true;
 
   const sanitized = sanitizeText(text);
@@ -381,7 +393,6 @@ export function minimizeDiagnosticOutput(content: string, tool: string): { text:
   summary.nullBytesRemoved += sanitized.nullBytesRemoved;
   text = normalizeWhitespace(sanitized.text);
 
-  const rule = DIAGNOSTIC_MINIMIZATION_RULES[tool] ?? DEFAULT_MINIMIZATION_RULE;
   const lines = text.length === 0 ? [] : text.split("\n");
   if (lines.length > rule.maxLines) {
     text = (rule.keep === "tail" ? lines.slice(lines.length - rule.maxLines) : lines.slice(0, rule.maxLines)).join("\n");

@@ -1,7 +1,7 @@
 import type { SQL } from "bun";
 import { decryptProviderKey, ProviderCredentialError, readProviderMasterKey } from "@opspilot/ai/credentials";
 import { scoreEvidenceRelevance } from "@opspilot/ai/evidence-scoring";
-import { countLines, redactText, sanitizeEvidenceText, utf8ByteLength, type SanitizationSummary } from "@opspilot/ai";
+import { countLines, diagnosticMinimizationRule, redactText, sanitizeEvidenceText, utf8ByteLength, type SanitizationSummary } from "@opspilot/ai";
 import type { HostThresholds, InvestigationMemoryAttribution, ProviderProtocol } from "@opspilot/contracts";
 import { parseInvestigateRequest, PRIVACY_CONSENT_REQUIRED } from "@opspilot/contracts";
 import {
@@ -56,6 +56,9 @@ export async function createIncident(
  * minimized a diagnostic tool output (apps/hub/src/agents.ts); this function still
  * sanitizes again (idempotent defense in depth) and records the final stored shape.
  */
+const MAX_GENERIC_EVIDENCE_CHARS = 6000;
+const DIAGNOSTIC_EVIDENCE_PREFIX = /^(success=(?:true|false); output=)/;
+
 export async function addEvidence(
   incidentId: string,
   source: string,
@@ -69,8 +72,24 @@ export async function addEvidence(
     redactEmail: privacy.redactPii,
     redactIp: privacy.redactPii,
   });
-  const cleaned = result.text.slice(0, 6000);
   const base = options.sanitization;
+  const tool = base?.tool ?? (source.startsWith("tool:") ? source.slice("tool:".length) : null);
+  const rule = tool !== null ? diagnosticMinimizationRule(tool) : null;
+  const maxChars = rule?.maxChars ?? MAX_GENERIC_EVIDENCE_CHARS;
+  const keep = rule?.keep ?? "head";
+
+  let cleaned = result.text;
+  if (tool !== null) {
+    const prefixMatch = result.text.match(DIAGNOSTIC_EVIDENCE_PREFIX);
+    const prefix = prefixMatch ? prefixMatch[1] : "";
+    const body = result.text.slice(prefix.length);
+    if (body.length > maxChars) {
+      cleaned = prefix + (keep === "tail" ? body.slice(body.length - maxChars) : body.slice(0, maxChars));
+    }
+  } else if (result.text.length > maxChars) {
+    cleaned = result.text.slice(0, maxChars);
+  }
+
   const sanitization: SanitizationSummary = {
     ansiEscapesRemoved: (base?.ansiEscapesRemoved ?? 0) + own.summary.ansiEscapesRemoved,
     controlCharsRemoved: (base?.controlCharsRemoved ?? 0) + own.summary.controlCharsRemoved,
@@ -80,7 +99,7 @@ export async function addEvidence(
     bytesBefore: base?.bytesBefore ?? own.summary.bytesBefore,
     bytesAfter: utf8ByteLength(cleaned),
     truncated: (base?.truncated ?? false) || own.summary.truncated || result.text.length > cleaned.length,
-    tool: base?.tool ?? null,
+    tool,
   };
   await executor`INSERT INTO evidence(incident_id,source,content,redaction_summary,sanitization_summary)
     VALUES(${incidentId},${source.slice(0, 100)},${cleaned},${result.summary}::jsonb,${sanitization}::jsonb)`;
