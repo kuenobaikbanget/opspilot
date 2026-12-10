@@ -40,19 +40,14 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Create or update the Release PR (changelog + version only; no GitHub Release)
-        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
-        with:
-          token: ${{ secrets.RELEASE_TOKEN || github.token }}
-          config-file: release-please-config.json
-          manifest-file: .release-please-manifest.json
-          skip-github-release: true
       - name: Tag merged Release PR to trigger release.yml
         if: ${{ github.event_name == 'push' }}
         env:
           BEFORE_SHA: ${{ github.event.before }}
           AFTER_SHA: ${{ github.sha }}
           RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          GH_API_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         shell: bash
         run: |
           set -euo pipefail
@@ -85,10 +80,68 @@ jobs:
           printf '::add-mask::%s\n' "$basic_b64"
           auth_header="AUTHORIZATION: basic ${basic_b64}"
           if git -c "http.https://github.com/.extraheader=${auth_header}" ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1; then
-            echo "Tag ${tag} already exists on origin; skipping."
-            exit 0
+            echo "Tag ${tag} already exists on origin; skipping tag push."
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$tag" -m "OpsPilot $tag" "$AFTER_SHA"
+            git -c "http.https://github.com/.extraheader=${auth_header}" push origin "refs/tags/${tag}"
           fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$tag" -m "OpsPilot $tag" "$AFTER_SHA"
-          git -c "http.https://github.com/.extraheader=${auth_header}" push origin "refs/tags/${tag}"
+          git -c "http.https://github.com/.extraheader=${auth_header}" fetch --tags --force origin
+          # With skip-github-release: true, Release Please never clears `autorelease: pending`
+          # itself and aborts future runs with "untagged, merged release PRs outstanding".
+          # Swap `autorelease: pending` -> `autorelease: tagged` via REST API right after tagging.
+          api_root="https://api.github.com/repos/${GITHUB_REPOSITORY}"
+          pr_numbers="$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_API_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "${api_root}/commits/${AFTER_SHA}/pulls" | \
+            jq -r '[.[] | select(.merged_at != null and (.labels | any(.name == "autorelease: pending")))] | .[].number')"
+          if [[ -z "$pr_numbers" ]]; then
+            pr_numbers="$(curl -fsSL \
+              -H "Authorization: Bearer ${GH_API_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "${api_root}/pulls?state=closed&sort=updated&direction=desc&per_page=20" | \
+              jq -r --arg sha "$AFTER_SHA" \
+                '[.[] | select(.merged_at != null and (.labels | any(.name == "autorelease: pending")) and (.merge_commit_sha == $sha or (.head.ref | startswith("release-please--"))))] | .[].number')"
+          fi
+          if [[ -n "$pr_numbers" ]]; then
+            create_status="$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+              -H "Authorization: Bearer ${GH_API_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "${api_root}/labels" \
+              -d '{"name":"autorelease: tagged","color":"0e8a16","description":"Release Please PR tagged"}')"
+            case "$create_status" in
+              200|201|422) ;;
+              *)
+                echo "::error::Failed to ensure 'autorelease: tagged' label exists (HTTP ${create_status})"
+                exit 1
+                ;;
+            esac
+            for pr in $pr_numbers; do
+              delete_status="$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE \
+                -H "Authorization: Bearer ${GH_API_TOKEN}" \
+                -H "Accept: application/vnd.github+json" \
+                "${api_root}/issues/${pr}/labels/autorelease%3A%20pending")"
+              case "$delete_status" in
+                200|204|404) ;;
+                *)
+                  echo "::error::Failed to remove 'autorelease: pending' from PR #${pr} (HTTP ${delete_status})"
+                  exit 1
+                  ;;
+              esac
+              curl -fsSL -o /dev/null -X POST \
+                -H "Authorization: Bearer ${GH_API_TOKEN}" \
+                -H "Accept: application/vnd.github+json" \
+                "${api_root}/issues/${pr}/labels" \
+                -d '{"labels":["autorelease: tagged"]}'
+              echo "Updated Release PR #${pr} label: autorelease: pending -> autorelease: tagged"
+            done
+          fi
+      - name: Create or update the Release PR (changelog + version only; no GitHub Release)
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          token: ${{ secrets.RELEASE_TOKEN || github.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+          skip-github-release: true

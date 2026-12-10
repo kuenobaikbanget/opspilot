@@ -436,18 +436,36 @@ test("release-pr.yml is SHA-pinned, least-privilege, never creates bare GitHub R
   expect(rel).toContain("git diff --name-only");
   expect(rel).toContain("::add-mask::");
   expect(rel).toContain("http.https://github.com/.extraheader=");
+  // Tagging + `autorelease: pending` -> `autorelease: tagged` handoff must run BEFORE
+  // release-please-action, otherwise Release Please sees an untagged merged PR and aborts.
+  const tagStepAt = rel.indexOf("- name: Tag merged Release PR to trigger release.yml");
+  const rpStepAt = rel.indexOf("- name: Create or update the Release PR");
+  expect(tagStepAt).toBeGreaterThan(-1);
+  expect(rpStepAt).toBeGreaterThan(tagStepAt);
+  expect(rel).toContain("autorelease: pending");
+  expect(rel).toContain("autorelease: tagged");
+  // Removing `autorelease: pending` must check HTTP status (200/204/404) and fail on other errors,
+  // never swallowing failures with `|| true` while leaving `autorelease: pending` attached.
+  expect(rel).toContain("-w '%{http_code}' -X DELETE");
+  expect(rel).toContain("200|204|404)");
+  expect(rel).not.toMatch(/labels\/autorelease%3A%20pending"[\s\S]{0,40}\|\|\s*true/);
+  expect(rel).toContain("-w '%{http_code}' -X POST");
+  expect(rel).toContain("200|201|422)");
   // Triggers: push to main and manual runs.
   expect(rel).toMatch(/push:\s*\n\s+branches:\s*\[\s*main\s*\]/);
   expect(rel).toContain("workflow_dispatch:");
   expect(rel).toContain("persist-credentials: false");
-  // Release Please config: simple strategy keeps package.json / workspace versions / bun.lock intact.
+  // Release Please config: simple strategy keeps package.json / workspace versions / bun.lock intact,
+  // and include-component-in-tag: false keeps tags as `vX.Y.Z` rather than `opspilot-vX.Y.Z`.
   const config = JSON.parse(read("release-please-config.json"));
   expect(config["skip-github-release"]).toBe(true);
+  expect(config["include-component-in-tag"]).toBe(false);
   // Start scanning after the origin/main PR #43 merge (no v0.1.0 tag exists yet),
   // so Release Please does not re-walk all pre-0.1.0 history.
   expect(config["bootstrap-sha"]).toBe("0bd76e92ed2b87a86ad53e67d4ae6b8a35022792");
   expect(SHA1_RE.test(config["bootstrap-sha"])).toBe(true);
   expect(config.packages["."].releaseType ?? config.packages["."]["release-type"]).toBe("simple");
+  expect(config.packages["."]["include-component-in-tag"]).toBe(false);
   expect(config.packages["."]["skip-github-release"]).toBe(true);
   expect(JSON.stringify(config)).not.toContain('"node"');
   expect(JSON.stringify(config)).not.toContain("package.json");
