@@ -20,9 +20,10 @@ import { hostRoutes } from "./hosts";
 import { apiError, body, HttpError, invalid, j } from "./http";
 import { incidentRoutes } from "./incidents";
 import { memoryRoutes } from "./memory";
+import { notificationRoutes } from "./notifications";
 import { privacyRoutes } from "./privacy";
 import { providerRoutes } from "./providers";
-import { adminWriteLimiter, enrollLimiter, loginLimiter, rateLimitKey, type RateLimiter } from "./ratelimit";
+import { adminWriteLimiter, enrollLimiter, loginLimiter, notificationTestLimiter, rateLimitKey, type RateLimiter } from "./ratelimit";
 import { serviceRoutes } from "./services";
 import { systemdRoutes } from "./systemd";
 import { workloadRoutes } from "./workloads";
@@ -57,6 +58,7 @@ if (isAuthDisabled()) {
 const loginRateLimiter = loginLimiter();
 const enrollRateLimiter = enrollLimiter();
 const adminWriteRateLimiter = adminWriteLimiter();
+const notificationTestRateLimiter = notificationTestLimiter();
 
 type RemoteInfo = { remoteAddress?: string | null } | undefined;
 
@@ -126,6 +128,11 @@ async function router(req: Request, remote?: RemoteInfo): Promise<Response> {
     if (limited) return limited;
   }
 
+  if (method === "POST" && /^\/api\/notifications\/channels\/[^/]+\/test$/.test(path)) {
+    const limited = rateLimited(notificationTestRateLimiter, rateLimitKey(req, "notification-test", remote));
+    if (limited) return limited;
+  }
+
   const providerResponse = await providerRoutes(req, path, method);
   if (providerResponse) return providerResponse;
   const serviceResponse = await serviceRoutes(req, path, method);
@@ -148,6 +155,8 @@ async function router(req: Request, remote?: RemoteInfo): Promise<Response> {
   if (hostResponse) return hostResponse;
   const incidentResponse = await incidentRoutes(req, path, method);
   if (incidentResponse) return incidentResponse;
+  const notificationResponse = await notificationRoutes(req, path, method);
+  if (notificationResponse) return notificationResponse;
   const agentResponse = await agentAdminRoutes(req, path, method);
   if (agentResponse) return agentResponse;
   const memoryResponse = await memoryRoutes(req, path, method);

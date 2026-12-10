@@ -103,18 +103,23 @@ test("hostSignalsCurrent enforces !failed and client-side staleness against HOST
   expect(hostSignalsCurrent(snapshot, Date.parse(freshAt) + HOST_SIGNALS_STALE_AFTER_SECONDS * 1000, false)).toBe(false);
 });
 
-test("019_host_signals.sql is the last listed migration and does not touch metric samples", async () => {
+test("020_alert_notifications.sql is the last listed migration and touches neither metric samples nor host signals", async () => {
   const names = (await readdir(join(root, "infra/db"))).filter((name) => /^\d+_.+\.sql$/.test(name)).sort();
-  expect(names.at(-1)).toBe("019_host_signals.sql");
+  expect(names.at(-1)).toBe("020_alert_notifications.sql");
   expect(names).not.toContain("018_host_signals.sql");
   const source = await Bun.file(join(root, "tests/ai-provider-migrations.integration.test.ts")).text();
   const list = source.match(/const migrationNames = \[([\s\S]*?)\];/)?.[1] ?? "";
   const listed = [...list.matchAll(/"(\d+_[^"]+\.sql)"/g)].map((match) => match[1]);
-  expect(listed.at(-1)).toBe("019_host_signals.sql");
+  expect(listed.at(-1)).toBe("020_alert_notifications.sql");
   expect(listed).toEqual(names);
-  const sql = await Bun.file(join(root, "infra/db/019_host_signals.sql")).text();
-  expect(sql).toContain("host_signal_reports");
+  const sql = await Bun.file(join(root, "infra/db/020_alert_notifications.sql")).text();
+  expect(sql).toContain("notification_channels");
+  expect(sql).toContain("notification_deliveries");
   expect(sql.toLowerCase()).not.toContain("metric_samples");
+  expect(sql.toLowerCase()).not.toContain("host_signal_reports");
+  const signals = await Bun.file(join(root, "infra/db/019_host_signals.sql")).text();
+  expect(signals).toContain("host_signal_reports");
+  expect(signals.toLowerCase()).not.toContain("metric_samples");
 });
 
 test("unauthenticated GET /api/hosts/:id/signals is 401", async () => {

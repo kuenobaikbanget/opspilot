@@ -17,9 +17,14 @@ import { agentOnline, requestDiagnostics } from "./agents";
 import { audit, db } from "./db";
 import { aiOrigin, apiError, invalid, j, jsonBody, urlUUID } from "./http";
 import { recordResolvedIncidentMemory } from "./memory-dedup";
+import { enqueueIncidentNotifications } from "./notification-enqueue";
 import { getPrivacySettings, PrivacyConsentError, requireAiEgressConsent } from "./privacy";
 
-/** Creates a new incident, optionally records initial evidence, and writes an audit event. */
+/**
+ * Creates a new incident, optionally records initial evidence, writes an audit event,
+ * and enqueues pending outbound notifications for subscribed channels (deduplicated by
+ * incident id) — all inside the caller's transaction when one is supplied.
+ */
 export async function createIncident(
   agentId: string,
   category: string,
@@ -35,6 +40,7 @@ export async function createIncident(
     await addEvidence(id, source, evidenceText, executor);
   }
   await audit("incident.created", id, { agentId, category }, executor);
+  await enqueueIncidentNotifications(executor, id, category, title);
   return id;
 }
 

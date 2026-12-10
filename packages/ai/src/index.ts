@@ -6,6 +6,28 @@ import { usageFromProviderResponse, type DiagnosisWithUsage, type ProviderUsage 
 
 export { redact, redactText, redactValue, emptyRedactionSummary, mergeRedactionSummaries, REDACTION_CATEGORIES } from "./redaction";
 export type { RedactionCategory, RedactionOptions, RedactionResult, RedactionSummary } from "./redaction";
+export {
+  buildNotificationPayload,
+  createNotificationDelivery,
+  deliverNotification,
+  isRetryableNotificationError,
+  notificationChannelAad,
+  notificationTargetHost,
+  NOTIFICATION_CHANNEL_AAD_DOMAIN,
+  redactNotificationText,
+  serializeNotificationPayload,
+  validateNotificationTargetUrl,
+  NotificationDeliveryError,
+  NOTIFICATION_MAX_PAYLOAD_BYTES,
+  NOTIFICATION_MAX_RESPONSE_BYTES,
+  NOTIFICATION_SUMMARY_MAX,
+  NOTIFICATION_TITLE_MAX,
+  type NotificationDeliver,
+  type NotificationDeliveryDeps,
+  type NotificationDeliveryErrorCode,
+  type NotificationEvent,
+  type NotificationPayload,
+} from "./notifications";
 export { supportsEmbeddings, generateEmbedding, EmbeddingError, type EmbeddingErrorCode, type GeneratedEmbedding, MAX_EMBEDDING_INPUT_CHARS, MAX_EMBEDDING_DIMENSIONS } from "./embeddings";
 export { cosineSimilarity, reciprocalRankFusion, type FtsRankedItem, type VectorRankedItem, type FusedItem, type RrfOptions } from "./memory-retrieval";
 

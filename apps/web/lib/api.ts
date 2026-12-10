@@ -2,6 +2,7 @@ import type {
   AlertCondition,
   ChangeEvent,
   CreateChangeEventRequest,
+  CreateNotificationChannelRequest,
   DriftDetailResponse,
   DriftTimelineResponse,
   EvidenceRelevance,
@@ -11,9 +12,12 @@ import type {
   IncidentTimelineResponse,
   InvestigationMemoryAttribution,
   LinkIncidentChangeRequest,
+  NotificationChannel,
+  NotificationDelivery,
   PrivacyConsentSettings,
   ProviderProtocol,
   UpdateHostThresholdsRequest,
+  UpdateNotificationChannelRequest,
   UpdatePrivacyConsentRequest,
 } from "@opspilot/contracts";
 import type {
@@ -253,6 +257,47 @@ export function csrfTokenFromCookie(): string | null {
 export async function checkEndpoint(id: string, signal?: AbortSignal): Promise<EndpointMonitor> {
   const data = await api(`/endpoints/${encodeURIComponent(id)}/check`, "POST", {}, signal) as { endpoint: EndpointMonitor };
   return data.endpoint;
+}
+
+/** Lists notification channels (`GET /api/notifications/channels`). The server never returns stored webhook URLs. */
+export async function listNotificationChannels(signal?: AbortSignal): Promise<{ channels: NotificationChannel[]; encryptionConfigured: boolean }> {
+  return api("/notifications/channels", "GET", undefined, signal) as Promise<{ channels: NotificationChannel[]; encryptionConfigured: boolean }>;
+}
+
+/** Creates a notification channel (`POST /api/notifications/channels`). */
+export async function createNotificationChannel(payload: CreateNotificationChannelRequest): Promise<NotificationChannel> {
+  const data = await api("/notifications/channels", "POST", payload) as { channel: NotificationChannel };
+  return data.channel;
+}
+
+/** Updates a notification channel (`PATCH /api/notifications/channels/:id`). Omit `targetUrl` to keep the stored URL. */
+export async function updateNotificationChannel(id: string, payload: UpdateNotificationChannelRequest): Promise<NotificationChannel> {
+  const data = await api(`/notifications/channels/${encodeURIComponent(id)}`, "PATCH", payload) as { channel: NotificationChannel };
+  return data.channel;
+}
+
+/** Deletes a notification channel and its queued deliveries (`DELETE /api/notifications/channels/:id`). */
+export async function deleteNotificationChannel(id: string): Promise<{ ok: boolean }> {
+  return api(`/notifications/channels/${encodeURIComponent(id)}`, "DELETE") as Promise<{ ok: boolean }>;
+}
+
+/** Queues a bounded synthetic test notification (`POST /api/notifications/channels/:id/test`). */
+export async function testNotificationChannel(id: string): Promise<{ id: string; channelId: string; status: string }> {
+  return api(`/notifications/channels/${encodeURIComponent(id)}/test`, "POST", {}) as Promise<{ id: string; channelId: string; status: string }>;
+}
+
+/** Lists recent deliveries, optionally filtered (`GET /api/notifications/deliveries`). */
+export async function listNotificationDeliveries(
+  params: { channelId?: string; status?: string; limit?: number } = {},
+  signal?: AbortSignal,
+): Promise<NotificationDelivery[]> {
+  const query = new URLSearchParams();
+  if (params.channelId) query.set("channelId", params.channelId);
+  if (params.status) query.set("status", params.status);
+  if (params.limit) query.set("limit", String(params.limit));
+  const suffix = query.size ? `?${query.toString()}` : "";
+  const data = await api(`/notifications/deliveries${suffix}`, "GET", undefined, signal) as { deliveries: NotificationDelivery[] };
+  return data.deliveries;
 }
 
 export async function api(path: string, method = "GET", payload?: unknown, signal?: AbortSignal) {

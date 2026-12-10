@@ -350,8 +350,8 @@ test("host controls validate thresholds, confirm lifecycle actions and clear the
   expect(parse.nan).toHaveProperty("error");
 });
 
-test("the admin account menu links to /sessions beside drift and memory", async () => {
+test("the admin account menu links to /sessions and /notifications beside drift and memory", async () => {
   const { sessionsLink, menuLinks } = await scenario("menu");
   expect(sessionsLink).toEqual({ href: "/sessions", text: "Sessions" });
-  expect(menuLinks.map((link: { href: string }) => link.href)).toEqual(["/drift", "/memory", "/sessions"]);
+  expect(menuLinks.map((link: { href: string }) => link.href)).toEqual(["/drift", "/memory", "/notifications", "/sessions"]);
 });

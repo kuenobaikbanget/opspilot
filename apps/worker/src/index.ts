@@ -3,6 +3,7 @@ import { readProviderMasterKey } from "@opspilot/ai/credentials";
 import { runDueEndpointChecks } from "./endpoint-scheduler";
 import { runMetricRetention, runOperationalRetention, runOneInvestigation, runOneProviderTest, type WorkerReliabilityOptions } from "./jobs";
 import { indexPendingMemoryEmbeddings } from "./memory-embeddings";
+import { runNotificationDispatch } from "./notification-dispatcher";
 
 if (!process.env.DATABASE_URL) {
   throw new Error("DATABASE_URL missing");
@@ -86,6 +87,7 @@ await Promise.all([
     await indexPendingMemoryEmbeddings(db, masterKey);
   }),
   tick("Endpoint probe tick failed", () => runDueEndpointChecks(db)),
+  tick("Notification dispatch tick failed", () => runNotificationDispatch(db, masterKey, reliability)),
   tick("Retention tick failed", async () => {
     await runMetricRetention(db);
     await runOperationalRetention(db);
