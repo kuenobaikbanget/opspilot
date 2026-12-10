@@ -135,35 +135,23 @@ type SessionRow = {
   revoked_at: Date | null;
 };
 
-// Throttle last_seen_at writes: at most one UPDATE per session per 30s.
-// Exported (read-only use) so tests can seed and inspect the map; pruning is done by
-// pruneLastSeenTouch below so the map can never leak unbounded memory.
-export const lastSeenTouch = new Map<string, number>();
-
-/** Hard bound on the in-memory lastSeenTouch map so it can never grow without limit. */
-export const LAST_SEEN_TOUCH_MAX_ENTRIES = 10_000;
+// Throttle last_seen_at writes: at most one UPDATE per session per 30s, shared across
+// ALL Hub replicas. The throttle lives in the `sessions` row itself: the conditional
+// UPDATE below only fires while the stored `last_seen_at` is older than the interval,
+// so N hub processes seeing the same stale row still land a single write, and no
+// per-process map (bounded or not) is needed.
+export const LAST_SEEN_TOUCH_INTERVAL_MS = 30_000;
 
 /**
- * Evicts lastSeenTouch entries older than the idle timeout, then (when the map still
- * exceeds the bounded size) evicts the oldest entries until it is back within the cap.
- * Exported for tests; called on every authenticated request.
+ * True when the stored `last_seen_at` is older than the shared touch interval.
+ * Pure and exported for tests; the DB row is the cross-instance source of truth.
  */
-export function pruneLastSeenTouch(now: number = Date.now()): void {
-  const maxAge = SESSION_IDLE_TIMEOUT_SECONDS * 1000;
-  for (const [key, at] of lastSeenTouch) {
-    if (now - at > maxAge) lastSeenTouch.delete(key);
-  }
-  if (lastSeenTouch.size > LAST_SEEN_TOUCH_MAX_ENTRIES) {
-    const oldest = [...lastSeenTouch.entries()].sort((a, b) => a[1] - b[1]);
-    for (let i = 0; i < oldest.length - LAST_SEEN_TOUCH_MAX_ENTRIES; i++) {
-      lastSeenTouch.delete(oldest[i][0]);
-    }
-  }
-}
-
-/** Current number of tracked last_seen touches (test/observability hook). */
-export function lastSeenTouchCount(): number {
-  return lastSeenTouch.size;
+export function shouldTouchLastSeen(
+  lastSeenAtMs: number,
+  now: number = Date.now(),
+  intervalMs: number = LAST_SEEN_TOUCH_INTERVAL_MS,
+): boolean {
+  return now - lastSeenAtMs > intervalMs;
 }
 
 /**
@@ -192,11 +180,11 @@ export async function authenticateRequest(
   if (row.expires_at.getTime() <= now) return null;
   if (now - row.last_seen_at.getTime() > SESSION_IDLE_TIMEOUT_SECONDS * 1000) return null;
 
-  const lastTouch = lastSeenTouch.get(sessionHash) ?? 0;
-  pruneLastSeenTouch(now);
-  if (now - lastTouch > 30_000) {
-    lastSeenTouch.set(sessionHash, now);
-    void db`UPDATE sessions SET last_seen_at=NOW() WHERE session_hash=${sessionHash}`
+  // Shared cross-instance touch: the WHERE guard keeps the throttle in the DB row, so
+  // concurrent Hub replicas cannot each write last_seen_at and no per-process state grows.
+  if (shouldTouchLastSeen(row.last_seen_at.getTime(), now)) {
+    void db`UPDATE sessions SET last_seen_at=NOW()
+      WHERE session_hash=${sessionHash} AND last_seen_at < NOW() - INTERVAL '30 seconds'`
       .execute()
       .catch(console.error);
   }

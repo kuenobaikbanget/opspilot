@@ -3,6 +3,8 @@ package agent
 import (
 	"bytes"
 	"context"
+	crand "crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -54,7 +56,8 @@ type telemetry struct {
 }
 
 // protocolVersion is the agent wire protocol version reported on enrollment and hello.
-const protocolVersion = 2
+// v3 adds the envelope-level replay fields (seq/msgId) the Hub strips before validation.
+const protocolVersion = 3
 
 // agentVersion identifies the running binary; overridable at build time via -ldflags.
 var agentVersion = "0.1.0"
@@ -170,13 +173,45 @@ type config struct {
 type safeConn struct {
 	mu sync.Mutex
 	ws *websocket.Conn
+	// seq is the per-connection monotonic envelope sequence number, stamped on every
+	// outbound frame together with a unique msgId so the Hub can drop replays (4005).
+	seq uint64
+}
+
+// stampEnvelope marshals v and adds the envelope-level replay fields: a strictly
+// increasing per-connection `seq` and a fresh random `msgId`. The Hub strips both
+// before its strict per-type validation and uses them for replay protection, so a
+// duplicated or re-ordered delivery of the same frame is rejected instead of
+// double-processed. The sequence resets on each new connection, which is exactly the
+// reconnect boundary, so valid reconnects are unaffected.
+func (c *safeConn) stampEnvelope(v interface{}) ([]byte, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	var envelope map[string]interface{}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return nil, err
+	}
+	c.seq++
+	envelope["seq"] = c.seq
+	msgID := make([]byte, 16)
+	if _, err := crand.Read(msgID); err != nil {
+		return nil, err
+	}
+	envelope["msgId"] = hex.EncodeToString(msgID)
+	return json.Marshal(envelope)
 }
 
 func (c *safeConn) send(v interface{}) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	data, err := c.stampEnvelope(v)
+	if err != nil {
+		return err
+	}
 	_ = c.ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	return c.ws.WriteJSON(v)
+	return c.ws.WriteMessage(websocket.TextMessage, data)
 }
 
 // ping sends a WebSocket control ping under the same mutex as send, so concurrent
@@ -215,6 +250,20 @@ const (
 	// credentialRejectedDelay is the minimum wait after the Hub answers the upgrade
 	// with HTTP 401 (revoked or rotated credential) before trying again.
 	credentialRejectedDelay = 60 * time.Second
+)
+
+// transportSessionTTL is how long one WebSocket transport session may live before the
+// agent tears it down and reconnects, which re-authenticates on the HTTP upgrade. The
+// Hub enforces the same max TTL server-side and closes with code 4006; the agent
+// refreshes proactively so a valid long-running monitor crosses the boundary cleanly.
+var transportSessionTTL = time.Duration(clampInt(env("OPSPILOT_TRANSPORT_TTL_SECONDS", "21600"), 60, 30*86400, 21600)) * time.Second
+
+// Hub close codes that end a connection for protocol reasons (see @opspilot/contracts):
+// 4005 replayed frame, 4006 transport session TTL exceeded, 4007 telemetry flood.
+const (
+	closeReplayDetected     = 4005
+	closeSessionTTLExceeded = 4006
+	closeTelemetryFlood     = 4007
 )
 
 // nextReconnectDelay returns the base backoff for the given failed attempt count
@@ -546,11 +595,22 @@ type scheduledTask struct {
 	capability string
 	next       time.Time
 	run        func() bool
+	nextDelay  func(now time.Time) time.Duration
 }
 
 func runScheduler(ctx context.Context, cancel context.CancelFunc, ws *websocket.Conn, caps *capabilitySet, tasks []scheduledTask, notify chan struct{}) {
 	if notify == nil {
 		notify = make(chan struct{})
+	}
+	scheduleNext := func(task *scheduledTask, now time.Time) {
+		d := task.interval
+		if task.nextDelay != nil {
+			d = task.nextDelay(now)
+		}
+		if d < 0 {
+			d = 0
+		}
+		task.next = now.Add(d)
 	}
 	fire := func(task *scheduledTask) bool {
 		if task.capability != "" && !caps.has(task.capability) {
@@ -567,7 +627,7 @@ func runScheduler(ctx context.Context, cancel context.CancelFunc, ws *websocket.
 		if !fire(&tasks[i]) {
 			return
 		}
-		tasks[i].next = time.Now().Add(tasks[i].interval)
+		scheduleNext(&tasks[i], time.Now())
 	}
 	for {
 		now := time.Now()
@@ -603,7 +663,7 @@ func runScheduler(ctx context.Context, cancel context.CancelFunc, ws *websocket.
 				if !fire(&tasks[i]) {
 					return
 				}
-				tasks[i].next = time.Now().Add(tasks[i].interval)
+				scheduleNext(&tasks[i], time.Now())
 			}
 		case <-timer.C:
 			now = time.Now()
@@ -614,7 +674,7 @@ func runScheduler(ctx context.Context, cancel context.CancelFunc, ws *websocket.
 				if !fire(&tasks[i]) {
 					return
 				}
-				tasks[i].next = time.Now().Add(tasks[i].interval)
+				scheduleNext(&tasks[i], time.Now())
 			}
 		}
 	}
@@ -628,6 +688,13 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 	// Graceful shutdown: closing the socket unblocks the read loop and stops the scheduler.
 	stopOnDone := context.AfterFunc(ctx, func() { _ = ws.Close() })
 	defer stopOnDone()
+	// Transport max-TTL: close this socket when the session reaches its TTL so the
+	// outer loop reconnects and re-authenticates instead of being closed mid-stream.
+	ttlTimer := time.AfterFunc(transportSessionTTL, func() {
+		log.Printf("transport session reached max TTL %s; reconnecting to re-authenticate", transportSessionTTL)
+		_ = ws.Close()
+	})
+	defer ttlTimer.Stop()
 	caps := newCapabilitySet(capabilitiesFor(cfg)...)
 	connGen := uint64(0)
 	if queue != nil {
@@ -729,6 +796,13 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 			run: func() bool {
 				return flushQueue(conn, queue)
 			},
+			nextDelay: func(now time.Time) time.Duration {
+				if queue == nil || queue.pacer == nil {
+					return cfg.Interval
+				}
+				hasMore, nextHashes := queue.hasPendingUnsent(connGen)
+				return queue.pacer.nextAllowedDelay(now, nextHashes, hasMore, cfg.Interval)
+			},
 		},
 		{
 			interval:   driftInterval,
@@ -790,27 +864,43 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 	go runScheduler(ctx, cancel, ws, caps, tasks, notify)
 	for {
 		var envelope struct {
-			Type            string   `json:"type"`
-			RequestID       string   `json:"requestId"`
-			Tool            string   `json:"tool"`
-			Service         string   `json:"service"`
-			ProtocolVersion int      `json:"protocolVersion"`
-			Capabilities    []string `json:"capabilities"`
+			Type             string   `json:"type"`
+			RequestID        string   `json:"requestId"`
+			Tool             string   `json:"tool"`
+			Service          string   `json:"service"`
+			ProtocolVersion  int      `json:"protocolVersion"`
+			Capabilities     []string `json:"capabilities"`
+			Reason           string   `json:"reason"`
+			Rejected         int      `json:"rejected"`
+			RetryAfterSecond int      `json:"retryAfterSeconds"`
 		}
 		if err := ws.ReadJSON(&envelope); err != nil {
+			var closeErr *websocket.CloseError
+			if errors.As(err, &closeErr) {
+				switch closeErr.Code {
+				case closeReplayDetected:
+					log.Printf("hub closed the socket: replayed frame detected (4005); reconnecting")
+				case closeSessionTTLExceeded:
+					log.Printf("hub closed the socket: transport session TTL exceeded (4006); re-authenticating")
+				case closeTelemetryFlood:
+					log.Printf("hub closed the socket: telemetry quota exceeded (4007); reconnecting")
+				}
+			}
 			return
 		}
-		// Any inbound data frame on this socket confirms writes that already returned
-		// from WriteJSON. Samples stay queued when the read fails instead.
-		confirmQueue()
-		if notify != nil {
-			select {
-			case notify <- struct{}{}:
-			default:
+		wakeTelemetry := func() {
+			if notify != nil {
+				select {
+				case notify <- struct{}{}:
+				default:
+				}
 			}
 		}
 		switch envelope.Type {
 		case "hello_ack":
+			// hello_ack answers our initial hello, not subsequent telemetry writes that may
+			// have raced ahead of it on the socket, so do not confirmQueue() here.
+			wakeTelemetry()
 			caps.applyAck(helloAck{Type: envelope.Type, ProtocolVersion: envelope.ProtocolVersion, Capabilities: envelope.Capabilities})
 			// Re-sync after negotiation so snapshots are only sent when the Hub actually
 			// negotiated "config_diffs" (no-op when nothing changed since connect).
@@ -822,7 +912,27 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 			if caps.has("workloads") && !sendWorkloads() {
 				return
 			}
+		case "frame_rejected":
+			// Do NOT confirmQueue() or notify on rejection: the Hub dropped the frame(s), so
+			// in-flight samples must stay queued and telemetry sending must back off per retryAfterSeconds.
+			if queue != nil {
+				queue.disarmInflight(connGen)
+				if queue.pacer != nil {
+					var pause time.Duration
+					if envelope.RetryAfterSecond > 0 {
+						pause = time.Duration(envelope.RetryAfterSecond) * time.Second
+					} else if envelope.Reason == "rate_limited" || envelope.Reason == "work_quota" {
+						pause = telemetryDefaultBackoff
+					}
+					if pause > 0 {
+						queue.pacer.pauseFor(pause)
+					}
+				}
+			}
+			log.Printf("hub rejected a frame: reason=%s rejected=%d retryAfterSeconds=%d", envelope.Reason, envelope.Rejected, envelope.RetryAfterSecond)
 		case "diagnostic_request":
+			confirmQueue()
+			wakeTelemetry()
 			if len(envelope.RequestID) > 100 || !caps.has("diagnostics") {
 				continue
 			}
@@ -834,6 +944,9 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 					log.Printf("result send failed: %v", err)
 				}
 			}(request)
+		default:
+			confirmQueue()
+			wakeTelemetry()
 		}
 	}
 }

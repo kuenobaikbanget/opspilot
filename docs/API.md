@@ -4,10 +4,10 @@ Hub API root: `http://localhost:3001` in local dev; Web uses the Next.js `/api` 
 
 ## Request hardening (rate limits, Origin, CSRF)
 
-- **Rate limits** (per client IP, in-memory sliding window; `429 {"error":"Too many requests","code":"rate_limited"}` with a `Retry-After` header when exhausted): `POST /api/auth/login` (default 5 / 5 min), `POST /api/agents/enroll` and `POST /api/agents/enrollment-token` (default 10 / 10 min), all other state-changing admin routes (default 600 / min). Tunable via `RATE_LIMIT_LOGIN_MAX`, `RATE_LIMIT_LOGIN_WINDOW_MS`, `RATE_LIMIT_ENROLL_MAX`, `RATE_LIMIT_ENROLL_WINDOW_MS`, `RATE_LIMIT_ADMIN_MAX`, `RATE_LIMIT_ADMIN_WINDOW_MS`.
+- **Rate limits** (per client IP; `429 {"error":"Too many requests","code":"rate_limited"}` with a `Retry-After` header when exhausted): `POST /api/auth/login` (default 5 / 5 min), `POST /api/agents/enroll` and `POST /api/agents/enrollment-token` (default 10 / 10 min), all other state-changing admin routes (default 600 / min). Tunable via `RATE_LIMIT_LOGIN_MAX`, `RATE_LIMIT_LOGIN_WINDOW_MS`, `RATE_LIMIT_ENROLL_MAX`, `RATE_LIMIT_ENROLL_WINDOW_MS`, `RATE_LIMIT_ADMIN_MAX`, `RATE_LIMIT_ADMIN_WINDOW_MS`. The default store is shared PostgreSQL fixed-window counters (migration `021_shared_ratelimit_and_replay.sql`, `rate_limit_windows`, with the previous window weighted for a sliding estimate), so multiple Hub replicas enforce one quota; `RATE_LIMIT_STORE=memory` forces the per-process sliding-window store (unit tests/dev).
 - **Origin check**: every `POST`/`PUT`/`PATCH`/`DELETE` with an `Origin` header must match `ALLOWED_ORIGIN` exactly, else `403 forbidden_origin`. Agent enrollment and agent WebSocket connect additionally reject any `Origin` header outright.
 - **CSRF**: every state-changing cookie-authenticated admin request must echo the session-bound CSRF token in the `x-opspilot-csrf` header, else `403 csrf_required`. Login sets two cookies: `opspilot_session` (HttpOnly, SameSite=Strict) and `opspilot_csrf` (JS-readable double-submit cookie, SameSite=Strict). The hub stores only SHA-256 hashes of both and compares the header hash to the session row in constant time. Bearer-authenticated agent endpoints and `POST /api/auth/login` are exempt from the token check (login is still Origin-checked).
-- **Session lifecycle**: sessions are tracked server-side in PostgreSQL (`sessions` table keyed by hashed token). Absolute expiry defaults to 8h (`SESSION_MAX_AGE_SECONDS`), idle timeout to 1h (`SESSION_IDLE_TIMEOUT_SECONDS`, enforced via `last_seen_at`). Logout, revocation, or expiry immediately rejects a replayed cookie with `401`, even when its signature and `exp` claim are still valid.
+- **Session lifecycle**: sessions are tracked server-side in PostgreSQL (`sessions` table keyed by hashed token). Absolute expiry defaults to 8h (`SESSION_MAX_AGE_SECONDS`), idle timeout to 1h (`SESSION_IDLE_TIMEOUT_SECONDS`, enforced via `last_seen_at`). Logout, revocation, or expiry immediately rejects a replayed cookie with `401`, even when its signature and `exp` claim are still valid. `last_seen_at` is refreshed at most once per 30 s per session by a conditional `UPDATE` guarded by the row itself, so any number of Hub replicas share the throttle with no per-process state.
 
 ## Admin HTTP routes
 
@@ -147,7 +147,7 @@ curl -X POST http://localhost:3001/api/agents/enroll \
 
 ## Agent HTTP and WebSocket
 
-**Enrollment:** `POST /api/agents/enroll` requires short-lived one-use token, browser `Origin` disallowed. Body is `{token,hostname,version,protocolVersion?,capabilities?}`; `protocolVersion` must be an integer 1..2 (default 1) and `capabilities` a deduplicated subset of `telemetry`, `systemd_status`, `diagnostics`, `workloads`, `config_diffs`, `host_signals` — unknown names reject the whole request with 400. Returns `agentId`, `agentSecret` (random secret stored only as hash in DB).
+**Enrollment:** `POST /api/agents/enroll` requires short-lived one-use token, browser `Origin` disallowed. Body is `{token,hostname,version,protocolVersion?,capabilities?}`; `protocolVersion` must be an integer 1..3 (default 1) and `capabilities` a deduplicated subset of `telemetry`, `systemd_status`, `diagnostics`, `workloads`, `config_diffs`, `host_signals` — unknown names reject the whole request with 400. Returns `agentId`, `agentSecret` (random secret stored only as hash in DB).
 
 `opspilot-agent enroll` is a finite local command using the same `{token,hostname,version,protocolVersion,capabilities}` / `{agentId,agentSecret}` contract, not a new HTTP operation. It requires an HTTPS origin, refuses redirects, validates returned credentials and atomically saves a 0600 identity. A valid existing identity avoids enrollment; a corrupt identity fails unchanged. No arguments retains the reconnecting monitor and local HTTP development compatibility. The running agent buffers telemetry durably in a bounded on-disk queue (`OPSPILOT_QUEUE_PATH`, default beside the identity file; caps `OPSPILOT_QUEUE_MAX_ENTRIES` default 2000 and `OPSPILOT_QUEUE_MAX_AGE_SECONDS` default 86400) and flushes it in order on reconnect, re-stamping each frame's `timestamp` at send time while preserving the original collection time in `sampledAt` (see the telemetry section).
 
@@ -165,23 +165,25 @@ The Hub verifies the hashed secret in constant time against the stored SHA-256 h
 **Hello / capability negotiation:** immediately after connecting, an agent sends one hello frame:
 
 ```json
-{"type":"hello","protocolVersion":2,"agentVersion":"0.1.0","capabilities":["telemetry","systemd_status","diagnostics","host_signals"]}
+{"type":"hello","protocolVersion":3,"agentVersion":"0.1.0","capabilities":["telemetry","systemd_status","diagnostics","host_signals"],"seq":1,"msgId":"9f2c…"}
 ```
 
-The Hub rejects a `protocolVersion` above its own `PROTOCOL_VERSION` (2) with close code `4000`. Otherwise it records the agent version, protocol version and the negotiated intersection on the `agents` row and replies:
+The Hub rejects a `protocolVersion` above its own `PROTOCOL_VERSION` (3) with close code `4000`. Otherwise it records the agent version, protocol version and the negotiated intersection on the `agents` row and replies:
 
 ```json
-{"type":"hello_ack","protocolVersion":2,"capabilities":["telemetry","systemd_status","diagnostics","host_signals"]}
+{"type":"hello_ack","protocolVersion":3,"capabilities":["telemetry","systemd_status","diagnostics","host_signals"]}
 ```
+
+**Envelope replay fields (protocol v3):** every agent → Hub frame in a protocol v3 session (including `hello` with `protocolVersion >= 3`) must carry both envelope-level fields: `seq` (a strictly increasing per-connection sequence number, reset on each new transport session) and `msgId` (a unique message id, ≤128 chars of `[A-Za-z0-9_-]`). The Hub strips both before its strict per-type validation (`parseFrameEnvelope` in `packages/contracts`) and uses them for replay protection: a frame in a v3 session that omits either field, or any frame whose `seq` is not strictly newer than the session's last accepted `seq` or whose `msgId` was already consumed within its TTL (PostgreSQL `agent_replay_seen`, migration 021, shared by all replicas), is dropped, answered with one bounded `{"type":"frame_rejected","reason":"replay","rejected":N}` control frame, and — after 5 replayed frames on one session — the socket is closed with close code `4005` (`WS_CLOSE_REPLAY_DETECTED`). Legacy v1/v2 agents that omit both fields keep working unchanged; valid reconnects are unaffected because each new socket starts a fresh `seq` domain.
 
 `workloads` is included only when the agent has `OPSPILOT_WORKLOADS_DOCKER` or `OPSPILOT_WORKLOADS_SYSTEMD` set, and then it is advertised immediately before `config_diffs`. Unknown capability names in hello are ignored; they do not fail the hello.
 
 ```json
-{"type":"hello","protocolVersion":2,"agentVersion":"0.1.0","capabilities":["telemetry","systemd_status","diagnostics","host_signals","workloads"]}
+{"type":"hello","protocolVersion":3,"agentVersion":"0.1.0","capabilities":["telemetry","systemd_status","diagnostics","host_signals","workloads"]}
 ```
 
 ```json
-{"type":"hello_ack","protocolVersion":2,"capabilities":["telemetry","systemd_status","diagnostics","workloads","host_signals"]}
+{"type":"hello_ack","protocolVersion":3,"capabilities":["telemetry","systemd_status","diagnostics","workloads","host_signals"]}
 ```
 
 Until `hello_ack` arrives, the agent uses its base capabilities and holds ack-gated ones (`workloads`, `config_diffs`, `host_signals`). `host_signals` is always advertised. A missing ack leaves those held capabilities off. After an ack, the agent only sends collectors the ack included. Hello is optional for legacy agents; their `protocol_version` stays at the enrollment value and `capabilities` at the enrollment set.
@@ -213,6 +215,9 @@ Both sides run WebSocket ping/pong heartbeats so a silently partitioned TCP conn
 - The agent sets a 60 s read deadline, extends it whenever a ping or pong arrives (`SetPingHandler`/`SetPongHandler`), and sends a ping every 25 s. If no frame arrives within the deadline the read fails and the agent reconnects.
 - The Hub tracks per-socket liveness (`lastSeenMs`, refreshed by every inbound message) and runs an unref'd 30 s heartbeat sweep: sockets idle for at least one interval are pinged, and sockets silent for more than 90 s are closed with close code `4004` (`WS_CLOSE_LIVENESS_TIMEOUT`) so `agentOnline()` does not stay falsely online after a silent drop. Liveness is the hub's connection map; `agents.status` is not written.
 - On disconnect the agent reconnects with bounded exponential backoff plus jitter: 2 s → 4 s → 8 s → 16 s → 32 s → 60 s cap, reset to 2 s after a successful handshake. If the Hub denies the upgrade with HTTP `401` (revoked or rotated credential), the agent logs that the credential was rejected and waits at least 60 s before retrying.
+- **Transport session max-TTL:** every upgraded socket gets an absolute TTL (default 6 h, `AGENT_SESSION_MAX_TTL_SECONDS`, clamped 1 s..30 d) recorded in `agent_transport_sessions` (migration 021). A frame arriving on a socket older than its TTL is answered by closing the socket with close code `4006` (`WS_CLOSE_SESSION_TTL_EXCEEDED`); the agent then reconnects, which re-authenticates on the HTTP upgrade. The agent also refreshes proactively (`OPSPILOT_TRANSPORT_TTL_SECONDS`, default 21600) so valid long-running monitors cross the boundary cleanly.
+- **Per-agent telemetry resource accounting:** each agent gets a bounded per-window budget — at most 40 telemetry frames and 200 config-hash entries per 60 s (`TELEMETRY_MAX_FRAMES_PER_WINDOW`, `TELEMETRY_MAX_CONFIG_HASHES_PER_WINDOW`). Over-budget frames are dropped and answered with `{"type":"frame_rejected","reason":"rate_limited"|"work_quota","retryAfterSeconds":N,"rejected":M}`; after 10 consecutive rejections on one transport session (reset on disconnect/reconnect while keeping the per-agent rate window) the socket is closed with close code `4007` (`WS_CLOSE_TELEMETRY_FLOOD`). Telemetry writes are serialized per agent so a backfill flush is processed in order, not dropped. The agent paces queued backfill sends safely beneath the Hub quota, keeps rejected samples queued, and pauses telemetry sends for `retryAfterSeconds`.
+- The agent stamps every outbound frame with an increasing `seq` and a unique `msgId` (protocol v3) so the Hub can drop replayed frames; it handles close codes `4005`/`4006`/`4007` by reconnecting (re-authenticating for `4006`).
 - The agent shuts down gracefully on SIGINT/SIGTERM: the sampler, ping and connection loops stop, the WebSocket is closed cleanly and no reconnect is attempted.
 
 
@@ -332,7 +337,7 @@ Hub stores server-generated evidence ID; response correlated to an outstanding r
 
 ## Versioning policy
 
-Wire protocol is versioned with `PROTOCOL_VERSION` (currently 2) in `packages/contracts`. Agents report it with `protocolVersion` on enrollment and in the `hello` frame; the Hub refuses newer agents with close code `4000` rather than silently misinterpreting frames, and negotiates capabilities as the intersection of advertised and supported sets. `systemd_status` frames carry their own `version: 1`. Future incompatible changes bump `PROTOCOL_VERSION` and refuse older/newer peers explicitly; error codes, pagination and JSON Schema/OpenAPI remain future work.
+Wire protocol is versioned with `PROTOCOL_VERSION` (currently 3; v3 adds the optional envelope-level `seq`/`msgId` replay fields that the Hub strips before strict per-type validation) in `packages/contracts`. Agents report it with `protocolVersion` on enrollment and in the `hello` frame; the Hub refuses newer agents with close code `4000` rather than silently misinterpreting frames, and negotiates capabilities as the intersection of advertised and supported sets. `systemd_status` frames carry their own `version: 1`. Future incompatible changes bump `PROTOCOL_VERSION` and refuse older/newer peers explicitly; error codes, pagination and JSON Schema/OpenAPI remain future work.
 
 ## API failure semantics
 

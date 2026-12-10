@@ -2,7 +2,8 @@ import { MAX_WS_MESSAGE_BYTES, parseEnrollRequest } from "@opspilot/contracts";
 import { isDevLoopbackInstallEnabled, loadHttpsAgentInstaller, readAgentInstallConfig } from "./agent-install";
 import {
   agentAdminRoutes,
-  authenticateAgent,
+  agentTransportTtlMs,
+  authenticateAgentSession,
   enrollAgent,
   socketClosed,
   socketHeartbeat,
@@ -23,7 +24,7 @@ import { memoryRoutes } from "./memory";
 import { notificationRoutes } from "./notifications";
 import { privacyRoutes } from "./privacy";
 import { providerRoutes } from "./providers";
-import { adminWriteLimiter, enrollLimiter, loginLimiter, notificationTestLimiter, rateLimitKey, type RateLimiter } from "./ratelimit";
+import { adminWriteBucket, enrollBucket, loginBucket, notificationTestBucket, rateLimitKey, sharedRateLimitStore, type RateLimitBucket } from "./ratelimit";
 import { serviceRoutes } from "./services";
 import { systemdRoutes } from "./systemd";
 import { workloadRoutes } from "./workloads";
@@ -55,10 +56,13 @@ if (isAuthDisabled()) {
   console.warn("WARNING: Admin login is disabled (DISABLE_AUTH=true, non-production only)");
 }
 
-const loginRateLimiter = loginLimiter();
-const enrollRateLimiter = enrollLimiter();
-const adminWriteRateLimiter = adminWriteLimiter();
-const notificationTestRateLimiter = notificationTestLimiter();
+// Shared rate-limit store: PostgreSQL-backed so multiple Hub replicas enforce one
+// quota for login/enroll/admin writes (RATE_LIMIT_STORE=memory forces per-process).
+const rateLimitStore = sharedRateLimitStore(db);
+const loginBucketCfg = loginBucket();
+const enrollBucketCfg = enrollBucket();
+const adminWriteBucketCfg = adminWriteBucket();
+const notificationTestBucketCfg = notificationTestBucket();
 
 type RemoteInfo = { remoteAddress?: string | null } | undefined;
 
@@ -66,9 +70,9 @@ const remoteOf = (server: { requestIP(req: Request): { address: string } | null 
   remoteAddress: server.requestIP(req)?.address,
 });
 
-/** 429 with Retry-After when the bucket is exhausted. */
-function rateLimited(limiter: RateLimiter, key: string): Response | null {
-  const result = limiter.hit(key);
+/** 429 with Retry-After when the shared bucket is exhausted. */
+async function rateLimited(bucket: RateLimitBucket, key: string): Promise<Response | null> {
+  const result = await rateLimitStore.hit(key, bucket);
   if (result.allowed) return null;
   return j(
     { error: "Too many requests", code: "rate_limited" },
@@ -102,14 +106,14 @@ async function router(req: Request, remote?: RemoteInfo): Promise<Response> {
   }
 
   if (path === "/api/auth/login" && method === "POST") {
-    const limited = rateLimited(loginRateLimiter, rateLimitKey(req, "login", remote));
+    const limited = await rateLimited(loginBucketCfg, rateLimitKey(req, "login", remote));
     if (limited) return limited;
     const login = await authRoutes(req, path, method, null, remote);
     if (login) return login;
   }
 
   if (STATE_CHANGING.has(method)) {
-    const limited = rateLimited(adminWriteRateLimiter, rateLimitKey(req, "admin-write", remote));
+    const limited = await rateLimited(adminWriteBucketCfg, rateLimitKey(req, "admin-write", remote));
     if (limited) return limited;
   }
 
@@ -124,12 +128,12 @@ async function router(req: Request, remote?: RemoteInfo): Promise<Response> {
   if (authResponse) return authResponse;
 
   if (path === "/api/agents/enrollment-token" && method === "POST") {
-    const limited = rateLimited(enrollRateLimiter, rateLimitKey(req, "enrollment-token", remote));
+    const limited = await rateLimited(enrollBucketCfg, rateLimitKey(req, "enrollment-token", remote));
     if (limited) return limited;
   }
 
   if (method === "POST" && /^\/api\/notifications\/channels\/[^/]+\/test$/.test(path)) {
-    const limited = rateLimited(notificationTestRateLimiter, rateLimitKey(req, "notification-test", remote));
+    const limited = await rateLimited(notificationTestBucketCfg, rateLimitKey(req, "notification-test", remote));
     if (limited) return limited;
   }
 
@@ -196,7 +200,7 @@ const server = Bun.serve<SocketData>({
         if (origin) {
           return invalid("Agent requests must not have browser origin", 403);
         }
-        const limited = rateLimited(enrollRateLimiter, rateLimitKey(req, "enroll", remoteOf(server, req)));
+        const limited = await rateLimited(enrollBucketCfg, rateLimitKey(req, "enroll", remoteOf(server, req)));
         if (limited) return limited;
         const data = await body(req);
         const enrollment = parseEnrollRequest(data);
@@ -218,11 +222,21 @@ const server = Bun.serve<SocketData>({
         if (origin) {
           return invalid("Browser WebSocket not allowed", 403);
         }
-        const agentId = await authenticateAgent(req);
-        if (!agentId) {
+        const auth = await authenticateAgentSession(req);
+        if (!auth) {
           return invalid("Invalid agent identity", 401);
         }
-        if (server.upgrade(req, { data: { agentId, sessionId: crypto.randomUUID() } })) {
+        if (
+          server.upgrade(req, {
+            data: {
+              agentId: auth.agentId,
+              sessionId: crypto.randomUUID(),
+              connectedAtMs: Date.now(),
+              expiresAtMs: Date.now() + agentTransportTtlMs(),
+              protocolVersion: auth.protocolVersion ?? undefined,
+            },
+          })
+        ) {
           return;
         }
         return invalid("Upgrade failed", 400);

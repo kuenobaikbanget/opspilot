@@ -466,9 +466,19 @@ function openAgentWs(baseUrl: string, agentId: string, secret: string): Promise<
     const waiters: ((msg: string) => void)[] = [];
     let closeInfo: { code: number; reason: string } | null = null;
     const closeWaiters: ((info: { code: number; reason: string }) => void)[] = [];
+    let nextSeq = 0;
     const client: Client = {
       ws,
-      send(text) { ws.send(text); },
+      send(text) {
+        if (text.startsWith("{") && text.endsWith("}")) {
+          // Stamp protocol v3 replay fields without re-stringifying raw JSON literals like 1e999.
+          const seq = ++nextSeq;
+          const msgId = `matrix-${crypto.randomUUID()}`;
+          ws.send(`${text.slice(0, -1)},"seq":${seq},"msgId":${JSON.stringify(msgId)}}`);
+          return;
+        }
+        ws.send(text);
+      },
       nextMessage(timeoutMs = 8_000) {
         if (messages.length) return Promise.resolve(messages.shift()!);
         return new Promise<string>((res, rej) => {

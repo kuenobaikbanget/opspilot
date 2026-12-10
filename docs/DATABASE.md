@@ -63,6 +63,9 @@ erDiagram
 | `host_systemd_reports` | latest systemd report per host, including nullable opted-in `unit` and `state` (migration 018) | replaced on a newer report, cascade on host deletion; no history |
 | `host_services` | workload inventory rows (`source='agent_workloads'` only) | replaced by the latest inventory scan, cascade on host deletion; no history |
 | `metric_samples_hourly` | hourly rollups (count, min/max/avg per resource, last network counters) | `METRIC_ROLLUP_RETENTION_DAYS` (default 90d), deleted by the worker |
+| `rate_limit_windows` | shared fixed-window rate-limit counters `(bucket_key, window_start)` with atomic upsert hits; all Hub replicas enforce one login/enroll/admin-write quota (migration 021; `RATE_LIMIT_STORE=memory` opts out to per-process) | rows older than 1 day deleted by the worker in bounded batches |
+| `agent_replay_seen` | consumed agent frame msgIds `(agent_id, msg_id)` with `expires_at` TTL, deduplicated cross-replica via `ON CONFLICT DO NOTHING` (migration 021) | rows past `expires_at` (default TTL 10 min) deleted by the worker in bounded batches |
+| `agent_transport_sessions` | one row per upgraded agent WebSocket: `session_id`, `agent_id`, `hub_instance`, `created_at`, `expires_at` (max transport TTL), `closed_at` (migration 021) | closed rows and rows expired >1 day deleted by the worker in bounded batches |
 | `alert_thresholds` | per-host alert limit overrides (null = environment default) | until host deletion or reset; changes audited |
 | `alert_conditions` | persisted per-metric condition state (ok/breaching/breached/cooldown, streak, cooldown, incident link) | until host deletion; survives Hub restarts |
 | `endpoint_monitors` | admin-configured HTTP monitor: target, expected status, server-side `probe_location`, `enabled`, per-monitor `check_interval_seconds`, latest `last_*` result | until deletion; cascade |
