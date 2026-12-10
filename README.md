@@ -2,7 +2,7 @@
 
 **Independent, self-hosted Linux monitoring and evidence-first AI incident investigation.**
 
-> Stage: **pre-release candidate** — Phases 1–5 are implemented, but this is NOT yet production-ready: it is pending an external security audit and remains single-admin/single-Hub. See [Feature status](#feature-status) and [Security](docs/SECURITY.md).
+> Stage: **pre-release candidate** — Phases 1–4 are implemented (plus outbound alert notifications), but this is NOT yet production-ready: it is pending an external security audit and remains single-admin/single-Hub. See [Feature status](#feature-status) and [Security](docs/SECURITY.md).
 
 OpsPilot is a **Bun workspaces monorepo / modular monolith**, with separately deployed components:
 - **Web** — Next.js App Router dashboard, single-admin sign-in.
