@@ -81,6 +81,8 @@ services:
     environment:
       HUB_INTERNAL_URL: http://hub:3001
     ports:
+      # 3000 is the production web port (`next start -p 3000` in apps/web/package.json);
+      # local `bun run dev` uses 3100 (`next dev -p 3100`) — see README.
       - "127.0.0.1:3000:3000"
     depends_on: [hub]
     healthcheck:

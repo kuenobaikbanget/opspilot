@@ -1,8 +1,19 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runMetricRetention, runOperationalRetention, operationalRetentionConfig, retentionDays } from "../apps/worker/src/jobs";
+import {
+  BackupCryptoError,
+  BackupKeyError,
+  HEADER_LENGTH,
+  MAGIC,
+  TAG_LENGTH,
+  decryptBytes,
+  encryptBytes,
+  keyMaterialFromSecret,
+  loadKeyMaterial,
+} from "../tools/backup-crypto";
 import { compareDatabases, verifyArchive, verifyChecksumSidecar } from "../tools/validate-backup-restore";
 import { providerTestDatabaseAvailable, withProviderTestDb } from "./helpers/provider-test-db";
 
@@ -403,4 +414,343 @@ exit 1
   const pg17 = runRestore("pre17_ok", "170000");
   expect(pg17.success).toBe(false);
   expect(pg17.stderr.toString()).toContain("error: pg_restore failed");
+});
+
+// --- At-rest backup encryption (AES-256-GCM via tools/backup-crypto.ts) ---
+
+const encKeyHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const encKeyHexOther = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+const encPassphrase = "correct-horse-battery-staple-backup-key";
+
+test("crypto: AES-256-GCM roundtrip works for raw hex, base64 and passphrase keys", () => {
+  const plain = Buffer.from("PGDMP custom-format archive bytes \x00\x01\x02 with binary");
+  const base64Key = Buffer.from(encKeyHex, "hex").toString("base64");
+  for (const secret of [encKeyHex, base64Key, encPassphrase]) {
+    const material = keyMaterialFromSecret(secret);
+    const encrypted = encryptBytes(plain, material);
+    // Envelope header: magic + version + kdf + salt + nonce, then ciphertext || tag.
+    expect(encrypted.subarray(0, 8).equals(MAGIC)).toBe(true);
+    expect(encrypted.readUInt8(8)).toBe(1);
+    expect(encrypted.length).toBeGreaterThan(HEADER_LENGTH + TAG_LENGTH + plain.length - 1);
+    expect(decryptBytes(encrypted, material).equals(plain)).toBe(true);
+    // Random nonce/salt: encrypting twice must not produce the same bytes.
+    expect(encryptBytes(plain, material).equals(encrypted)).toBe(false);
+  }
+  // Key normalization: 64 hex chars and base64-of-32-bytes are raw 32-byte keys.
+  expect(keyMaterialFromSecret(encKeyHex)).toEqual({ kdf: 0, key: Buffer.from(encKeyHex, "hex") });
+  expect(keyMaterialFromSecret(base64Key)).toEqual({ kdf: 0, key: Buffer.from(encKeyHex, "hex") });
+  expect(keyMaterialFromSecret(encPassphrase)).toEqual({ kdf: 1, passphrase: encPassphrase });
+});
+
+test("crypto: wrong key is rejected (negative)", () => {
+  const plain = Buffer.from("secret archive");
+  const encrypted = encryptBytes(plain, keyMaterialFromSecret(encKeyHex));
+  expect(() => decryptBytes(encrypted, keyMaterialFromSecret(encKeyHexOther))).toThrow(BackupCryptoError);
+  expect(() => decryptBytes(encrypted, keyMaterialFromSecret(encKeyHexOther))).toThrow(/wrong key or tampered/);
+  // A passphrase where a raw key was used (and vice versa) must also fail closed.
+  expect(() => decryptBytes(encrypted, keyMaterialFromSecret(encPassphrase))).toThrow(/wrong key or tampered/);
+  const encPass = encryptBytes(plain, keyMaterialFromSecret(encPassphrase));
+  expect(() => decryptBytes(encPass, keyMaterialFromSecret(encKeyHex))).toThrow(/wrong key or tampered/);
+});
+
+test("crypto: tampered ciphertext, header, truncation and bad magic are rejected (negative)", () => {
+  const material = keyMaterialFromSecret(encKeyHex);
+  const encrypted = encryptBytes(Buffer.from("archive bytes"), material);
+
+  const flip = (buf: Buffer, offset: number) => {
+    const copy = Buffer.from(buf);
+    copy[offset] ^= 0xff;
+    return copy;
+  };
+  // Ciphertext byte (after the header).
+  expect(() => decryptBytes(flip(encrypted, HEADER_LENGTH + 2), material)).toThrow(/wrong key or tampered/);
+  // Auth tag byte.
+  expect(() => decryptBytes(flip(encrypted, encrypted.length - 1), material)).toThrow(/wrong key or tampered/);
+  // Header byte (nonce is AAD-bound).
+  expect(() => decryptBytes(flip(encrypted, HEADER_LENGTH - 1), material)).toThrow(BackupCryptoError);
+  // Truncated and bad magic.
+  expect(() => decryptBytes(encrypted.subarray(0, HEADER_LENGTH + TAG_LENGTH - 1), material)).toThrow(/truncated/);
+  expect(() => decryptBytes(flip(encrypted, 0), material)).toThrow(/bad magic/);
+  // Unsupported version.
+  const badVersion = Buffer.from(encrypted);
+  badVersion.writeUInt8(99, 8);
+  expect(() => decryptBytes(badVersion, material)).toThrow(/unsupported.*version/);
+});
+
+test("crypto: key resolution fails closed on missing/empty/ambiguous/unreadable keys (negative)", async () => {
+  await expect(loadKeyMaterial({})).rejects.toThrow(BackupKeyError);
+  await expect(loadKeyMaterial({ BACKUP_ENCRYPTION_KEY: "" })).rejects.toThrow(/empty/);
+  await expect(loadKeyMaterial({ BACKUP_ENCRYPTION_KEY: "   " })).rejects.toThrow(/empty/);
+  await expect(loadKeyMaterial({ BACKUP_ENCRYPTION_KEY: encKeyHex, BACKUP_ENCRYPTION_KEY_FILE: "/tmp/x" })).rejects.toThrow(/only one/);
+  await expect(loadKeyMaterial({ BACKUP_ENCRYPTION_KEY_FILE: "" })).rejects.toThrow(/empty/);
+  await expect(loadKeyMaterial({ BACKUP_ENCRYPTION_KEY_FILE: join(workDir, "no-such-key-file") })).rejects.toThrow(/cannot read/);
+  expect(() => keyMaterialFromSecret("short")).toThrow(/too short/);
+  // A key file with a trailing newline (as produced by `openssl rand -base64 32 > key`) works.
+  const keyFile = join(workDir, "backup-test.key");
+  await writeFile(keyFile, `${encKeyHex}\n`);
+  const fromFile = await loadKeyMaterial({ BACKUP_ENCRYPTION_KEY_FILE: keyFile });
+  expect(fromFile).toEqual({ kdf: 0, key: Buffer.from(encKeyHex, "hex") });
+});
+
+// --- Shell-level encrypted backup/restore with stubbed pg binaries (no database needed) ---
+
+const STUB_DUMP_BYTES = "PGDMP-STUB-ARCHIVE-BYTES";
+
+async function writeExecutable(name: string, content: string): Promise<string> {
+  const path = join(workDir, name);
+  await writeFile(path, content);
+  await chmod(path, 0o755);
+  return path;
+}
+
+// Lazily created on first use (after beforeAll assigned workDir).
+let pgDumpStubPromise: Promise<string> | null = null;
+let psqlEncStubPromise: Promise<string> | null = null;
+let pgRestoreCaptureStubPromise: Promise<string> | null = null;
+function pgDumpStub(): Promise<string> {
+  return (pgDumpStubPromise ??= writeExecutable(
+    "pg-dump-enc-stub.sh",
+    `#!/usr/bin/env bash
+out=""
+prev=""
+for a in "$@"; do
+  if [[ "$prev" == "-f" ]]; then out="$a"; fi
+  prev="$a"
+done
+printf '%s' '${STUB_DUMP_BYTES}' > "$out"
+`,
+  ));
+}
+function psqlEncStub(): Promise<string> {
+  return (psqlEncStubPromise ??= writeExecutable(
+    "psql-enc-stub.sh",
+    `#!/usr/bin/env bash
+if [[ "$*" == *"SHOW server_version_num"* ]]; then
+  echo "170000"
+elif [[ "$*" == *"information_schema.tables"* ]]; then
+  echo "0"
+fi
+`,
+  ));
+}
+function pgRestoreCaptureStub(): Promise<string> {
+  return (pgRestoreCaptureStubPromise ??= writeExecutable(
+    "pg-restore-enc-stub.sh",
+    `#!/usr/bin/env bash
+if [[ "\${1:-}" == "--list" ]]; then
+  cp "$2" "$STUB_CAPTURE/list" 2>/dev/null || true
+  exit 0
+fi
+cp "\${@: -1}" "$STUB_CAPTURE/restore" 2>/dev/null || true
+exit 0
+`,
+  ));
+}
+
+function backupEnv(extra: Record<string, string>): Record<string, string> {
+  return {
+    PATH: process.env.PATH || "/usr/bin:/bin",
+    HOME: tmpdir(),
+    DATABASE_URL: "postgres://stub:stub@127.0.0.1:5432/stub",
+    BUN_BIN: process.execPath,
+    ...extra,
+  };
+}
+
+function restoreEnv(extra: Record<string, string>): Record<string, string> {
+  return {
+    PATH: process.env.PATH || "/usr/bin:/bin",
+    HOME: tmpdir(),
+    BUN_BIN: process.execPath,
+    ...extra,
+  };
+}
+
+async function runEncryptedBackup(dir: string, extra: Record<string, string>) {
+  const dumpStub = await pgDumpStub();
+  return Bun.spawnSync(["bash", "tools/backup-db.sh", dir], {
+    cwd: root,
+    env: backupEnv({ PG_DUMP_BIN: dumpStub, ...extra }),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+}
+
+async function runEncryptedRestore(archive: string, captureDir: string, extra: Record<string, string>) {
+  const [pgRestoreStub, psqlStub] = await Promise.all([pgRestoreCaptureStub(), psqlEncStub()]);
+  return Bun.spawnSync(["bash", "tools/restore-db.sh", archive, "--target-url", "postgres://stub:stub@127.0.0.1:5432/stub"], {
+    cwd: root,
+    env: restoreEnv({ PG_RESTORE_BIN: pgRestoreStub, PSQL_BIN: psqlStub, STUB_CAPTURE: captureDir, ...extra }),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+}
+
+test("backup-db.sh: encrypted backup writes .dump.enc + sidecar (mode 0600), never leaves plaintext", async () => {
+  const dir = join(workDir, `enc-backup-${crypto.randomUUID()}`);
+  const result = await runEncryptedBackup(dir, { BACKUP_ENCRYPTION_KEY: encKeyHex });
+  expect(result.success).toBe(true);
+  const out = result.stdout.toString();
+  expect(out).toContain(".dump.enc");
+  expect(out).toContain("AES-256-GCM");
+
+  const { readdir, readFile: rf } = await import("node:fs/promises");
+  const entries = (await readdir(dir)).sort();
+  expect(entries.length).toBe(2);
+  expect(entries[0]).toMatch(/^opspilot-.*\.dump\.enc$/);
+  expect(entries[1]).toBe(`${entries[0]}.sha256`);
+  expect(entries.some((e) => e.endsWith(".dump") && !e.endsWith(".enc"))).toBe(false);
+
+  const encPath = join(dir, entries[0]);
+  expect((await stat(encPath)).mode & 0o777).toBe(0o600);
+  // Sidecar verifies against the encrypted bytes.
+  expect((await verifyChecksumSidecar(encPath)).ok).toBe(true);
+  // Envelope header + decryptable with the same key to the stub archive bytes.
+  const encBytes = await rf(encPath);
+  expect(encBytes.subarray(0, 8).equals(MAGIC)).toBe(true);
+  expect(decryptBytes(encBytes, keyMaterialFromSecret(encKeyHex)).toString()).toBe(STUB_DUMP_BYTES);
+});
+
+test("backup-db.sh: encryption requested without a valid key fails closed and writes nothing (negative)", async () => {
+  for (const extra of [
+    { BACKUP_ENCRYPT: "1" },
+    { BACKUP_ENCRYPT: "TRUE" },
+    { BACKUP_ENCRYPT: "Yes" },
+    { BACKUP_ENCRYPTION_KEY: "" }, // set-but-empty still requests encryption
+    { BACKUP_ENCRYPTION_KEY: "short" },
+  ]) {
+    const dir = join(workDir, `enc-nokey-${crypto.randomUUID()}`);
+    const result = await runEncryptedBackup(dir, extra);
+    expect(result.success).toBe(false);
+    expect(result.stderr.toString()).toMatch(/key/i);
+    const { readdir } = await import("node:fs/promises");
+    expect((await readdir(dir)).length).toBe(0); // no partial archive left behind
+  }
+});
+
+test("backup-db.sh: BACKUP_ENCRYPT validates case-insensitively and fails closed on unrecognized values", async () => {
+  const { readdir } = await import("node:fs/promises");
+
+  // Case-insensitive truthy values with a valid key produce an encrypted archive.
+  for (const value of ["TRUE", "Yes", "1"]) {
+    const dir = join(workDir, `enc-bool-true-${crypto.randomUUID()}`);
+    const result = await runEncryptedBackup(dir, {
+      BACKUP_ENCRYPT: value,
+      BACKUP_ENCRYPTION_KEY: encKeyHex,
+    });
+    expect(result.success).toBe(true);
+    const entries = await readdir(dir);
+    expect(entries.some((e) => e.endsWith(".dump.enc"))).toBe(true);
+    expect(entries.some((e) => e.endsWith(".dump") && !e.endsWith(".enc"))).toBe(false);
+  }
+
+  // Case-insensitive falsy/empty values without a key produce a plaintext archive.
+  for (const value of ["0", "false", "FALSE", "no", "NO", ""]) {
+    const dir = join(workDir, `enc-bool-false-${crypto.randomUUID()}`);
+    const result = await runEncryptedBackup(dir, { BACKUP_ENCRYPT: value });
+    expect(result.success).toBe(true);
+    const entries = await readdir(dir);
+    expect(entries.some((e) => e.endsWith(".dump"))).toBe(true);
+    expect(entries.some((e) => e.endsWith(".enc"))).toBe(false);
+  }
+
+  // Unrecognized BACKUP_ENCRYPT values fail closed (exit 2) without writing anything,
+  // even when no key is set or when a valid key is set.
+  for (const value of ["on", "enabled", "2", "tru", " "]) {
+    for (const extra of [{ BACKUP_ENCRYPT: value }, { BACKUP_ENCRYPT: value, BACKUP_ENCRYPTION_KEY: encKeyHex }]) {
+      const dir = join(workDir, `enc-bool-invalid-${crypto.randomUUID()}`);
+      const result = await runEncryptedBackup(dir, extra);
+      expect(result.success).toBe(false);
+      expect(result.exitCode).toBe(2);
+      expect(result.stderr.toString()).toContain("invalid BACKUP_ENCRYPT");
+      expect((await readdir(dir)).length).toBe(0);
+    }
+  }
+});
+
+test("backup -> restore: encrypted roundtrip restores the exact plaintext archive through a restricted temp file", async () => {
+  const dir = join(workDir, `enc-roundtrip-${crypto.randomUUID()}`);
+  const keyFile = join(workDir, `roundtrip-${crypto.randomUUID()}.key`);
+  await writeFile(keyFile, `${Buffer.from(encKeyHex, "hex").toString("base64")}\n`); // exercise BACKUP_ENCRYPTION_KEY_FILE
+
+  const backup = await runEncryptedBackup(dir, { BACKUP_ENCRYPTION_KEY_FILE: keyFile });
+  expect(backup.success).toBe(true);
+  const encPath = backup.stdout.toString().match(/backup written: (.+)/)?.[1];
+  expect(encPath).toBeTruthy();
+  expect(encPath!.endsWith(".enc")).toBe(true);
+
+  const captureDir = join(workDir, `capture-${crypto.randomUUID()}`);
+  await (await import("node:fs/promises")).mkdir(captureDir, { recursive: true });
+  const restore = await runEncryptedRestore(encPath!, captureDir, { BACKUP_ENCRYPTION_KEY_FILE: keyFile });
+  expect(restore.success).toBe(true);
+  const output = `${restore.stdout.toString()}${restore.stderr.toString()}`;
+  expect(output).toContain("checksum verified");
+  expect(output).toContain("decrypted:");
+  expect(output).toContain("restore complete");
+
+  // pg_restore --list and the restore both saw the DECRYPTED plaintext (temp file, not the .enc).
+  const { readFile: rf } = await import("node:fs/promises");
+  const listBytes = await rf(join(captureDir, "list"));
+  const restoreBytes = await rf(join(captureDir, "restore"));
+  expect(listBytes.toString()).toBe(STUB_DUMP_BYTES);
+  expect(restoreBytes.toString()).toBe(STUB_DUMP_BYTES);
+});
+
+test("restore-db.sh: wrong key, tampered ciphertext and missing key are all rejected before any restore (negative)", async () => {
+  const dir = join(workDir, `enc-neg-${crypto.randomUUID()}`);
+  const backup = await runEncryptedBackup(dir, { BACKUP_ENCRYPTION_KEY: encKeyHex });
+  expect(backup.success).toBe(true);
+  const encPath = backup.stdout.toString().match(/backup written: (.+)/)?.[1]!;
+  const { sha256File } = await import("../tools/validate-backup-restore");
+
+  const cases: { name: string; archive: string; extra: Record<string, string>; needle: RegExp }[] = [];
+  // Wrong key.
+  cases.push({ name: "wrong-key", archive: encPath, extra: { BACKUP_ENCRYPTION_KEY: encKeyHexOther }, needle: /wrong key or tampered/ });
+  // Missing key entirely.
+  cases.push({ name: "missing-key", archive: encPath, extra: {}, needle: /BACKUP_ENCRYPTION_KEY/ });
+  // Tampered ciphertext with a refreshed sidecar (defeats the checksum, not the GCM tag).
+  const tampered = join(workDir, `tampered-${crypto.randomUUID()}.enc`);
+  const buf = Buffer.from(await readFile(encPath));
+  buf[buf.length - 2] ^= 0xff;
+  await writeFile(tampered, buf);
+  await writeFile(`${tampered}.sha256`, `${await sha256File(tampered)}  ${tampered.split("/").pop()}\n`);
+  cases.push({ name: "tampered", archive: tampered, extra: { BACKUP_ENCRYPTION_KEY: encKeyHex }, needle: /wrong key or tampered/ });
+
+  for (const c of cases) {
+    const captureDir = join(workDir, `cap-${crypto.randomUUID()}`);
+    await (await import("node:fs/promises")).mkdir(captureDir, { recursive: true });
+    const restore = await runEncryptedRestore(c.archive, captureDir, c.extra);
+    expect(restore.success).toBe(false);
+    expect(restore.stderr.toString()).toMatch(c.needle);
+    // The pg_restore stub never ran: the target database was never touched.
+    const { readdir } = await import("node:fs/promises");
+    expect((await readdir(captureDir)).length).toBe(0);
+  }
+});
+
+test("restore-db.sh: --require-encrypted refuses a plain .dump, which still restores without any key (backward compat)", async () => {
+  const dir = join(workDir, `plain-${crypto.randomUUID()}`);
+  const backup = await runEncryptedBackup(dir, {}); // no key vars -> plain .dump
+  expect(backup.success).toBe(true);
+  const dumpPath = backup.stdout.toString().match(/backup written: (.+)/)?.[1];
+  expect(dumpPath).toBeTruthy();
+  expect(dumpPath!.endsWith(".dump")).toBe(true);
+
+  const captureDir = join(workDir, `cap-plain-${crypto.randomUUID()}`);
+  await (await import("node:fs/promises")).mkdir(captureDir, { recursive: true });
+
+  // Negative: --require-encrypted on an unencrypted archive.
+  const [pgRestoreStub, psqlStub] = await Promise.all([pgRestoreCaptureStub(), psqlEncStub()]);
+  const refused = Bun.spawnSync(
+    ["bash", "tools/restore-db.sh", dumpPath!, "--target-url", "postgres://stub:stub@127.0.0.1:5432/stub", "--require-encrypted"],
+    { cwd: root, env: restoreEnv({ PG_RESTORE_BIN: pgRestoreStub, PSQL_BIN: psqlStub, STUB_CAPTURE: captureDir }), stdout: "pipe", stderr: "pipe" },
+  );
+  expect(refused.success).toBe(false);
+  expect(refused.stderr.toString()).toContain("not an encrypted (.enc) archive");
+
+  // Positive: plain .dump restores with no key configured at all (legacy behavior preserved).
+  const ok = await runEncryptedRestore(dumpPath!, captureDir, {});
+  expect(ok.success).toBe(true);
+  const { readFile: rf } = await import("node:fs/promises");
+  expect((await rf(join(captureDir, "restore"))).toString()).toBe(STUB_DUMP_BYTES);
 });
