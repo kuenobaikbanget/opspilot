@@ -1,6 +1,8 @@
 import type { SQL } from "bun";
 import { ENDPOINT_RUNS_RETENTION } from "@opspilot/contracts";
 import { probeEndpointTarget, type EndpointProbeResult } from "@opspilot/ai/endpoint-probe";
+import { notificationTargetHost } from "@opspilot/ai/notifications";
+import { endpointDownDedupKey, enqueueNotificationDeliveries } from "../../hub/src/notification-enqueue";
 
 /** Maximum monitors probed per scheduler tick; bounds worker egress and DB writes. */
 export const ENDPOINT_SCHEDULER_BATCH = 8;
@@ -21,7 +23,12 @@ type MonitorRow = {
   probe_location: string;
 };
 
-/** Records one probe outcome as a run row plus the monitor's last_* state, pruning history. */
+/**
+ * Records one probe outcome as a run row plus the monitor's last_* state, pruning
+ * history. On an up→down transition (first observed down included) it enqueues a
+ * deduplicated `endpoint_down` notification for subscribed channels in the same
+ * transaction; the summary carries the display host only, never the full target URL.
+ */
 export async function recordEndpointProbe(
   db: SQL,
   monitor: MonitorRow,
@@ -29,6 +36,7 @@ export async function recordEndpointProbe(
   result: EndpointProbeResult,
   startedAt: Date,
   finishedAt: Date,
+  previousStatus: string | null = null,
 ): Promise<void> {
   await db.begin(async (tx) => {
     await tx`INSERT INTO endpoint_monitor_runs(
@@ -48,7 +56,25 @@ export async function recordEndpointProbe(
         SELECT id FROM endpoint_monitor_runs WHERE monitor_id=${monitor.id}
         ORDER BY started_at DESC, id DESC LIMIT ${MAX_RUNS_PER_MONITOR}
       )`;
+    if (result.status === "down" && previousStatus !== "down") {
+      const host = safeHost(monitor.target_url);
+      const detail = result.error ?? (result.httpStatus !== null ? `HTTP ${result.httpStatus}` : "probe failed");
+      await enqueueNotificationDeliveries(tx, {
+        eventType: "endpoint_down",
+        dedupKey: endpointDownDedupKey(monitor.id, finishedAt),
+        payloadSummary: `Endpoint ${host} is down (${detail}) at ${finishedAt.toISOString()}`,
+      });
+    }
   });
+}
+
+/** Display host of a target URL; falls back to a fixed label so the URL never leaks. */
+function safeHost(targetUrl: string): string {
+  try {
+    return notificationTargetHost(targetUrl);
+  } catch {
+    return "configured endpoint";
+  }
 }
 
 /**
@@ -73,7 +99,7 @@ export async function runDueEndpointChecks(
   // select it before this probe finishes. last_checked_at is the reservation;
   // recordEndpointProbe still writes the measured result.
   const claimed = await db.begin(async (tx) => {
-    return tx<DueMonitor[]>`UPDATE endpoint_monitors AS m
+    return tx<(DueMonitor & { last_status: string | null })[]>`UPDATE endpoint_monitors AS m
       SET last_checked_at = NOW()
       FROM (
         SELECT id
@@ -86,7 +112,7 @@ export async function runDueEndpointChecks(
         FOR UPDATE SKIP LOCKED
       ) AS due
       WHERE m.id = due.id
-      RETURNING m.id, m.target_url, m.expected_status, m.probe_location, m.check_interval_seconds`;
+      RETURNING m.id, m.target_url, m.expected_status, m.probe_location, m.check_interval_seconds, m.last_status`;
   });
 
   // Distinct monitors may be probed together. Each row has one writer.
@@ -95,7 +121,7 @@ export async function runDueEndpointChecks(
     try {
       const result = await probe(monitor.target_url, monitor.expected_status, env);
       const finishedAt = new Date();
-      await recordEndpointProbe(db, monitor, monitor.probe_location, result, startedAt, finishedAt);
+      await recordEndpointProbe(db, monitor, monitor.probe_location, result, startedAt, finishedAt, monitor.last_status);
     } catch (error: unknown) {
       console.error("Endpoint probe persist failed", monitor.id, error);
     }

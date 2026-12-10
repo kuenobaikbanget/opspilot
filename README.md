@@ -2,7 +2,7 @@
 
 **Independent, self-hosted Linux monitoring and evidence-first AI incident investigation.**
 
-> Stage: **pre-release candidate** — Phases 1–4 are implemented, but this is NOT yet production-ready: it is pending an external security audit, remains single-admin/single-Hub, and ships no outbound alert notifications. See [Feature status](#feature-status) and [Security](docs/SECURITY.md).
+> Stage: **pre-release candidate** — Phases 1–5 are implemented, but this is NOT yet production-ready: it is pending an external security audit and remains single-admin/single-Hub. See [Feature status](#feature-status) and [Security](docs/SECURITY.md).
 
 OpsPilot is a **Bun workspaces monorepo / modular monolith**, with separately deployed components:
 - **Web** — Next.js App Router dashboard, single-admin sign-in.
@@ -117,7 +117,7 @@ See [publishing and package-access setup](docs/DEVELOPMENT.md#github-actions-rel
 | Metrics retention / downsampling | Implemented | raw + aggregate retention with downsampling |
 | Fleet & services dashboard / workload inventory / HTTP checks | Implemented | Workload inventory and independent HTTP endpoint monitoring with named probe location |
 | Releases | Implemented | Signed/attested binaries with SBOM and pinned images |
-| Outbound alert notifications | Planned | not implemented yet |
+| Outbound alert notifications | Implemented | Encrypted webhook/Slack/Discord channels, SSRF-safe Worker delivery with retries + dedup; stored URLs never re-displayed |
 | Cross-server RCA | Planned | not implemented |
 | Hardened production release | Pre-release candidate | pending external security audit; single-admin/single-Hub; regex-based redaction is not complete secret detection; see threat model |
 

@@ -1,4 +1,5 @@
 export * from "./drift";
+export * from "./notifications";
 
 /** Maximum permitted WebSocket frame payload size in bytes. */
 export const MAX_WS_MESSAGE_BYTES = 64 * 1024;

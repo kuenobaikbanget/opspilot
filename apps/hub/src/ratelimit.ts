@@ -95,6 +95,13 @@ export const adminWriteLimiter = () =>
     max: envInt("RATE_LIMIT_ADMIN_MAX", 600, 1, 100_000),
   });
 
+/** Tighter bucket for synthetic webhook test sends (bounded outbound egress per client). */
+export const notificationTestLimiter = () =>
+  new RateLimiter({
+    windowMs: envInt("RATE_LIMIT_NOTIFICATION_TEST_WINDOW_MS", 60_000, 1_000, 3_600_000),
+    max: envInt("RATE_LIMIT_NOTIFICATION_TEST_MAX", 10, 1, 1_000),
+  });
+
 type IpMatcher = (ip: string) => boolean;
 
 function normalizeIp(raw: string): string {

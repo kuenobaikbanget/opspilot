@@ -268,6 +268,18 @@
 .provider-editor { border-top: 1px solid var(--color-border); padding-top: var(--space-6); margin-top: var(--space-8); scroll-margin-top: var(--space-6); }
 .provider-editor h3 { margin: 0 0 var(--space-5); overflow-wrap: anywhere; }
 .provider-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-5); margin-bottom: var(--space-6); max-width: 960px; }
+.notification-channels { min-width: 0; }
+.notification-channels-head { flex-wrap: wrap; }
+.notification-channels-head > div { flex: 1 1 32ch; max-width: 75ch; }
+.notification-channels > .ui-notice { margin-block: var(--space-4); }
+.notification-test-result { display: flex; align-items: flex-start; flex-direction: column; gap: var(--space-2); }
+.notification-test-result small { color: var(--color-text-muted); }
+.channel-event-types { display: flex; flex-wrap: wrap; gap: var(--space-3) var(--space-5); padding-block: var(--space-2); }
+.channel-event-type { display: inline-flex; align-items: center; gap: var(--space-2); font-size: var(--text-sm); color: var(--color-text); }
+.channel-event-type input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--color-accent); }
+.notification-deliveries { margin-top: var(--space-8); min-width: 0; }
+.notification-summary { max-width: 320px; }
+.notification-deliveries .provider-table { min-width: 960px; }
 .provider-form-grid .ui-field { min-width: 0; }
 .provider-form-grid input[type="checkbox"] { width: 24px; height: 24px; margin: var(--space-2) 0; accent-color: var(--color-accent); }
 .investigation-destination { flex-basis: 100%; padding-block: var(--space-3); border-block: 1px solid var(--color-border); overflow-wrap: anywhere; font-size: var(--text-sm); }
