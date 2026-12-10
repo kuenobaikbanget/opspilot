@@ -7,6 +7,7 @@ const read = (rel: string) => readFileSync(join(ROOT, rel), "utf8");
 
 const SHA256_RE = /^[a-f0-9]{64}$/;
 const SHA1_RE = /^[a-f0-9]{40}$/;
+const SEMVER_RE = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$/;
 
 /** Every third-party `uses:` in a workflow must be pinned to a full 40-char commit SHA. */
 function actionRefs(workflow: string): string[] {
@@ -419,7 +420,7 @@ test("packages.yml keeps strict tag validation and origin/main ancestry across p
   expect(packages).toContain("push: true");
 });
 
-test("release-pr.yml is SHA-pinned, least-privilege and never creates the GitHub Release or tag itself", () => {
+test("release-pr.yml is SHA-pinned, least-privilege, never creates bare GitHub Releases and auto-tags only merged Release PRs", () => {
   const rel = read(".github/workflows/release-pr.yml");
   // Exact 40-char SHA of googleapis/release-please-action v5.0.0, fetched via `gh api` (never guessed).
   expect(rel).toContain("googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7");
@@ -428,6 +429,13 @@ test("release-pr.yml is SHA-pinned, least-privilege and never creates the GitHub
   expect(rel).not.toContain("id-token");
   expect(rel).not.toMatch(/^\s+packages:/m);
   expect(rel).toContain("skip-github-release: true");
+  expect(rel).not.toContain("gh release create");
+  expect(rel).toContain("token: ${{ secrets.RELEASE_TOKEN || github.token }}");
+  // Auto-tagging runs only on push events, checks manifest diff + Release Please commit, validates SemVer, and masks git auth.
+  expect(rel).toContain("if: ${{ github.event_name == 'push' }}");
+  expect(rel).toContain("git diff --name-only");
+  expect(rel).toContain("::add-mask::");
+  expect(rel).toContain("http.https://github.com/.extraheader=");
   // Triggers: push to main and manual runs.
   expect(rel).toMatch(/push:\s*\n\s+branches:\s*\[\s*main\s*\]/);
   expect(rel).toContain("workflow_dispatch:");
@@ -443,10 +451,11 @@ test("release-pr.yml is SHA-pinned, least-privilege and never creates the GitHub
   expect(config.packages["."]["skip-github-release"]).toBe(true);
   expect(JSON.stringify(config)).not.toContain('"node"');
   expect(JSON.stringify(config)).not.toContain("package.json");
-  // The manifest tracks the root package version without touching it.
+  // Release Please (`simple` strategy) bumps .release-please-manifest.json independently without editing package.json.
   const manifest = JSON.parse(read(".release-please-manifest.json"));
   const pkg = JSON.parse(read("package.json"));
-  expect(manifest["."]).toBe(pkg.version);
+  expect(SEMVER_RE.test(manifest["."] ?? "")).toBe(true);
+  expect(SEMVER_RE.test(pkg.version ?? "")).toBe(true);
 });
 
 test("negative: docker-smoke and release guards reject the unsafe shapes they are meant to block", () => {
@@ -466,4 +475,19 @@ test("negative: docker-smoke and release guards reject the unsafe shapes they ar
   const semver = new RegExp(raw.replace(/\\\\/g, "\\"));
   expect(semver.test("v1.2.3+meta")).toBe(false);
   expect(semver.test("not-a-tag")).toBe(false);
+  // Manifest/package SemVer values omit the `v` prefix and leading zeroes.
+  expect(SEMVER_RE.test("v0.2.0")).toBe(false);
+  expect(SEMVER_RE.test("0.2.0+meta")).toBe(false);
+  expect(SEMVER_RE.test("01.0.0")).toBe(false);
+  // Release PR auto-tag gate matches only Release Please commits, never regular PRs or reverts.
+  const rel = read(".github/workflows/release-pr.yml");
+  const releaseCommitRaw = /grep -Eq '([^']+)'/.exec(rel)?.[1] ?? "";
+  expect(releaseCommitRaw.length).toBeGreaterThan(0);
+  const releaseCommitRe = new RegExp(releaseCommitRaw);
+  expect(releaseCommitRe.test("chore(main): release opspilot 0.2.0")).toBe(true);
+  expect(releaseCommitRe.test("Merge pull request #50 from kuenobaikbanget/release-please--branches--main--components--opspilot")).toBe(true);
+  expect(releaseCommitRe.test("fix(agent): handle reconnect")).toBe(false);
+  expect(releaseCommitRe.test("feat(web): add filter")).toBe(false);
+  expect(releaseCommitRe.test("chore(ci): update test")).toBe(false);
+  expect(releaseCommitRe.test('Revert "chore(main): release opspilot 0.2.0"')).toBe(false);
 });

@@ -19,3 +19,11 @@ This is a Bun workspace monorepo, not a microservices system. Respect module bou
 - Give each worker a scoped brief and acceptance checks. Run independent tasks in parallel. For dependent tasks, dispatch only once the required changes are available in a base branch or ref.
 - Workers implement and verify in their assigned worktree without spawning another child for the same task. Report the branch or commit, verification results, and any blockers through Orca.
 - Review the diff and verification evidence from `main`. Integrate through the pull request workflow only when the user asks; do not merge or push directly to `main` automatically.
+
+## Branch naming & release triggers
+
+- Name every feature, fix, or maintenance branch `<type>/<short-kebab-case-slug>` (lowercase letters, digits, and hyphens only; no spaces), matching the Conventional Commit prefix used for commits and squash-merge PR titles:
+  - `feat/<slug>` (`feat:` / `feat!:` commits): included in the next Release Please PR (minor or major bump).
+  - `fix/<slug>` (`fix:` commits): included in the next Release Please PR (patch bump).
+  - `refactor/<slug>`, `docs/<slug>`, `test/<slug>`, `chore/<slug>`, `ci/<slug>`: maintenance-only; excluded from Release Please changelogs and **never** trigger a version bump or release on their own.
+- Never manually create or push to `release-please--*` branches; only merging a Release Please PR (`chore(main): release opspilot X.Y.Z`) triggers automatic version tagging (`vX.Y.Z`) and GitHub Release publication via `.github/workflows/release.yml`.
