@@ -106,16 +106,30 @@ jobs:
                 '[.[] | select(.merged_at != null and (.labels | any(.name == "autorelease: pending")) and (.merge_commit_sha == $sha or (.head.ref | startswith("release-please--"))))] | .[].number')"
           fi
           if [[ -n "$pr_numbers" ]]; then
-            curl -sS -o /dev/null -X POST \
+            create_status="$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
               -H "Authorization: Bearer ${GH_API_TOKEN}" \
               -H "Accept: application/vnd.github+json" \
               "${api_root}/labels" \
-              -d '{"name":"autorelease: tagged","color":"0e8a16","description":"Release Please PR tagged"}' || true
+              -d '{"name":"autorelease: tagged","color":"0e8a16","description":"Release Please PR tagged"}')"
+            case "$create_status" in
+              200|201|422) ;;
+              *)
+                echo "::error::Failed to ensure 'autorelease: tagged' label exists (HTTP ${create_status})"
+                exit 1
+                ;;
+            esac
             for pr in $pr_numbers; do
-              curl -sS -o /dev/null -X DELETE \
+              delete_status="$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE \
                 -H "Authorization: Bearer ${GH_API_TOKEN}" \
                 -H "Accept: application/vnd.github+json" \
-                "${api_root}/issues/${pr}/labels/autorelease%3A%20pending" || true
+                "${api_root}/issues/${pr}/labels/autorelease%3A%20pending")"
+              case "$delete_status" in
+                200|204|404) ;;
+                *)
+                  echo "::error::Failed to remove 'autorelease: pending' from PR #${pr} (HTTP ${delete_status})"
+                  exit 1
+                  ;;
+              esac
               curl -fsSL -o /dev/null -X POST \
                 -H "Authorization: Bearer ${GH_API_TOKEN}" \
                 -H "Accept: application/vnd.github+json" \

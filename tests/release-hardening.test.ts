@@ -444,6 +444,13 @@ test("release-pr.yml is SHA-pinned, least-privilege, never creates bare GitHub R
   expect(rpStepAt).toBeGreaterThan(tagStepAt);
   expect(rel).toContain("autorelease: pending");
   expect(rel).toContain("autorelease: tagged");
+  // Removing `autorelease: pending` must check HTTP status (200/204/404) and fail on other errors,
+  // never swallowing failures with `|| true` while leaving `autorelease: pending` attached.
+  expect(rel).toContain("-w '%{http_code}' -X DELETE");
+  expect(rel).toContain("200|204|404)");
+  expect(rel).not.toMatch(/labels\/autorelease%3A%20pending"[\s\S]{0,40}\|\|\s*true/);
+  expect(rel).toContain("-w '%{http_code}' -X POST");
+  expect(rel).toContain("200|201|422)");
   // Triggers: push to main and manual runs.
   expect(rel).toMatch(/push:\s*\n\s+branches:\s*\[\s*main\s*\]/);
   expect(rel).toContain("workflow_dispatch:");
