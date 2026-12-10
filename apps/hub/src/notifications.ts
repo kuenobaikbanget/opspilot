@@ -246,14 +246,15 @@ export async function notificationRoutes(req: Request, path: string, method: str
         }
         throw error;
       }
+      const active = await tx<{ id: string }[]>`SELECT id FROM notification_deliveries
+        WHERE channel_id=${id} AND event_type='channel_test' AND status IN ('pending','running')
+        LIMIT 1`;
+      if (active.length) return apiError("A channel test is already queued", "test_in_progress", 409);
       const deliveryId = crypto.randomUUID();
       const summary = redactNotificationText(`Synthetic channel test for ${row.name} (${row.kind})`);
-      const [delivery] = await tx<{ id: string }[]>`INSERT INTO notification_deliveries(
+      await tx`INSERT INTO notification_deliveries(
           id,channel_id,event_type,dedup_key,payload_summary
-        ) VALUES(${deliveryId},${id},'channel_test',${`channel_test:${id}:${deliveryId}`},${summary})
-        ON CONFLICT (channel_id, dedup_key) WHERE status IN ('pending','running','sent') DO NOTHING
-        RETURNING id`;
-      if (!delivery) return apiError("A channel test is already queued", "test_in_progress", 409);
+        ) VALUES(${deliveryId},${id},'channel_test',${`channel_test:${id}:${deliveryId}`},${summary})`;
       await tx`UPDATE notification_channels SET last_test_status='queued',last_test_at=NOW(),last_test_error_code=NULL WHERE id=${id}`;
       await audit("notification.test_queued", id, { kind: row.kind, targetHost: row.target_host, deliveryId }, tx);
       return j({ id: deliveryId, channelId: id, status: "queued" }, 202);

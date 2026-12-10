@@ -39,7 +39,7 @@ const eventLabels: Record<NotificationEventType, string> = {
   threshold_breach: "Threshold breach",
   config_drift: "Config drift",
   endpoint_down: "Endpoint down",
-  incident_created: "Any incident",
+  incident_created: "Other incidents",
   channel_test: "Channel tests (internal)",
 };
 const statusTone: Record<string, "success" | "danger" | "warning" | "neutral"> = {

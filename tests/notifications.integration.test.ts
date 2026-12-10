@@ -256,7 +256,8 @@ integration("channel admin API enforces auth, origin, CSRF, SSRF policy and neve
       expect((await hub.request(`${channelPath}/${channel.id}`, "PATCH", { targetUrl: "https://169.254.169.254/x" })).status).toBe(400);
       expect((await hub.request(`${channelPath}/not-a-uuid`, "PATCH", { name: "x" })).status).toBe(400);
 
-      // Test endpoint: disabled channel 409; enabled channel queues a channel_test delivery.
+      // Test endpoint: disabled channel 409; enabled channel queues a channel_test delivery;
+      // concurrent active (pending/running) tests return 409 test_in_progress, and a finished test allows another.
       expect((await hub.request(`${channelPath}/${channel.id}/test`, "POST", {})).status).toBe(409);
       await hub.request(`${channelPath}/${channel.id}`, "PATCH", { enabled: true });
       const testQueued = await json<{ id: string; channelId: string; status: string }>(await hub.request(`${channelPath}/${channel.id}/test`, "POST", {}), 202);
@@ -267,6 +268,14 @@ integration("channel admin API enforces auth, origin, CSRF, SSRF policy and neve
       expect(delivery.status).toBe("pending");
       const [channelRow] = await db<{ last_test_status: string }[]>`SELECT last_test_status FROM notification_channels WHERE id=${channel.id}`;
       expect(channelRow.last_test_status).toBe("queued");
+      expect((await json<ApiError>(await hub.request(`${channelPath}/${channel.id}/test`, "POST", {}), 409)).code).toBe("test_in_progress");
+      await db`UPDATE notification_deliveries SET status='running' WHERE id=${testQueued.id}`;
+      expect((await json<ApiError>(await hub.request(`${channelPath}/${channel.id}/test`, "POST", {}), 409)).code).toBe("test_in_progress");
+      await db`UPDATE notification_deliveries SET status='sent',sent_at=NOW() WHERE id=${testQueued.id}`;
+      const retestQueued = await json<{ id: string; channelId: string; status: string }>(await hub.request(`${channelPath}/${channel.id}/test`, "POST", {}), 202);
+      expect(retestQueued.id).not.toBe(testQueued.id);
+      expect(retestQueued.status).toBe("queued");
+      await db`DELETE FROM notification_deliveries WHERE id=${testQueued.id}`;
 
       // Deliveries list: filters + shape, no secrets.
       const deliveries = await json<{ deliveries: NotificationDelivery[] }>(await hub.request(deliveriesPath));
@@ -441,14 +450,47 @@ integration("worker dispatcher: SKIP LOCKED leases, backoff retries, terminal fa
     expect(requeued.lease_owner).toBeNull();
     expect(requeued.next_attempt_at).not.toBeNull();
 
-    // --- channel_test delivery updates the channel's last_test_* ---
-    await db`INSERT INTO notification_deliveries(id,channel_id,event_type,dedup_key,payload_summary) VALUES(${randomUUID()},${channelId},'channel_test',${`channel_test:${channelId}:t1`},'synthetic test')`;
-    await db`UPDATE notification_channels SET last_test_status='queued' WHERE id=${channelId}`;
+    // --- channel_test delivery works without channel_test in event_types (UI-created channels) ---
+    const uiChannelId = await seedChannel(db, ["threshold_breach"]);
+    const uiTestId = randomUUID();
+    await db`INSERT INTO notification_deliveries(id,channel_id,event_type,dedup_key,payload_summary) VALUES(${uiTestId},${uiChannelId},'channel_test',${`channel_test:${uiChannelId}:t1`},'synthetic test')`;
+    await db`UPDATE notification_channels SET last_test_status='queued' WHERE id=${uiChannelId}`;
     await runNotificationDispatch(db, masterKey, { workerId: "worker-a", retryBackoffMs: 0, deliver: deliverOk });
-    const [testChannel] = await db<{ last_test_status: string; last_test_at: Date | null; last_test_error_code: string | null }[]>`SELECT last_test_status,last_test_at,last_test_error_code FROM notification_channels WHERE id=${channelId}`;
+    const [uiTestDelivery] = await db<{ status: string; last_error_code: string | null }[]>`SELECT status,last_error_code FROM notification_deliveries WHERE id=${uiTestId}`;
+    expect(uiTestDelivery.status).toBe("sent");
+    expect(uiTestDelivery.last_error_code).toBeNull();
+    const [testChannel] = await db<{ last_test_status: string; last_test_at: Date | null; last_test_error_code: string | null }[]>`SELECT last_test_status,last_test_at,last_test_error_code FROM notification_channels WHERE id=${uiChannelId}`;
     expect(testChannel.last_test_status).toBe("sent");
     expect(testChannel.last_test_at).not.toBeNull();
     expect(testChannel.last_test_error_code).toBeNull();
+
+    // Unsubscribed non-test event still terminalizes as event_not_subscribed.
+    const unsubKey = `endpoint_down:${uiChannelId}:unsub`;
+    await db`INSERT INTO notification_deliveries(channel_id,event_type,dedup_key,payload_summary) VALUES(${uiChannelId},'endpoint_down',${unsubKey},'down')`;
+    await runNotificationDispatch(db, masterKey, { workerId: "worker-a", retryBackoffMs: 0, deliver: deliverOk });
+    const [unsubRow] = await db<{ status: string; last_error_code: string }[]>`SELECT status,last_error_code FROM notification_deliveries WHERE dedup_key=${unsubKey}`;
+    expect(unsubRow.status).toBe("failed");
+    expect(unsubRow.last_error_code).toBe("event_not_subscribed");
+
+    // --- retryable channel_test failure keeps last_test_status='running' until terminal ---
+    const retryTestId = randomUUID();
+    await db`INSERT INTO notification_deliveries(id,channel_id,event_type,dedup_key,payload_summary,max_attempts) VALUES(${retryTestId},${uiChannelId},'channel_test',${`channel_test:${uiChannelId}:retry`},'synthetic retry test',2)`;
+    await db`UPDATE notification_channels SET last_test_status='queued',last_test_error_code=NULL WHERE id=${uiChannelId}`;
+    await runNotificationDispatch(db, masterKey, { workerId: "worker-a", retryBackoffMs: 60_000, deliver: deliverFail });
+    const [requeuedTestDelivery] = await db<{ status: string; attempts: number }[]>`SELECT status,attempts FROM notification_deliveries WHERE id=${retryTestId}`;
+    expect(requeuedTestDelivery.status).toBe("pending");
+    expect(requeuedTestDelivery.attempts).toBe(1);
+    const [runningTestChannel] = await db<{ last_test_status: string; last_test_error_code: string | null }[]>`SELECT last_test_status,last_test_error_code FROM notification_channels WHERE id=${uiChannelId}`;
+    expect(runningTestChannel.last_test_status).toBe("running");
+    expect(runningTestChannel.last_test_error_code).toBeNull();
+    await db`UPDATE notification_deliveries SET next_attempt_at=NOW()-INTERVAL '1 second' WHERE id=${retryTestId}`;
+    await runNotificationDispatch(db, masterKey, { workerId: "worker-a", retryBackoffMs: 0, deliver: deliverFail });
+    const [failedTestDelivery] = await db<{ status: string; attempts: number }[]>`SELECT status,attempts FROM notification_deliveries WHERE id=${retryTestId}`;
+    expect(failedTestDelivery.status).toBe("failed");
+    expect(failedTestDelivery.attempts).toBe(2);
+    const [failedTestChannel] = await db<{ last_test_status: string; last_test_error_code: string | null }[]>`SELECT last_test_status,last_test_error_code FROM notification_channels WHERE id=${uiChannelId}`;
+    expect(failedTestChannel.last_test_status).toBe("failed");
+    expect(failedTestChannel.last_test_error_code).toBe("http_error");
 
     // --- disabled channel: delivery terminalizes as channel_disabled ---
     await db`UPDATE notification_channels SET enabled=false WHERE id=${channelId}`;

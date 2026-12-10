@@ -133,10 +133,11 @@ async function transitionDelivery(
   await tx`INSERT INTO audit_events(action,target_id,data)
     VALUES(${next.audit.action},${job.id},${next.audit.data}::jsonb)`;
   if (job.event_type === "channel_test") {
+    const channelStatus = next.status === "sent" ? "sent" : next.status === "pending" ? "running" : "failed";
     await tx`UPDATE notification_channels SET
-        last_test_status=${next.status === "sent" ? "sent" : "failed"},
+        last_test_status=${channelStatus},
         last_test_at=NOW(),
-        last_test_error_code=${next.status === "sent" ? null : (next.errorCode ?? null)}
+        last_test_error_code=${next.status === "failed" ? (next.errorCode ?? null) : null}
       WHERE id=${job.channel_id}`;
   }
   return true;
@@ -207,8 +208,9 @@ async function processDelivery(
 ): Promise<void> {
   const { channel, incident } = await loadContext(db, job);
 
-  // Terminal, non-retryable configuration outcomes: disabled channel or unsubscribed event.
-  if (!channel || !channel.enabled || !channel.event_types.includes(job.event_type)) {
+  // Terminal, non-retryable configuration outcomes: disabled channel or unsubscribed event
+  // (synthetic channel_test deliveries do not require channel_test in event_types).
+  if (!channel || !channel.enabled || (job.event_type !== "channel_test" && !channel.event_types.includes(job.event_type))) {
     const errorCode = !channel ? "channel_deleted" : !channel.enabled ? "channel_disabled" : "event_not_subscribed";
     await db.begin((tx) => transitionDelivery(tx, job, {
       status: "failed",
