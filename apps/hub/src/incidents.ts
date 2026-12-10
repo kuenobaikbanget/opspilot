@@ -1,7 +1,7 @@
 import type { SQL } from "bun";
 import { decryptProviderKey, ProviderCredentialError, readProviderMasterKey } from "@opspilot/ai/credentials";
 import { scoreEvidenceRelevance } from "@opspilot/ai/evidence-scoring";
-import { redactText } from "@opspilot/ai";
+import { countLines, redactText, sanitizeEvidenceText, utf8ByteLength, type SanitizationSummary } from "@opspilot/ai";
 import type { HostThresholds, InvestigationMemoryAttribution, ProviderProtocol } from "@opspilot/contracts";
 import { parseInvestigateRequest, PRIVACY_CONSENT_REQUIRED } from "@opspilot/contracts";
 import {
@@ -45,24 +45,45 @@ export async function createIncident(
 }
 
 /**
- * Redacts (multi-layer pipeline), truncates, and stores an evidence entry for an incident.
- * The structured redaction summary (per-category counts, never raw matched values) is
- * persisted in `evidence.redaction_summary` (migration 017).
+ * Sanitizes (ANSI escapes, terminal control characters, NUL bytes, whitespace
+ * normalization), redacts (multi-layer pipeline), truncates, and stores an evidence
+ * entry for an incident. The structured summaries — redaction per-category counts
+ * and sanitization/minimization counters, never raw matched values or content — are
+ * persisted in `evidence.redaction_summary` (migration 017) and
+ * `evidence.sanitization_summary` (migration 022).
+ *
+ * `options.sanitization` carries a pre-computed summary when the caller already
+ * minimized a diagnostic tool output (apps/hub/src/agents.ts); this function still
+ * sanitizes again (idempotent defense in depth) and records the final stored shape.
  */
 export async function addEvidence(
   incidentId: string,
   source: string,
   content: string,
   executor: SQL = db,
+  options: { sanitization?: SanitizationSummary } = {},
 ) {
   const privacy = await getPrivacySettings(executor);
-  const result = redactText(content, {
+  const own = sanitizeEvidenceText(content);
+  const result = redactText(own.text, {
     redactEmail: privacy.redactPii,
     redactIp: privacy.redactPii,
   });
   const cleaned = result.text.slice(0, 6000);
-  await executor`INSERT INTO evidence(incident_id,source,content,redaction_summary)
-    VALUES(${incidentId},${source.slice(0, 100)},${cleaned},${JSON.stringify(result.summary)}::jsonb)`;
+  const base = options.sanitization;
+  const sanitization: SanitizationSummary = {
+    ansiEscapesRemoved: (base?.ansiEscapesRemoved ?? 0) + own.summary.ansiEscapesRemoved,
+    controlCharsRemoved: (base?.controlCharsRemoved ?? 0) + own.summary.controlCharsRemoved,
+    nullBytesRemoved: (base?.nullBytesRemoved ?? 0) + own.summary.nullBytesRemoved,
+    linesBefore: base?.linesBefore ?? own.summary.linesBefore,
+    linesAfter: countLines(cleaned),
+    bytesBefore: base?.bytesBefore ?? own.summary.bytesBefore,
+    bytesAfter: utf8ByteLength(cleaned),
+    truncated: (base?.truncated ?? false) || own.summary.truncated || result.text.length > cleaned.length,
+    tool: base?.tool ?? null,
+  };
+  await executor`INSERT INTO evidence(incident_id,source,content,redaction_summary,sanitization_summary)
+    VALUES(${incidentId},${source.slice(0, 100)},${cleaned},${result.summary}::jsonb,${sanitization}::jsonb)`;
 }
 
 function envLimit(configured: string | undefined, fallback: number): number | null {

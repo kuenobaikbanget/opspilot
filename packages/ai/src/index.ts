@@ -1,11 +1,29 @@
 import type { Diagnosis, ProviderProtocol } from "@opspilot/contracts";
 import { normalizeProviderBaseUrl, postProviderJson, ProviderError, type ProviderPost } from "./provider-http";
-import { redact, redactText } from "./redaction";
+import { redact, redactText, sanitizeText } from "./redaction";
 import { sortScoredEvidence, scoreEvidenceRelevance, type EvidenceLike, type IncidentLike, type SortOptions } from "./evidence-scoring";
 import { usageFromProviderResponse, type DiagnosisWithUsage, type ProviderUsage } from "./usage";
 
 export { redact, redactText, redactValue, emptyRedactionSummary, mergeRedactionSummaries, REDACTION_CATEGORIES } from "./redaction";
-export type { RedactionCategory, RedactionOptions, RedactionResult, RedactionSummary } from "./redaction";
+export {
+  sanitizeText,
+  sanitizeEvidenceText,
+  normalizeWhitespace,
+  minimizeDiagnosticOutput,
+  emptySanitizationSummary,
+  utf8ByteLength,
+  countLines,
+  DIAGNOSTIC_MINIMIZATION_RULES,
+  MAX_DIAGNOSTIC_INPUT_CHARS,
+} from "./redaction";
+export type {
+  RedactionCategory,
+  RedactionOptions,
+  RedactionResult,
+  RedactionSummary,
+  SanitizationSummary,
+  DiagnosticMinimizationRule,
+} from "./redaction";
 export {
   buildNotificationPayload,
   createNotificationDelivery,
@@ -138,18 +156,21 @@ export async function generateDiagnosisWithUsage(
 ): Promise<DiagnosisWithUsage> {
   const baseUrl = normalizeProviderBaseUrl(connection.baseUrl);
   const ids = new Set(evidence.map((item) => item.id));
-  // Defense in depth: every string headed for the provider passes the multi-layer
+  // Defense in depth: every string headed for the provider first has terminal control
+  // characters / ANSI escapes / NUL bytes stripped (a compromised agent must not be
+  // able to smuggle escape sequences into the prompt), then passes the multi-layer
   // redaction pipeline (with optional PII layers) before serialization.
   const pii = { redactEmail: redaction.redactPii === true, redactIp: redaction.redactPii === true };
+  const clean = (value: string) => sanitizeText(value).text;
   const payload = JSON.stringify({
-    incident,
+    incident: { title: clean(incident.title), category: clean(incident.category) },
     evidence: evidence
-      .map((item) => ({ ...item, content: redactText(item.content, pii).text.slice(0, 2500) }))
+      .map((item) => ({ ...item, content: redactText(clean(item.content), pii).text.slice(0, 2500) }))
       .slice(0, 12),
     prior_resolutions: memory.slice(0, 5).map((item) => ({
       ...item,
-      summary: redactText(item.summary, pii).text.slice(0, 400),
-      resolution: redactText(item.resolution, pii).text.slice(0, 600),
+      summary: redactText(clean(item.summary), pii).text.slice(0, 400),
+      resolution: redactText(clean(item.resolution), pii).text.slice(0, 600),
     })),
   }).slice(0, 18000);
 

@@ -148,8 +148,9 @@ integration("retention prunes raw samples into hourly rollups and preserves roll
 test("operational retention windows default to 90d and clamp to 7..3650", () => {
   delete process.env.AUDIT_RETENTION_DAYS;
   delete process.env.CONFIG_SNAPSHOT_RETENTION_DAYS;
+  delete process.env.EVIDENCE_RETENTION_DAYS;
   expect(retentionDays("AUDIT_RETENTION_DAYS", 90)).toBe(90);
-  expect(operationalRetentionConfig()).toEqual({ auditDays: 90, configSnapshotDays: 90 });
+  expect(operationalRetentionConfig()).toEqual({ auditDays: 90, configSnapshotDays: 90, evidenceDays: 90 });
   process.env.AUDIT_RETENTION_DAYS = "not-a-number";
   expect(retentionDays("AUDIT_RETENTION_DAYS", 90)).toBe(90);
   process.env.AUDIT_RETENTION_DAYS = "1";
@@ -158,9 +159,13 @@ test("operational retention windows default to 90d and clamp to 7..3650", () => 
   expect(retentionDays("AUDIT_RETENTION_DAYS", 90)).toBe(3650); // clamped down to the maximum
   process.env.AUDIT_RETENTION_DAYS = "45";
   process.env.CONFIG_SNAPSHOT_RETENTION_DAYS = "60";
-  expect(operationalRetentionConfig()).toEqual({ auditDays: 45, configSnapshotDays: 60 });
+  process.env.EVIDENCE_RETENTION_DAYS = "30";
+  expect(operationalRetentionConfig()).toEqual({ auditDays: 45, configSnapshotDays: 60, evidenceDays: 30 });
+  process.env.EVIDENCE_RETENTION_DAYS = "0";
+  expect(retentionDays("EVIDENCE_RETENTION_DAYS", 90)).toBe(7); // clamped up to the minimum
   delete process.env.AUDIT_RETENTION_DAYS;
   delete process.env.CONFIG_SNAPSHOT_RETENTION_DAYS;
+  delete process.env.EVIDENCE_RETENTION_DAYS;
 });
 
 integration("operational retention prunes sessions, audit events and superseded config snapshots but keeps protected rows", async () => {
@@ -216,6 +221,64 @@ integration("operational retention prunes sessions, audit events and superseded 
     }
     const auditLeft2 = await db<{ action: string }[]>`SELECT action FROM audit_events ORDER BY action`;
     expect(auditLeft2.map((r) => r.action)).toEqual(["audit-recent"]);
+  });
+});
+
+integration("evidence retention prunes expired evidence on resolved incidents but never on unresolved incidents or active investigations", async () => {
+  await withProviderTestDb(async (db, databaseUrl) => {
+    await migrate(databaseUrl);
+    const [agent] = await db<{ id: string }[]>`INSERT INTO agents (hostname, token_hash) VALUES ('evidence-retention-host', 'hash') RETURNING id`;
+    const DAY = 86_400_000;
+    const old = new Date(Date.now() - 100 * DAY); // older than the default 90d window
+    const recent = new Date(Date.now() - DAY);
+
+    const incident = (status: "open" | "resolved") =>
+      db<{ id: string }[]>`INSERT INTO incidents (agent_id, title, category, status, resolved_at)
+        VALUES (${agent.id}, ${`evidence incident ${status}`}, 'disk', ${status}::text, ${status === "resolved" ? old : null}::timestamptz)
+        RETURNING id`;
+    const evidence = (incidentId: string, createdAt: Date, tag: string) =>
+      db`INSERT INTO evidence (incident_id, source, content, created_at) VALUES (${incidentId}, 'tool:recent_logs', ${`log line ${tag}`}, ${createdAt})`;
+
+    const [resolved] = await incident("resolved");
+    const [openIncident] = await incident("open");
+    // Expired evidence on a resolved incident with NO active investigation -> pruned.
+    await evidence(resolved.id, old, "resolved-prunable");
+    // Expired evidence on an unresolved incident -> preserved.
+    await evidence(openIncident.id, old, "open-preserved");
+    // Expired evidence on a resolved incident WITH a queued investigation -> preserved.
+    const [queuedIncident] = await incident("resolved");
+    await evidence(queuedIncident.id, old, "queued-preserved");
+    await db`INSERT INTO investigations (incident_id, provider_name, provider_protocol, status) VALUES (${queuedIncident.id}, 'OpenAI', 'openai-compatible', 'queued')`;
+    // Expired evidence on a resolved incident WITH a running investigation -> preserved.
+    const [runningIncident] = await incident("resolved");
+    await evidence(runningIncident.id, old, "running-preserved");
+    await db`INSERT INTO investigations (incident_id, provider_name, provider_protocol, status) VALUES (${runningIncident.id}, 'OpenAI', 'openai-compatible', 'running')`;
+    // Expired evidence on a resolved incident whose only investigation is terminal -> pruned.
+    const [doneIncident] = await incident("resolved");
+    await evidence(doneIncident.id, old, "terminal-prunable");
+    await db`INSERT INTO investigations (incident_id, provider_name, provider_protocol, status, completed_at) VALUES (${doneIncident.id}, 'OpenAI', 'openai-compatible', 'failed', NOW())`;
+    // Recent evidence on a resolved incident -> kept by the window itself.
+    await evidence(resolved.id, recent, "recent-kept");
+
+    expect(await runOperationalRetention(db)).toBe(true);
+
+    const left = (await db<{ content: string }[]>`SELECT content FROM evidence ORDER BY content`).map((r) => r.content);
+    expect(left).toEqual(["log line open-preserved", "log line queued-preserved", "log line recent-kept", "log line running-preserved"]);
+
+    // Idempotent: a second run removes nothing more.
+    expect(await runOperationalRetention(db)).toBe(false);
+
+    // Env override: EVIDENCE_RETENTION_DAYS=7 also prunes a 10-day-old row on a resolved incident.
+    await evidence(resolved.id, new Date(Date.now() - 10 * DAY), "ten-days-prunable");
+    process.env.EVIDENCE_RETENTION_DAYS = "7";
+    try {
+      expect(await runOperationalRetention(db)).toBe(true);
+    } finally {
+      delete process.env.EVIDENCE_RETENTION_DAYS;
+    }
+    const after = (await db<{ content: string }[]>`SELECT content FROM evidence ORDER BY content`).map((r) => r.content);
+    expect(after).not.toContain("log line ten-days-prunable");
+    expect(after).toContain("log line open-preserved"); // unresolved incident still protected
   });
 });
 

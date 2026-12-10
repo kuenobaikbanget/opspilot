@@ -575,6 +575,32 @@ export type DiagnosticResult = {
   content: string;
 };
 
+/**
+ * Maximum characters of diagnostic tool output accepted in one `diagnostic_result`
+ * frame (the WS frame itself is already capped at MAX_WS_MESSAGE_BYTES). The Hub
+ * minimizes further per tool before storage.
+ */
+export const MAX_DIAGNOSTIC_RESULT_CONTENT_CHARS = 16_000;
+
+const DIAGNOSTIC_RESULT_KEYS = ["type", "requestId", "tool", "ok", "content"] as const;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Strict validation of a `diagnostic_result` frame: exact key set, UUID requestId
+ * (only the Hub mints these), allowlisted tool, boolean ok and bounded string
+ * content. Anything else is rejected before it can reach the evidence pipeline.
+ */
+export function parseDiagnosticResult(value: unknown): DiagnosticResult | null {
+  if (!requestObject(value) || value.type !== "diagnostic_result") return null;
+  const keys = Object.keys(value);
+  if (keys.length !== DIAGNOSTIC_RESULT_KEYS.length || !DIAGNOSTIC_RESULT_KEYS.every((key) => Object.hasOwn(value, key))) return null;
+  if (typeof value.requestId !== "string" || !UUID_PATTERN.test(value.requestId)) return null;
+  if (!safeTool(value.tool)) return null;
+  if (typeof value.ok !== "boolean") return null;
+  if (typeof value.content !== "string" || value.content.length > MAX_DIAGNOSTIC_RESULT_CONTENT_CHARS) return null;
+  return value as DiagnosticResult;
+}
+
 /** Structured AI-generated diagnostic hypothesis constrained to cited evidence. */
 export type Diagnosis = {
   probable_cause: string;

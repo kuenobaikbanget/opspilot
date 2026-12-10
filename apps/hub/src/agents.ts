@@ -1,5 +1,6 @@
 import type { ServerWebSocket } from "bun";
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { minimizeDiagnosticOutput } from "@opspilot/ai";
 import {
   MAX_CONFIG_SNAPSHOT_BYTES,
   MAX_HOST_SIGNALS_BYTES,
@@ -17,13 +18,13 @@ import {
   parseAgentHello,
   parseAgentTimestamp,
   parseConfigSnapshot,
+  parseDiagnosticResult,
   parseHostSignals,
   parseSystemdReport,
   parseTelemetry,
   parseWorkloadInventory,
   type AgentCapability,
   type AgentTelemetry,
-  type DiagnosticResult,
   type DiagnosticTool,
   type HelloAck,
 } from "@opspilot/contracts";
@@ -418,7 +419,11 @@ export async function socketMessage(
       await recordConfigTransition(agentId, path, checksum, null);
     }
   } else if (msg.type === "diagnostic_result") {
-    const r = msg as DiagnosticResult;
+    // Strict frame validation first: exact shape, Hub-minted UUID requestId,
+    // allowlisted tool, bounded content. Unrequested or mismatched requestId/tool
+    // pairs are dropped because `pending` only holds what this Hub asked for.
+    const r = parseDiagnosticResult(msg);
+    if (!r) return;
     const p = pending.get(r.requestId);
     if (!p || p.agentId !== agentId || p.tool !== r.tool) {
       return;
@@ -426,10 +431,17 @@ export async function socketMessage(
 
     clearTimeout(p.timer);
     pending.delete(r.requestId);
+    // A compromised agent may emit ANSI escapes, control characters, NUL bytes,
+    // prompt-injection directives or credentials in tool output: sanitize and
+    // minimize deterministically per tool before anything is stored or sent to an
+    // LLM. Stats (non-secret counters only) travel with the evidence row.
+    const { text, summary } = minimizeDiagnosticOutput(r.content, r.tool);
     await addEvidence(
       p.incidentId,
       `tool:${r.tool}`,
-      `success=${Boolean(r.ok)}; output=${String(r.content).slice(0, 5000)}`,
+      `success=${Boolean(r.ok)}; output=${text}`,
+      db,
+      { sanitization: summary },
     );
     p.resolve(Boolean(r.ok));
   }
