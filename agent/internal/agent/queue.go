@@ -23,6 +23,7 @@ type diskQueue struct {
 	memory     bool
 	maxEntries int
 	maxAge     time.Duration
+	pacer      *telemetryPacer
 
 	flushMu sync.Mutex
 	mu      sync.Mutex
@@ -33,9 +34,139 @@ type diskQueue struct {
 	// that generation and is popped only when that same connection observes a later
 	// inbound frame. A newer generation never confirms or skips the previous batch.
 	connGen       uint64
+	rejectEpoch   uint64
 	inflight      bool
 	inflightGen   uint64
 	inflightUntil uint64
+}
+
+const (
+	telemetryQuotaWindow    = 60 * time.Second
+	telemetryMaxFramesWin   = 30 // safely below Hub TELEMETRY_MAX_FRAMES_PER_WINDOW (40)
+	telemetryMaxHashesWin   = 160 // safely below Hub TELEMETRY_MAX_CONFIG_HASHES_PER_WINDOW (200)
+	telemetryMaxFlushBatch  = 10  // cap single flush burst so frames and acks/rejections interleave
+	telemetryBackfillPace   = time.Second
+	telemetryDefaultBackoff = 5 * time.Second
+)
+
+// telemetryPacer bounds telemetry send bursts and sliding-window frame/hash rates
+// safely beneath the Hub's per-agent quota, and enforces server-requested
+// retryAfterSeconds pauses across flushes and reconnects.
+type telemetryPacer struct {
+	mu          sync.Mutex
+	window      time.Duration
+	maxFrames   int
+	maxHashes   int
+	maxBatch    int
+	frameTimes  []time.Time
+	hashTimes   []time.Time
+	pausedUntil time.Time
+	now         func() time.Time
+}
+
+func newTelemetryPacer() *telemetryPacer {
+	return &telemetryPacer{
+		window:    telemetryQuotaWindow,
+		maxFrames: telemetryMaxFramesWin,
+		maxHashes: telemetryMaxHashesWin,
+		maxBatch:  telemetryMaxFlushBatch,
+		now:       time.Now,
+	}
+}
+
+func (p *telemetryPacer) pruneLocked(now time.Time) {
+	cutoff := now.Add(-p.window)
+	keepFrames := p.frameTimes[:0]
+	for _, t := range p.frameTimes {
+		if t.After(cutoff) {
+			keepFrames = append(keepFrames, t)
+		}
+	}
+	p.frameTimes = keepFrames
+
+	keepHashes := p.hashTimes[:0]
+	for _, t := range p.hashTimes {
+		if t.After(cutoff) {
+			keepHashes = append(keepHashes, t)
+		}
+	}
+	p.hashTimes = keepHashes
+}
+
+func (p *telemetryPacer) pauseFor(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	until := p.now().Add(d)
+	if until.After(p.pausedUntil) {
+		p.pausedUntil = until
+	}
+}
+
+func (p *telemetryPacer) canSend(hashCount int) (bool, time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.now()
+	p.pruneLocked(now)
+	if now.Before(p.pausedUntil) {
+		return false, p.pausedUntil
+	}
+	if p.maxFrames > 0 && len(p.frameTimes) >= p.maxFrames {
+		return false, p.frameTimes[0].Add(p.window)
+	}
+	if p.maxHashes > 0 && hashCount > 0 && len(p.hashTimes)+hashCount > p.maxHashes {
+		if len(p.hashTimes) > 0 {
+			return false, p.hashTimes[0].Add(p.window)
+		}
+		return false, now.Add(p.window)
+	}
+	return true, time.Time{}
+}
+
+func (p *telemetryPacer) recordSend(hashCount int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.now()
+	p.pruneLocked(now)
+	p.frameTimes = append(p.frameTimes, now)
+	for range hashCount {
+		p.hashTimes = append(p.hashTimes, now)
+	}
+}
+
+func (p *telemetryPacer) nextAllowedDelay(now time.Time, hashCount int, hasMore bool, baseInterval time.Duration) time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.pruneLocked(now)
+	if now.Before(p.pausedUntil) {
+		return p.pausedUntil.Sub(now)
+	}
+	if hasMore {
+		var blockedUntil time.Time
+		if p.maxFrames > 0 && len(p.frameTimes) >= p.maxFrames {
+			blockedUntil = p.frameTimes[0].Add(p.window)
+		}
+		if p.maxHashes > 0 && hashCount > 0 && len(p.hashTimes)+hashCount > p.maxHashes {
+			var hashFree time.Time
+			if len(p.hashTimes) > 0 {
+				hashFree = p.hashTimes[0].Add(p.window)
+			} else {
+				hashFree = now.Add(p.window)
+			}
+			if hashFree.After(blockedUntil) {
+				blockedUntil = hashFree
+			}
+		}
+		if blockedUntil.After(now) {
+			return blockedUntil.Sub(now)
+		}
+		if telemetryBackfillPace < baseInterval {
+			return telemetryBackfillPace
+		}
+	}
+	return baseInterval
 }
 
 // openMemoryQueue is the in-memory fallback used when the queue file cannot be opened.
@@ -44,7 +175,7 @@ func openMemoryQueue(maxEntries int, maxAge time.Duration) *diskQueue {
 	if maxEntries < 1 {
 		maxEntries = 1
 	}
-	return &diskQueue{memory: true, maxEntries: maxEntries, maxAge: maxAge}
+	return &diskQueue{memory: true, maxEntries: maxEntries, maxAge: maxAge, pacer: newTelemetryPacer()}
 }
 
 // openQueue loads (or creates) the queue file, skipping corrupt lines instead of failing.
@@ -52,7 +183,7 @@ func openQueue(path string, maxEntries int, maxAge time.Duration) (*diskQueue, e
 	if maxEntries < 1 {
 		maxEntries = 1
 	}
-	q := &diskQueue{path: path, maxEntries: maxEntries, maxAge: maxAge}
+	q := &diskQueue{path: path, maxEntries: maxEntries, maxAge: maxAge, pacer: newTelemetryPacer()}
 	if dir := filepath.Dir(path); dir != "" {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, err
@@ -238,6 +369,14 @@ func (q *diskQueue) beginConnection() uint64 {
 
 // endConnection forgets an in-flight batch for this generation without removing samples.
 func (q *diskQueue) endConnection(gen uint64) {
+	q.disarmInflight(gen)
+}
+
+// disarmInflight forgets an in-flight batch for this generation without removing samples,
+// e.g. when the Hub rejects a frame so those samples stay queued and are not popped by a
+// later ping/pong or skipped on the next flush. Advancing rejectEpoch also prevents an
+// in-progress flushQueue from re-arming inflight after the rejection arrived.
+func (q *diskQueue) disarmInflight(gen uint64) {
 	if q == nil {
 		return
 	}
@@ -245,20 +384,38 @@ func (q *diskQueue) endConnection(gen uint64) {
 	defer q.mu.Unlock()
 	if q.connGen == gen {
 		q.inflight = false
+		q.rejectEpoch++
 	}
 }
 
-func (q *diskQueue) armInflight(gen, end uint64) {
+func (q *diskQueue) armInflightIfEpoch(gen, epoch, end uint64) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.connGen != gen {
-		return
+	if q.connGen != gen || q.rejectEpoch != epoch {
+		return false
 	}
 	if !q.inflight || end > q.inflightUntil {
 		q.inflightUntil = end
 	}
 	q.inflight = true
 	q.inflightGen = gen
+	return true
+}
+
+func (q *diskQueue) hasPendingUnsent(gen uint64) (bool, int) {
+	if q == nil {
+		return false, 0
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	skip := 0
+	if q.inflight && q.inflightGen == gen && q.inflightUntil > q.headSeq {
+		skip = int(q.inflightUntil - q.headSeq)
+	}
+	if skip >= len(q.entries) {
+		return false, 0
+	}
+	return true, len(q.entries[skip].ConfigHashes)
 }
 
 // inflightSkip is how many snapshot entries at startSeq were already written on this
@@ -293,10 +450,10 @@ func (q *diskQueue) confirmInflight(gen uint64) error {
 	return q.popUpTo(end)
 }
 
-// flushQueue sends queued samples in FIFO order, re-stamping each frame at send time so
-// delayed samples stay within the Hub's timestamp window. Written samples stay in the
-// queue until confirmInflight. A send error does not arm a pop: a reset after WriteJSON
-// must not drop samples. It returns false when the socket write failed.
+// flushQueue sends a bounded, paced batch of queued samples in FIFO order, re-stamping
+// each frame at send time so delayed samples stay within the Hub's timestamp window.
+// Written samples stay in the queue until confirmInflight. A send error does not arm a pop:
+// a reset after WriteJSON must not drop samples. It returns false when the socket write failed.
 func flushQueue(conn *safeConn, q *diskQueue) bool {
 	if q == nil {
 		return true
@@ -305,11 +462,26 @@ func flushQueue(conn *safeConn, q *diskQueue) bool {
 	defer q.flushMu.Unlock()
 	q.mu.Lock()
 	gen := q.connGen
+	pacer := q.pacer
+	epoch := q.rejectEpoch
 	q.mu.Unlock()
 	entries, startSeq := q.pruneAndSnapshot(time.Now())
 	skip := q.inflightSkip(gen, startSeq, len(entries))
+	pending := entries[skip:]
+	if len(pending) == 0 {
+		return true
+	}
+	limit := len(pending)
+	if pacer != nil && pacer.maxBatch > 0 && limit > pacer.maxBatch {
+		limit = pacer.maxBatch
+	}
 	sent := 0
-	for _, t := range entries[skip:] {
+	for _, t := range pending[:limit] {
+		if pacer != nil {
+			if ok, _ := pacer.canSend(len(t.ConfigHashes)); !ok {
+				break
+			}
+		}
 		// Re-stamp at send time: the Hub bounds timestamp age, and queued samples keep order.
 		// The original collection time is preserved in sampledAt so the Hub can chart the
 		// sample at its true collection time (bounded to 24h) instead of the flush time.
@@ -321,10 +493,13 @@ func flushQueue(conn *safeConn, q *diskQueue) bool {
 			log.Printf("queued telemetry send failed: %v", err)
 			return false
 		}
+		if pacer != nil {
+			pacer.recordSend(len(t.ConfigHashes))
+		}
 		sent++
-	}
-	if sent > 0 {
-		q.armInflight(gen, startSeq+uint64(skip+sent))
+		if !q.armInflightIfEpoch(gen, epoch, startSeq+uint64(skip+sent)) {
+			break
+		}
 	}
 	return true
 }

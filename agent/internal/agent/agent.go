@@ -595,11 +595,22 @@ type scheduledTask struct {
 	capability string
 	next       time.Time
 	run        func() bool
+	nextDelay  func(now time.Time) time.Duration
 }
 
 func runScheduler(ctx context.Context, cancel context.CancelFunc, ws *websocket.Conn, caps *capabilitySet, tasks []scheduledTask, notify chan struct{}) {
 	if notify == nil {
 		notify = make(chan struct{})
+	}
+	scheduleNext := func(task *scheduledTask, now time.Time) {
+		d := task.interval
+		if task.nextDelay != nil {
+			d = task.nextDelay(now)
+		}
+		if d < 0 {
+			d = 0
+		}
+		task.next = now.Add(d)
 	}
 	fire := func(task *scheduledTask) bool {
 		if task.capability != "" && !caps.has(task.capability) {
@@ -616,7 +627,7 @@ func runScheduler(ctx context.Context, cancel context.CancelFunc, ws *websocket.
 		if !fire(&tasks[i]) {
 			return
 		}
-		tasks[i].next = time.Now().Add(tasks[i].interval)
+		scheduleNext(&tasks[i], time.Now())
 	}
 	for {
 		now := time.Now()
@@ -652,7 +663,7 @@ func runScheduler(ctx context.Context, cancel context.CancelFunc, ws *websocket.
 				if !fire(&tasks[i]) {
 					return
 				}
-				tasks[i].next = time.Now().Add(tasks[i].interval)
+				scheduleNext(&tasks[i], time.Now())
 			}
 		case <-timer.C:
 			now = time.Now()
@@ -663,7 +674,7 @@ func runScheduler(ctx context.Context, cancel context.CancelFunc, ws *websocket.
 				if !fire(&tasks[i]) {
 					return
 				}
-				tasks[i].next = time.Now().Add(tasks[i].interval)
+				scheduleNext(&tasks[i], time.Now())
 			}
 		}
 	}
@@ -785,6 +796,13 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 			run: func() bool {
 				return flushQueue(conn, queue)
 			},
+			nextDelay: func(now time.Time) time.Duration {
+				if queue == nil || queue.pacer == nil {
+					return cfg.Interval
+				}
+				hasMore, nextHashes := queue.hasPendingUnsent(connGen)
+				return queue.pacer.nextAllowedDelay(now, nextHashes, hasMore, cfg.Interval)
+			},
 		},
 		{
 			interval:   driftInterval,
@@ -870,17 +888,19 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 			}
 			return
 		}
-		// Any inbound data frame on this socket confirms writes that already returned
-		// from WriteJSON. Samples stay queued when the read fails instead.
-		confirmQueue()
-		if notify != nil {
-			select {
-			case notify <- struct{}{}:
-			default:
+		wakeTelemetry := func() {
+			if notify != nil {
+				select {
+				case notify <- struct{}{}:
+				default:
+				}
 			}
 		}
 		switch envelope.Type {
 		case "hello_ack":
+			// hello_ack answers our initial hello, not subsequent telemetry writes that may
+			// have raced ahead of it on the socket, so do not confirmQueue() here.
+			wakeTelemetry()
 			caps.applyAck(helloAck{Type: envelope.Type, ProtocolVersion: envelope.ProtocolVersion, Capabilities: envelope.Capabilities})
 			// Re-sync after negotiation so snapshots are only sent when the Hub actually
 			// negotiated "config_diffs" (no-op when nothing changed since connect).
@@ -893,10 +913,26 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 				return
 			}
 		case "frame_rejected":
-			// Bounded hub backpressure/replay signal: never fatal, just logged so the
-			// operator can see a flooding or replaying peer.
+			// Do NOT confirmQueue() or notify on rejection: the Hub dropped the frame(s), so
+			// in-flight samples must stay queued and telemetry sending must back off per retryAfterSeconds.
+			if queue != nil {
+				queue.disarmInflight(connGen)
+				if queue.pacer != nil {
+					var pause time.Duration
+					if envelope.RetryAfterSecond > 0 {
+						pause = time.Duration(envelope.RetryAfterSecond) * time.Second
+					} else if envelope.Reason == "rate_limited" || envelope.Reason == "work_quota" {
+						pause = telemetryDefaultBackoff
+					}
+					if pause > 0 {
+						queue.pacer.pauseFor(pause)
+					}
+				}
+			}
 			log.Printf("hub rejected a frame: reason=%s rejected=%d retryAfterSeconds=%d", envelope.Reason, envelope.Rejected, envelope.RetryAfterSecond)
 		case "diagnostic_request":
+			confirmQueue()
+			wakeTelemetry()
 			if len(envelope.RequestID) > 100 || !caps.has("diagnostics") {
 				continue
 			}
@@ -908,6 +944,9 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 					log.Printf("result send failed: %v", err)
 				}
 			}(request)
+		default:
+			confirmQueue()
+			wakeTelemetry()
 		}
 	}
 }

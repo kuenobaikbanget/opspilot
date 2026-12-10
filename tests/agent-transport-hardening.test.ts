@@ -2,11 +2,14 @@ import { expect, test } from "bun:test";
 import { join } from "node:path";
 import {
   frameRejected,
+  hasReplayEnvelope,
   parseFrameEnvelope,
   parseFrameRejected,
+  requiresReplayEnvelope,
   WS_CLOSE_REPLAY_DETECTED,
   WS_CLOSE_SESSION_TTL_EXCEEDED,
   WS_CLOSE_TELEMETRY_FLOOD,
+  PROTOCOL_REPLAY_MIN_VERSION,
   PROTOCOL_VERSION,
   MAX_REPLAYED_FRAMES_PER_SESSION,
   TELEMETRY_MAX_FRAMES_PER_WINDOW,
@@ -20,6 +23,7 @@ import { providerTestDatabaseAvailable, withProviderTestDb } from "./helpers/pro
 process.env.DATABASE_URL ??= "postgres://opspilot:unused@127.0.0.1:1/unused";
 
 const { ReplayGuard, TelemetryQuota, agentTransportTtlMs, isTransportSessionExpired, msgIdAlreadySeen } = await import("../apps/hub/src/transport");
+const { socketClosed, socketMessage, socketOpened } = await import("../apps/hub/src/agents");
 const { runOperationalRetention } = await import("../apps/worker/src/jobs");
 
 /**
@@ -82,6 +86,72 @@ test("hardening close codes are distinct and protocol v3 carries envelope replay
   expect(WS_CLOSE_SESSION_TTL_EXCEEDED).toBe(4006);
   expect(WS_CLOSE_TELEMETRY_FLOOD).toBe(4007);
   expect(PROTOCOL_VERSION).toBe(3);
+  expect(PROTOCOL_REPLAY_MIN_VERSION).toBe(3);
+  expect(requiresReplayEnvelope(undefined)).toBe(false);
+  expect(requiresReplayEnvelope(1)).toBe(false);
+  expect(requiresReplayEnvelope(2)).toBe(false);
+  expect(requiresReplayEnvelope(3)).toBe(true);
+  expect(hasReplayEnvelope(parseFrameEnvelope({ type: "hello", protocolVersion: 3 })!)).toBe(false);
+  expect(hasReplayEnvelope(parseFrameEnvelope({ type: "hello", protocolVersion: 3, seq: 1 })!)).toBe(false);
+  expect(hasReplayEnvelope(parseFrameEnvelope({ type: "hello", protocolVersion: 3, msgId: "m1" })!)).toBe(false);
+  expect(hasReplayEnvelope(parseFrameEnvelope({ type: "hello", protocolVersion: 3, seq: 1, msgId: "m1" })!)).toBe(true);
+});
+
+test("socketMessage enforces seq and msgId for protocol v3 hello and v3 sessions (unit)", async () => {
+  const agentId = "00000000-0000-4000-8000-000000000333";
+  const sent: unknown[] = [];
+  const closed: [number, string][] = [];
+  const ws = {
+    data: {
+      agentId,
+      sessionId: "v3-unit-session-1",
+      connectedAtMs: Date.now(),
+      expiresAtMs: Date.now() + 60_000,
+    },
+    send(payload: string) {
+      sent.push(JSON.parse(payload));
+    },
+    close(code: number, reason: string) {
+      closed.push([code, reason]);
+    },
+    terminate() {},
+  } as never;
+
+  socketOpened(ws);
+  try {
+    // v3 hello missing both seq and msgId is rejected as replay without sending hello_ack.
+    await socketMessage(ws, JSON.stringify({ type: "hello", protocolVersion: 3, agentVersion: "0.1.0", capabilities: ["telemetry"] }));
+    // v3 hello missing only msgId or only seq is also rejected.
+    await socketMessage(ws, JSON.stringify({ type: "hello", protocolVersion: 3, agentVersion: "0.1.0", capabilities: ["telemetry"], seq: 1 }));
+    await socketMessage(ws, JSON.stringify({ type: "hello", protocolVersion: 3, agentVersion: "0.1.0", capabilities: ["telemetry"], msgId: "h-1" }));
+    expect(sent).toEqual([
+      { type: "frame_rejected", reason: "replay", rejected: 1 },
+      { type: "frame_rejected", reason: "replay", rejected: 2 },
+      { type: "frame_rejected", reason: "replay", rejected: 3 },
+    ]);
+
+    // A v3 session (protocolVersion: 3 recorded on SocketData) also rejects telemetry omitting seq or msgId.
+    (ws as { data: { protocolVersion?: number } }).data.protocolVersion = 3;
+    await socketMessage(ws, JSON.stringify({
+      type: "telemetry",
+      timestamp: new Date().toISOString(),
+      cpuPercent: 10, memoryPercent: 20, diskPercent: 30,
+      networkRxBytes: 1, networkTxBytes: 2, uptimeSeconds: 3, configHashes: {},
+    }));
+    expect(sent.at(-1)).toEqual({ type: "frame_rejected", reason: "replay", rejected: 4 });
+
+    // Exceeding MAX_REPLAYED_FRAMES_PER_SESSION (5) closes with 4005.
+    await socketMessage(ws, JSON.stringify({
+      type: "telemetry",
+      timestamp: new Date().toISOString(),
+      cpuPercent: 10, memoryPercent: 20, diskPercent: 30,
+      networkRxBytes: 1, networkTxBytes: 2, uptimeSeconds: 3, configHashes: {},
+      seq: 1,
+    }));
+    expect(closed).toEqual([[WS_CLOSE_REPLAY_DETECTED, "Replayed frame detected"]]);
+  } finally {
+    socketClosed(ws);
+  }
 });
 
 // --- ReplayGuard -------------------------------------------------------------------
@@ -187,6 +257,42 @@ test("TelemetryQuota bounds config-hash work per window (work_quota)", () => {
   expect(quota.check("a", 0).allowed).toBe(true);
   now += 61_000;
   expect(quota.check("a", 10).allowed).toBe(true);
+});
+
+test("TelemetryQuota resets rejection count per session on reconnect while preserving the per-agent rate window", () => {
+  let now = 1_000_000;
+  const quota = new TelemetryQuota({ windowMs: 60_000, maxFrames: 3, maxHashes: 100, maxRejectedBeforeClose: 2, now: () => now });
+  for (let i = 0; i < 3; i++) {
+    expect(quota.check("agent-1", 0, "sess-1").allowed).toBe(true);
+  }
+  const r1 = quota.check("agent-1", 0, "sess-1");
+  const r2 = quota.check("agent-1", 0, "sess-1");
+  expect(r1.allowed).toBe(false);
+  expect(r2.allowed).toBe(false);
+  if (!r2.allowed) {
+    expect(r2.rejected).toBe(2);
+    expect(r2.shouldClose).toBe(true); // sess-1 hits 4007
+  }
+
+  // Close sess-1 and reconnect as sess-2 within the same 60s window.
+  quota.closeSession("sess-1");
+  expect(quota.rejectedCount("sess-1")).toBe(0);
+  const reconnectFirst = quota.check("agent-1", 0, "sess-2");
+  expect(reconnectFirst.allowed).toBe(false);
+  if (!reconnectFirst.allowed) {
+    // Rate limit still applies per agentId, but rejected starts fresh at 1 with retryAfterSeconds
+    // instead of immediately triggering shouldClose (4007) on the first frame.
+    expect(reconnectFirst.reason).toBe("rate_limited");
+    expect(reconnectFirst.rejected).toBe(1);
+    expect(reconnectFirst.shouldClose).toBe(false);
+    expect(reconnectFirst.retryAfterSeconds).toBeGreaterThanOrEqual(1);
+  }
+
+  // Closing an older superseded session does not reset a newer active session's counter.
+  const sess3 = quota.check("agent-1", 0, "sess-3");
+  expect(sess3.allowed).toBe(false);
+  quota.closeSession("sess-2");
+  expect(quota.rejectedCount("sess-3")).toBe(1);
 });
 
 test("TelemetryQuota map is hard-capped per agent", () => {
@@ -406,6 +512,46 @@ integration("hub WS: replayed seq/msgId frames are rejected and close 4005; floo
       await sleep(300);
       const flooded = (await db`SELECT COUNT(*)::int AS n FROM metric_samples WHERE agent_id=${agentId}`)[0].n;
       expect(flooded).toBeLessThanOrEqual(1 + TELEMETRY_MAX_FRAMES_PER_WINDOW);
+
+      // --- reconnect after 4007 within the same 60s window gets frame_rejected(retryAfterSeconds), not instant 4007 ---
+      const client2b = connectAgent(hub.port, agentId, agentSecret);
+      await waitFor(() => client2b.ws.readyState === WebSocket.OPEN);
+      client2b.ws.send(JSON.stringify({ type: "hello", protocolVersion: 3, agentVersion: "0.1.0", capabilities: ["telemetry"], seq: 1, msgId: "hello-2b" }));
+      await waitFor(() => client2b.messages.some((m) => (m as { type?: string }).type === "hello_ack"));
+      client2b.ws.send(JSON.stringify({ ...telemetryFrame(2, "post-4007-1"), timestamp: new Date().toISOString() }));
+      const postFloodRej = await waitFor(() =>
+        client2b.messages.find((m) => (m as { type?: string }).type === "frame_rejected") as
+          | { type: string; reason: string; rejected: number; retryAfterSeconds?: number }
+          | undefined,
+      );
+      expect(postFloodRej.reason).toBe("rate_limited");
+      expect(postFloodRej.rejected).toBe(1);
+      expect(postFloodRej.retryAfterSeconds).toBeGreaterThanOrEqual(1);
+      expect(client2b.closeEvents.length).toBe(0);
+      client2b.ws.close();
+
+      // --- protocol v3 session cannot bypass replay checks by omitting seq/msgId ---
+      const v3NoReplayClient = connectAgent(hub.port, agentId, agentSecret);
+      await waitFor(() => v3NoReplayClient.ws.readyState === WebSocket.OPEN);
+      v3NoReplayClient.ws.send(JSON.stringify({ type: "hello", protocolVersion: 3, agentVersion: "0.1.0", capabilities: ["telemetry"] }));
+      const helloRej = await waitFor(() =>
+        v3NoReplayClient.messages.find((m) => (m as { type?: string }).type === "frame_rejected") as
+          | { type: string; reason: string; rejected: number }
+          | undefined,
+      );
+      expect(helloRej.reason).toBe("replay");
+      expect(v3NoReplayClient.messages.some((m) => (m as { type?: string }).type === "hello_ack")).toBe(false);
+      // Now send a valid v3 hello, then send telemetry omitting seq/msgId -> rejected as replay and closes 4005.
+      v3NoReplayClient.ws.send(JSON.stringify({ type: "hello", protocolVersion: 3, agentVersion: "0.1.0", capabilities: ["telemetry"], seq: 1, msgId: "hello-v3-valid" }));
+      await waitFor(() => v3NoReplayClient.messages.some((m) => (m as { type?: string }).type === "hello_ack"));
+      const samplesBeforeBypass = (await db`SELECT COUNT(*)::int AS n FROM metric_samples WHERE agent_id=${agentId}`)[0].n;
+      const { seq: _s, msgId: _m, ...bareTelemetry } = telemetryFrame(2, "unused");
+      for (let i = 0; i < MAX_REPLAYED_FRAMES_PER_SESSION; i++) {
+        v3NoReplayClient.ws.send(JSON.stringify({ ...bareTelemetry, timestamp: new Date().toISOString() }));
+      }
+      await waitFor(() => v3NoReplayClient.closeEvents.length > 0);
+      expect(v3NoReplayClient.closeEvents.at(-1)?.code).toBe(WS_CLOSE_REPLAY_DETECTED);
+      expect((await db`SELECT COUNT(*)::int AS n FROM metric_samples WHERE agent_id=${agentId}`)[0].n).toBe(samplesBeforeBypass);
 
       // --- transport max-TTL: a socket older than the TTL is closed with 4006 ---
       const client3 = connectAgent(hub.port, agentId, agentSecret);

@@ -1,10 +1,13 @@
 package agent
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -149,5 +152,157 @@ func TestTransportSessionTTLIsBounded(t *testing.T) {
 	t.Setenv("OPSPILOT_TRANSPORT_TTL_SECONDS", "not-a-number")
 	if got := time.Duration(clampInt(env("OPSPILOT_TRANSPORT_TTL_SECONDS", "21600"), 60, 30*86400, 21600)) * time.Second; got != 21600*time.Second {
 		t.Fatalf("invalid TTL env should fall back to 6h, got %s", got)
+	}
+}
+
+// TestFrameRejectedKeepsQueueAndAppliesBackoff verifies Finding 1 end-to-end on runConnection:
+// 1. Receiving frame_rejected does NOT call confirmQueue() (queued samples stay on disk).
+// 2. Receiving frame_rejected disarms inflight so a subsequent ping/pong during backoff
+//    does NOT pop the rejected samples either.
+// 3. Telemetry sends pause for retryAfterSeconds even when notify fires, and resume
+//    after the pause expires so the queued samples are delivered cleanly.
+func TestFrameRejectedKeepsQueueAndAppliesBackoff(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.jsonl")
+	queue, err := openQueue(path, 100, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now().UTC().Truncate(time.Second)
+	for i := range 2 {
+		if err := queue.push(sampleAt(base.Add(time.Duration(i)*time.Second), float64(i+1))); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var rejectedSent atomic.Bool
+	var telemetryDuringBackoff atomic.Int64
+	var rejectAt time.Time
+	var mu sync.Mutex
+	var trace []string
+	confirmedCh := make(chan struct{}, 1)
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		ws, err := upgrader.Upgrade(w, req, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		var initialSeen int
+		var seenTelemetryAfterReject int
+		for {
+			var msg map[string]interface{}
+			if err := ws.ReadJSON(&msg); err != nil {
+				mu.Lock()
+				trace = append(trace, err.Error())
+				mu.Unlock()
+				return
+			}
+			mu.Lock()
+			trace = append(trace, msg["type"].(string))
+			mu.Unlock()
+			switch msg["type"] {
+			case "hello":
+				_ = ws.WriteJSON(map[string]interface{}{
+					"type":            "hello_ack",
+					"protocolVersion": 3,
+					"capabilities":    []string{"telemetry"},
+				})
+			case "telemetry":
+				if !rejectedSent.Load() {
+					initialSeen++
+					// Wait for both frames of the initial 2-sample batch before rejecting so
+					// no initial-batch frame remains in the TCP buffer after frame_rejected.
+					if initialSeen == 2 && rejectedSent.CompareAndSwap(false, true) {
+						mu.Lock()
+						rejectAt = time.Now()
+						mu.Unlock()
+						_ = ws.WriteJSON(map[string]interface{}{
+							"type":              "frame_rejected",
+							"reason":            "rate_limited",
+							"rejected":          1,
+							"retryAfterSeconds": 1,
+						})
+						_ = ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second))
+					}
+					continue
+				}
+				mu.Lock()
+				elapsed := time.Since(rejectAt)
+				mu.Unlock()
+				if elapsed < 800*time.Millisecond {
+					telemetryDuringBackoff.Add(1)
+				}
+				seenTelemetryAfterReject++
+				if seenTelemetryAfterReject == 2 {
+					// Confirm delivery via a Hub ping after both post-backoff samples arrive.
+					_ = ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second))
+					select {
+					case confirmedCh <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	wsURL := "ws" + server.URL[4:] + "/"
+	ws, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	cfg := config{ProcRoot: dir, DiskPath: dir, Interval: 200 * time.Millisecond}
+	notify := make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runConnection(ctx, ws, cfg, queue, notify)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	// Wait until the server has sent frame_rejected + ping.
+	deadline := time.Now().Add(3 * time.Second)
+	for !rejectedSent.Load() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !rejectedSent.Load() {
+		t.Fatal("server never saw initial telemetry to reject")
+	}
+
+	// Trigger notify during the 1s backoff window and verify samples remain on disk.
+	time.Sleep(150 * time.Millisecond)
+	select {
+	case notify <- struct{}{}:
+	default:
+	}
+	time.Sleep(200 * time.Millisecond)
+	if got := queue.len(); got != 2 {
+		t.Fatalf("frame_rejected or ping popped queued samples prematurely: len=%d want 2", got)
+	}
+	if got := telemetryDuringBackoff.Load(); got != 0 {
+		t.Fatalf("agent sent %d telemetry frames during retryAfterSeconds backoff", got)
+	}
+
+	// After retryAfterSeconds expires, the queued samples resend and drain cleanly.
+	select {
+	case <-confirmedCh:
+	case <-time.After(4 * time.Second):
+		mu.Lock()
+		tr := append([]string(nil), trace...)
+		mu.Unlock()
+		t.Fatalf("timed out waiting for post-backoff telemetry redelivery (queue.len=%d trace=%v)", queue.len(), tr)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for queue.len() > 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if queue.len() != 0 {
+		t.Fatalf("expected queue to drain after confirmed post-backoff delivery, remaining=%d", queue.len())
 	}
 }

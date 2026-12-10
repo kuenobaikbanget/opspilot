@@ -508,3 +508,121 @@ func TestTelemetrySamplerSkipsUnreadableProc(t *testing.T) {
 		t.Fatalf("unreadable probes must not queue a sample, got %d", got)
 	}
 }
+
+func TestFlushQueuePacesAndCapsUnderHubQuota(t *testing.T) {
+	recorder := newWSRecorder(t)
+	path := filepath.Join(t.TempDir(), "queue.jsonl")
+	queue, err := openQueue(path, 200, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	queue.pacer.now = func() time.Time { return now }
+
+	const total = 45
+	for i := range total {
+		if err := queue.push(sampleAt(now.Add(-time.Duration(total-i)*time.Second), float64(i+1))); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	gen := queue.beginConnection()
+	conn := &safeConn{ws: dial(t, recorder.server)}
+
+	// First flush caps at telemetryMaxFlushBatch (10) rather than dumping all 45 in a tight loop.
+	if !flushQueue(conn, queue) {
+		t.Fatal("first flush failed")
+	}
+	firstBatch := 0
+	for range telemetryMaxFlushBatch {
+		expectSample(t, recorder, float64(firstBatch+1), "first paced batch")
+		firstBatch++
+	}
+	select {
+	case extra := <-recorder.received:
+		t.Fatalf("first flush exceeded batch cap: got unexpected cpu=%v", extra.CPUPercent)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if err := queue.confirmInflight(gen); err != nil {
+		t.Fatal(err)
+	}
+	if queue.len() != total-telemetryMaxFlushBatch {
+		t.Fatalf("expected %d remaining after first batch, got %d", total-telemetryMaxFlushBatch, queue.len())
+	}
+
+	// Further flushes within the same 60s window stop at telemetryMaxFramesWin (30),
+	// safely below Hub TELEMETRY_MAX_FRAMES_PER_WINDOW (40), leaving the rest queued.
+	for range 5 {
+		if !flushQueue(conn, queue) {
+			t.Fatal("subsequent flush failed")
+		}
+		if err := queue.confirmInflight(gen); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := telemetryMaxFlushBatch; i < telemetryMaxFramesWin; i++ {
+		expectSample(t, recorder, float64(i+1), "window-capped flush")
+	}
+	select {
+	case extra := <-recorder.received:
+		t.Fatalf("window cap exceeded: got unexpected cpu=%v", extra.CPUPercent)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if got := queue.len(); got != total-telemetryMaxFramesWin {
+		t.Fatalf("expected %d samples retained in queue under window cap, got %d", total-telemetryMaxFramesWin, got)
+	}
+
+	// Once the 60s window slides past, the remaining 15 samples drain in FIFO order.
+	now = now.Add(61 * time.Second)
+	for queue.len() > 0 {
+		if !flushQueue(conn, queue) {
+			t.Fatal("post-window flush failed")
+		}
+		if err := queue.confirmInflight(gen); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := telemetryMaxFramesWin; i < total; i++ {
+		expectSample(t, recorder, float64(i+1), "post-window flush")
+	}
+}
+
+func TestFlushQueueRespectsConfigHashWorkQuota(t *testing.T) {
+	recorder := newWSRecorder(t)
+	queue := openMemoryQueue(100, time.Hour)
+	now := time.Now().UTC().Truncate(time.Second)
+	queue.pacer.now = func() time.Time { return now }
+
+	// 20 hashes per sample -> telemetryMaxHashesWin (160) admits 8 frames per 60s window.
+	hashes := map[string]string{}
+	for i := range 20 {
+		hashes[filepath.Join("/etc/conf", string(rune('a'+i))+".conf")] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	}
+	for i := range 12 {
+		s := sampleAt(now.Add(-time.Duration(12-i)*time.Second), float64(i+1))
+		s.ConfigHashes = hashes
+		if err := queue.push(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	gen := queue.beginConnection()
+	conn := &safeConn{ws: dial(t, recorder.server)}
+	if !flushQueue(conn, queue) {
+		t.Fatal("hash-paced flush failed")
+	}
+	if err := queue.confirmInflight(gen); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 8 {
+		expectSample(t, recorder, float64(i+1), "hash quota batch")
+	}
+	select {
+	case extra := <-recorder.received:
+		t.Fatalf("config hash work quota exceeded: got unexpected cpu=%v", extra.CPUPercent)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if queue.len() != 4 {
+		t.Fatalf("expected 4 samples retained under hash work quota, got %d", queue.len())
+	}
+}

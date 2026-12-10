@@ -137,7 +137,6 @@ export async function msgIdAlreadySeen(
 type AgentQuotaState = {
   frameTimes: number[];
   hashTimes: number[];
-  rejected: number;
 };
 
 export type TelemetryQuotaVerdict =
@@ -146,12 +145,16 @@ export type TelemetryQuotaVerdict =
 
 /**
  * Bounded per-agent telemetry resource accounting: a sliding window of frame
- * timestamps (rate/burst budget) and config-hash entries (DB write work budget), plus
- * a consecutive-rejection counter that escalates to a socket close (4007) when an
- * agent keeps flooding. The per-agent map is hard-capped and pruned.
+ * timestamps (rate/burst budget) and config-hash entries (DB write work budget)
+ * keyed by `agentId`, plus a per-session consecutive-rejection counter that
+ * escalates to a socket close (4007) when a session keeps flooding. Tracking
+ * rejections per session ensures a `4007` reconnect gets fresh flood tolerance
+ * (and `frame_rejected` + `retryAfterSeconds`) instead of immediately closing
+ * again while the per-agent rate window remains enforced.
  */
 export class TelemetryQuota {
   private readonly agents = new Map<string, AgentQuotaState>();
+  private readonly sessionRejected = new Map<string, number>();
   private readonly windowMs: number;
   private readonly maxFrames: number;
   private readonly maxHashes: number;
@@ -176,43 +179,53 @@ export class TelemetryQuota {
   }
 
   /**
-   * Accounts one telemetry frame carrying `configHashCount` hash entries. Allowed
-   * frames consume budget; rejected frames increment the rejection counter and
-   * report `shouldClose` once the flood tolerance is spent.
+   * Accounts one telemetry frame carrying `configHashCount` hash entries for `agentId`
+   * on transport `sessionId` (defaults to `agentId`). Allowed frames consume per-agent
+   * budget and reset the session's rejection streak; rejected frames increment the
+   * session counter and report `shouldClose` once the flood tolerance is spent.
    */
-  check(agentId: string, configHashCount: number): TelemetryQuotaVerdict {
+  check(agentId: string, configHashCount: number, sessionId: string = agentId): TelemetryQuotaVerdict {
     const now = this.now();
     const windowStart = now - this.windowMs;
     let state = this.agents.get(agentId);
     if (!state) {
       if (this.agents.size >= this.maxAgents) this.pruneAgents(now);
-      state = { frameTimes: [], hashTimes: [], rejected: 0 };
+      state = { frameTimes: [], hashTimes: [] };
       this.agents.set(agentId, state);
     }
     state.frameTimes = state.frameTimes.filter((t) => t > windowStart);
     state.hashTimes = state.hashTimes.filter((t) => t > windowStart);
 
     if (state.frameTimes.length >= this.maxFrames) {
-      return this.reject(state, "rate_limited", state.frameTimes[0] + this.windowMs - now);
+      return this.reject(sessionId, "rate_limited", state.frameTimes[0] + this.windowMs - now);
     }
     if (state.hashTimes.length + configHashCount > this.maxHashes) {
-      return this.reject(state, "work_quota", state.hashTimes[0] ? state.hashTimes[0] + this.windowMs - now : this.windowMs);
+      return this.reject(sessionId, "work_quota", state.hashTimes[0] ? state.hashTimes[0] + this.windowMs - now : this.windowMs);
     }
     state.frameTimes.push(now);
     for (let i = 0; i < configHashCount; i++) state.hashTimes.push(now);
-    state.rejected = 0;
+    this.sessionRejected.delete(sessionId);
     return { allowed: true, rejected: 0 };
   }
 
-  private reject(state: AgentQuotaState, reason: "rate_limited" | "work_quota", waitMs: number): TelemetryQuotaVerdict {
-    state.rejected += 1;
+  private reject(sessionId: string, reason: "rate_limited" | "work_quota", waitMs: number): TelemetryQuotaVerdict {
+    if (!this.sessionRejected.has(sessionId) && this.sessionRejected.size >= 100_000) {
+      this.pruneSessions();
+    }
+    const rejected = (this.sessionRejected.get(sessionId) ?? 0) + 1;
+    this.sessionRejected.set(sessionId, rejected);
     return {
       allowed: false,
       reason,
       retryAfterSeconds: Math.max(1, Math.ceil(waitMs / 1000)),
-      rejected: state.rejected,
-      shouldClose: state.rejected >= this.maxRejected,
+      rejected,
+      shouldClose: rejected >= this.maxRejected,
     };
+  }
+
+  /** Drops per-session rejection state when a WebSocket transport session closes. */
+  closeSession(sessionId: string): void {
+    this.sessionRejected.delete(sessionId);
   }
 
   /** Number of tracked agents (test/observability hook). */
@@ -220,9 +233,9 @@ export class TelemetryQuota {
     return this.agents.size;
   }
 
-  /** Consecutive rejections for one agent (test/observability hook). */
-  rejectedCount(agentId: string): number {
-    return this.agents.get(agentId)?.rejected ?? 0;
+  /** Consecutive rejections for one session (or agent when no sessionId was passed). */
+  rejectedCount(sessionId: string): number {
+    return this.sessionRejected.get(sessionId) ?? 0;
   }
 
   /** Hard cap: evicts agents with no in-window activity, oldest first. */
@@ -231,7 +244,7 @@ export class TelemetryQuota {
     for (const [id, state] of this.agents) {
       state.frameTimes = state.frameTimes.filter((t) => t > windowStart);
       state.hashTimes = state.hashTimes.filter((t) => t > windowStart);
-      if (state.frameTimes.length === 0 && state.hashTimes.length === 0 && state.rejected === 0) {
+      if (state.frameTimes.length === 0 && state.hashTimes.length === 0) {
         this.agents.delete(id);
       }
     }
@@ -239,6 +252,16 @@ export class TelemetryQuota {
       const oldest = this.agents.keys().next();
       if (oldest.done) break;
       this.agents.delete(oldest.value);
+    }
+  }
+
+  /** Hard cap: drops oldest session rejection counters when the map hits its bound. */
+  private pruneSessions(): void {
+    const max = 100_000;
+    while (this.sessionRejected.size >= max) {
+      const oldest = this.sessionRejected.keys().next();
+      if (oldest.done) break;
+      this.sessionRejected.delete(oldest.value);
     }
   }
 }

@@ -49,6 +49,25 @@ export type AgentFrameEnvelope = {
   payload: Record<string, unknown>;
 };
 
+/** Minimum wire protocol version that requires envelope replay fields (`seq` and `msgId`). */
+export const PROTOCOL_REPLAY_MIN_VERSION = 3;
+
+/** True when a session speaking `protocolVersion` must include `seq` and `msgId` on every frame. */
+export function requiresReplayEnvelope(protocolVersion: number | null | undefined): boolean {
+  return (
+    typeof protocolVersion === "number" &&
+    Number.isSafeInteger(protocolVersion) &&
+    protocolVersion >= PROTOCOL_REPLAY_MIN_VERSION
+  );
+}
+
+/** True when the envelope carries both a valid `seq` and `msgId`. */
+export function hasReplayEnvelope(
+  envelope: AgentFrameEnvelope,
+): envelope is AgentFrameEnvelope & { seq: number; msgId: string } {
+  return envelope.seq !== null && envelope.msgId !== null;
+}
+
 /**
  * Validates and strips the envelope-level replay fields from a raw agent frame.
  * Returns null when `type` is missing/not a string, `seq` is present but not a

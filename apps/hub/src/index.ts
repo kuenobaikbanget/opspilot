@@ -3,7 +3,7 @@ import { isDevLoopbackInstallEnabled, loadHttpsAgentInstaller, readAgentInstallC
 import {
   agentAdminRoutes,
   agentTransportTtlMs,
-  authenticateAgent,
+  authenticateAgentSession,
   enrollAgent,
   socketClosed,
   socketHeartbeat,
@@ -222,11 +222,21 @@ const server = Bun.serve<SocketData>({
         if (origin) {
           return invalid("Browser WebSocket not allowed", 403);
         }
-        const agentId = await authenticateAgent(req);
-        if (!agentId) {
+        const auth = await authenticateAgentSession(req);
+        if (!auth) {
           return invalid("Invalid agent identity", 401);
         }
-        if (server.upgrade(req, { data: { agentId, sessionId: crypto.randomUUID(), connectedAtMs: Date.now(), expiresAtMs: Date.now() + agentTransportTtlMs() } })) {
+        if (
+          server.upgrade(req, {
+            data: {
+              agentId: auth.agentId,
+              sessionId: crypto.randomUUID(),
+              connectedAtMs: Date.now(),
+              expiresAtMs: Date.now() + agentTransportTtlMs(),
+              protocolVersion: auth.protocolVersion ?? undefined,
+            },
+          })
+        ) {
           return;
         }
         return invalid("Upgrade failed", 400);

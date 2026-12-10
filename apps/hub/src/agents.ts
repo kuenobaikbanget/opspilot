@@ -18,6 +18,7 @@ import {
   WS_CLOSE_SUPERSEDED,
   WS_CLOSE_TELEMETRY_FLOOD,
   frameRejected,
+  hasReplayEnvelope,
   negotiateCapabilities,
   parseAgentHello,
   parseAgentTimestamp,
@@ -27,6 +28,7 @@ import {
   parseSystemdReport,
   parseTelemetry,
   parseWorkloadInventory,
+  requiresReplayEnvelope,
   type AgentCapability,
   type AgentTelemetry,
   type DiagnosticResult,
@@ -56,6 +58,8 @@ export type SocketData = {
   connectedAtMs: number;
   /** Transport session absolute expiry (epoch ms) = connectedAtMs + max TTL. */
   expiresAtMs: number;
+  /** Wire protocol version for this session (from agent record / hello; undefined for legacy). */
+  protocolVersion?: number;
 };
 
 /** Re-exported so the HTTP upgrade path can size new transport sessions. */
@@ -239,7 +243,9 @@ export async function enrollAgent(
  * Revoked agents (`revoked_at IS NOT NULL`) are always rejected; the stored
  * SHA-256 hash is compared in constant time after the row lookup.
  */
-export async function authenticateAgent(req: Request): Promise<string | null> {
+export async function authenticateAgentSession(
+  req: Request,
+): Promise<{ agentId: string; protocolVersion: number | null } | null> {
   const id = req.headers.get("x-opspilot-agent-id") || "";
   const bearer = req.headers.get("authorization") || "";
   if (
@@ -250,8 +256,8 @@ export async function authenticateAgent(req: Request): Promise<string | null> {
   }
 
   const rows =
-    await db<{ id: string; token_hash: string; revoked_at: Date | null }[]>`
-      SELECT id,token_hash,revoked_at FROM agents WHERE id=${id}`;
+    await db<{ id: string; token_hash: string; revoked_at: Date | null; protocol_version: number | null }[]>`
+      SELECT id,token_hash,revoked_at,protocol_version FROM agents WHERE id=${id}`;
   const row = rows[0];
   if (!row || row.revoked_at !== null) {
     return null;
@@ -261,7 +267,12 @@ export async function authenticateAgent(req: Request): Promise<string | null> {
   if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
     return null;
   }
-  return row.id;
+  return { agentId: row.id, protocolVersion: row.protocol_version };
+}
+
+export async function authenticateAgent(req: Request): Promise<string | null> {
+  const session = await authenticateAgentSession(req);
+  return session?.agentId ?? null;
 }
 
 /** Immediately closes and unregisters the active WebSocket for an agent, if any. */
@@ -351,6 +362,7 @@ export function socketClosed(ws: ServerWebSocket<SocketData>) {
     if (connections.size === 0) stopHeartbeat();
   }
   replayGuard.close(ws.data.sessionId);
+  telemetryQuota.closeSession(ws.data.sessionId);
   void db`UPDATE agent_transport_sessions SET closed_at=NOW() WHERE session_id=${ws.data.sessionId} AND closed_at IS NULL`
     .execute()
     .catch(console.error);
@@ -411,6 +423,20 @@ export async function socketMessage(
     return;
   }
 
+  // Protocol v3+ sessions (including hello itself) must carry both seq and msgId;
+  // legacy v1/v2 sessions omit them and remain accepted.
+  const helloVersion =
+    frame.type === "hello" &&
+    "protocolVersion" in frame &&
+    typeof frame.protocolVersion === "number" &&
+    Number.isSafeInteger(frame.protocolVersion)
+      ? frame.protocolVersion
+      : undefined;
+  const effectiveProtocolVersion = Math.max(ws.data.protocolVersion ?? 0, helloVersion ?? 0);
+  if (requiresReplayEnvelope(effectiveProtocolVersion) && !hasReplayEnvelope(envelope)) {
+    return rejectReplayFrame(ws, "replay");
+  }
+
   // Replay protection: monotonic per-session seq plus cross-replica msgId dedupe.
   if (envelope.seq !== null && !replayGuard.checkSeq(ws.data.sessionId, envelope.seq)) {
     return rejectReplayFrame(ws, "replay");
@@ -422,6 +448,7 @@ export async function socketMessage(
   if (frame.type === "hello") {
     const hello = parseAgentHello(frame);
     if (!hello || connections.get(agentId) !== ws) return;
+    ws.data.protocolVersion = Math.max(ws.data.protocolVersion ?? 0, hello.protocolVersion);
     const negotiated = negotiateCapabilities(hello.capabilities);
     await db`UPDATE agents SET version=${hello.agentVersion},protocol_version=${hello.protocolVersion},capabilities=${capsLiteral(negotiated)}::text[],last_seen_at=NOW() WHERE id=${agentId}`;
     const ack: HelloAck = { type: "hello_ack", protocolVersion: PROTOCOL_VERSION, capabilities: negotiated };
@@ -483,7 +510,7 @@ export async function socketMessage(
     // Per-agent resource accounting: a noisy agent gets bounded rejection frames and,
     // past the flood tolerance, a 4007 close — instead of exhausting Hub CPU/memory or
     // PostgreSQL write throughput.
-    const quota = telemetryQuota.check(agentId, Object.keys(m.configHashes).length);
+    const quota = telemetryQuota.check(agentId, Object.keys(m.configHashes).length, ws.data.sessionId);
     if (!quota.allowed) {
       if (quota.shouldClose) {
         closeAndUnregisterSocket(ws, WS_CLOSE_TELEMETRY_FLOOD, "Telemetry quota exceeded", true);

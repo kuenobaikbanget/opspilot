@@ -154,29 +154,39 @@ export class PostgresRateLimitStore implements RateLimitStore {
     const windowStart = Math.floor(now / windowMs) * windowMs;
     const windowEnd = windowStart + windowMs;
     const bucketKey = key.slice(0, RATE_LIMIT_KEY_MAX);
-    const rows = await this.db<{ cur: number; prev: number }[]>`
-      WITH cur AS (
-        INSERT INTO rate_limit_windows (bucket_key, window_start, hits)
-        VALUES (${bucketKey}, ${new Date(windowStart).toISOString()}, 1)
-        ON CONFLICT (bucket_key, window_start) DO UPDATE SET hits = rate_limit_windows.hits + 1
-        RETURNING hits
-      ), prev AS (
-        SELECT hits FROM rate_limit_windows
-        WHERE bucket_key = ${bucketKey} AND window_start = ${new Date(windowStart - windowMs).toISOString()}
-      )
-      SELECT (SELECT hits FROM cur) AS cur, COALESCE((SELECT hits FROM prev), 0) AS prev`;
-    const cur = Number(rows[0]?.cur ?? 1);
-    const prev = Number(rows[0]?.prev ?? 0);
     // Fraction of the previous window still inside the sliding window.
     const overlap = Math.min(1, Math.max(0, (windowEnd - now) / windowMs));
-    const effective = cur + prev * overlap;
-    // Same semantics as the in-memory limiter: exactly `max` hits in the window are
-    // allowed, the next one is rejected.
-    if (effective > bucket.max) {
+    const curStartIso = new Date(windowStart).toISOString();
+    const prevStartIso = new Date(windowStart - windowMs).toISOString();
+    // Conditional atomic upsert: increment `hits` only when the resulting sliding-window
+    // estimate remains within `bucket.max`, so rejected 429 requests never inflate `hits`
+    // into the next window and concurrent callers serialize on the window row lock.
+    const rows = await this.db<{ cur: number | null; prev: number }[]>`
+      WITH prev AS (
+        SELECT COALESCE((
+          SELECT hits FROM rate_limit_windows
+          WHERE bucket_key = ${bucketKey} AND window_start = ${prevStartIso}
+        ), 0) AS hits
+      ), upserted AS (
+        INSERT INTO rate_limit_windows (bucket_key, window_start, hits)
+        SELECT ${bucketKey}, ${curStartIso}, 1
+        FROM prev
+        WHERE 1 + prev.hits * ${overlap}::double precision <= ${bucket.max}::double precision
+        ON CONFLICT (bucket_key, window_start) DO UPDATE
+          SET hits = rate_limit_windows.hits + 1
+          WHERE (rate_limit_windows.hits + 1) + (SELECT hits FROM prev) * ${overlap}::double precision <= ${bucket.max}::double precision
+        RETURNING hits
+      )
+      SELECT (SELECT hits FROM upserted) AS cur, (SELECT hits FROM prev) AS prev`;
+    const curRaw = rows[0]?.cur;
+    const cur = curRaw === null || curRaw === undefined ? null : Number(curRaw);
+    const prev = Number(rows[0]?.prev ?? 0);
+    if (cur === null) {
       // Capacity frees when the current fixed window rolls over (bounded by windowMs).
       const retryAfterSeconds = Math.max(1, Math.ceil((windowEnd - now) / 1000));
       return { allowed: false, retryAfterSeconds, remaining: 0 };
     }
+    const effective = cur + prev * overlap;
     return {
       allowed: true,
       retryAfterSeconds: 0,

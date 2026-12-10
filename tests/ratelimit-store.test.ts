@@ -84,11 +84,11 @@ integration("PostgresRateLimitStore: two hub replicas share one quota and reject
     expect(fourth.retryAfterSeconds).toBeLessThanOrEqual(60);
     // A different client key is independent.
     expect((await hubA.hit("login:198.51.100.7", bucket)).allowed).toBe(true);
-    // The window rows are visible to both replicas.
+    // The window rows are visible to both replicas, and the rejected 4th hit did NOT increment hits.
     const rows = await db<{ bucket_key: string; hits: number }[]>`
       SELECT bucket_key, hits FROM rate_limit_windows WHERE bucket_key=${key} ORDER BY window_start`;
     expect(rows.length).toBe(1);
-    expect(rows[0].hits).toBe(4);
+    expect(rows[0].hits).toBe(3);
   });
 });
 
@@ -102,8 +102,8 @@ integration("PostgresRateLimitStore: window rolls over and the key recovers; pru
     const key = "admin-write:192.0.2.10";
     for (let i = 0; i < 3; i++) expect((await store.hit(key, bucket)).allowed).toBe(true);
     expect((await store.hit(key, bucket)).allowed).toBe(false);
-    // Move into the next window, 45s in: the previous window (4 hits) still weighs
-    // 0.25, so effective = 1 + 1 = 2 <= 3 and the key has recovered.
+    // Move into the next window, 45s in: the previous window (3 hits) still weighs
+    // 0.25, so effective = 1 + 0.75 = 1.75 <= 3 and the key has recovered.
     now = windowStart + 60_000 + 45_000;
     const after = await store.hit(key, bucket);
     expect(after.allowed).toBe(true);
@@ -133,5 +133,60 @@ integration("PostgresRateLimitStore: sliding estimate weighs the previous window
     // more hit (cur=1 -> 2.5) is allowed but a third (3.5) crosses max=3.
     expect((await store.hit(key, bucket)).allowed).toBe(true);
     expect((await store.hit(key, bucket)).allowed).toBe(false);
+  });
+});
+
+integration("PostgresRateLimitStore: rejected 429 flood does not increment hits or block past Retry-After", async () => {
+  await withProviderTestDb(async (db, url) => {
+    await migrate(url);
+    const windowStart = Math.floor(Date.now() / 60_000) * 60_000;
+    let now = windowStart + 10_000;
+    const store = new PostgresRateLimitStore(db, () => now);
+    const key = "login:198.51.100.42";
+
+    for (let i = 0; i < 3; i++) {
+      expect((await store.hit(key, bucket)).allowed).toBe(true);
+    }
+    // Flood 50 rejected requests: none may increment hits.
+    for (let i = 0; i < 50; i++) {
+      const res = await store.hit(key, bucket);
+      expect(res.allowed).toBe(false);
+      expect(res.remaining).toBe(0);
+      expect(res.retryAfterSeconds).toBe(50);
+    }
+    const rows = await db<{ hits: number }[]>`
+      SELECT hits FROM rate_limit_windows WHERE bucket_key=${key}`;
+    expect(rows.length).toBe(1);
+    expect(rows[0].hits).toBe(3);
+
+    // Move into the next window, 30s in: prev=3 weighs 0.5 -> 1 + 1.5 = 2.5 <= 3 -> allowed!
+    // (Before the fix, prev would have been 53 and blocked legitimate traffic for almost the entire next window.)
+    now = windowStart + 60_000 + 30_000;
+    const recovered = await store.hit(key, bucket);
+    expect(recovered.allowed).toBe(true);
+  });
+});
+
+integration("PostgresRateLimitStore: concurrent hits enforce bucket max and never increment on 429", async () => {
+  await withProviderTestDb(async (db, url) => {
+    await migrate(url);
+    const windowStart = Math.floor(Date.now() / 60_000) * 60_000;
+    const now = windowStart + 5_000;
+    const storeA = new PostgresRateLimitStore(db, () => now);
+    const storeB = new PostgresRateLimitStore(db, () => now);
+    const key = "enroll:203.0.113.88";
+
+    const results = await Promise.all(
+      Array.from({ length: 20 }, (_, i) => (i % 2 === 0 ? storeA : storeB).hit(key, bucket)),
+    );
+    const allowed = results.filter((r) => r.allowed).length;
+    const rejected = results.filter((r) => !r.allowed).length;
+    expect(allowed).toBe(3);
+    expect(rejected).toBe(17);
+
+    const rows = await db<{ hits: number }[]>`
+      SELECT hits FROM rate_limit_windows WHERE bucket_key=${key}`;
+    expect(rows.length).toBe(1);
+    expect(rows[0].hits).toBe(3);
   });
 });
