@@ -28,8 +28,27 @@ import { systemdRoutes } from "./systemd";
 import { workloadRoutes } from "./workloads";
 
 const port = Number(process.env.PORT || 3001);
-if (process.env.NODE_ENV === "production" && !process.env.ADMIN_PASSWORD_HASH) {
+const isProduction = process.env.NODE_ENV === "production";
+if (isProduction && !process.env.ADMIN_PASSWORD_HASH) {
   throw new Error("ADMIN_PASSWORD_HASH required in production");
+}
+if (isProduction && process.env.ADMIN_PASSWORD) {
+  console.warn("WARNING: ADMIN_PASSWORD is set but ignored in production; remove it and keep only ADMIN_PASSWORD_HASH");
+}
+if (isProduction && process.env.ADMIN_PASSWORD_HASH && !/^\$argon2(id|i|d)\$/.test(process.env.ADMIN_PASSWORD_HASH)) {
+  throw new Error('ADMIN_PASSWORD_HASH must be an Argon2 hash ($argon2id$/$argon2i$/$argon2d$); generate one with `bun run password:hash -- "..."`');
+}
+if (isProduction && process.env.SESSION_SECRET === "replace-with-at-least-32-random-characters-please") {
+  throw new Error("SESSION_SECRET is still the .env.example placeholder; set a real >=32-char random secret (e.g. `openssl rand -hex 32`) in production");
+}
+if (isProduction && process.env.COOKIE_SECURE !== "true") {
+  console.warn("WARNING: COOKIE_SECURE is not 'true' in production; set COOKIE_SECURE=true behind the HTTPS reverse proxy (compose.tls.yaml sets it)");
+}
+if (isProduction) {
+  const allowedOrigin = (process.env.ALLOWED_ORIGIN ?? "").trim();
+  if (!allowedOrigin || /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\/?$/i.test(allowedOrigin)) {
+    console.warn("WARNING: ALLOWED_ORIGIN is unset or a loopback origin in production; set it to the exact public dashboard origin (the loopback default only matches local `next dev` on port 3100)");
+  }
 }
 if (isAuthDisabled()) {
   console.warn("WARNING: Admin login is disabled (DISABLE_AUTH=true, non-production only)");
@@ -73,7 +92,9 @@ async function router(req: Request, remote?: RemoteInfo): Promise<Response> {
 
   if (STATE_CHANGING.has(method)) {
     const origin = req.headers.get("origin");
-    if (origin && origin !== (process.env.ALLOWED_ORIGIN || "http://localhost:3000")) {
+    // Default matches local development (`next dev -p 3100` in apps/web); production must
+    // set ALLOWED_ORIGIN to the exact public dashboard origin.
+    if (origin && origin !== (process.env.ALLOWED_ORIGIN || "http://localhost:3100")) {
       return apiError("Forbidden origin", "forbidden_origin", 403);
     }
   }

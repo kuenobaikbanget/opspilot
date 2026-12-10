@@ -64,7 +64,9 @@ export const apiError = (error: string, code: string, status = 400) =>
 
 export function aiOrigin(
   req: Request,
-  allowedOrigin = process.env.ALLOWED_ORIGIN || "http://localhost:3000",
+  // Default matches local development (`next dev -p 3100` in apps/web); production must
+  // set ALLOWED_ORIGIN to the exact public dashboard origin.
+  allowedOrigin = process.env.ALLOWED_ORIGIN || "http://localhost:3100",
 ): Response | null {
   return req.headers.get("origin") === allowedOrigin
     ? null

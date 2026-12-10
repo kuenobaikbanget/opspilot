@@ -7,7 +7,7 @@
 3. Generate Argon2id admin hash with `bun run password:hash -- "..."`; set `ADMIN_PASSWORD_HASH` and clear `ADMIN_PASSWORD`.
 4. Set `SESSION_SECRET` >=32 random bytes/characters (`openssl rand -hex 32`).
 5. `bun install` → `docker compose up -d db` → `bun run db:init` → `bun run dev`.
-6. Visit `http://localhost:3000`, generate token, start agent.
+6. Visit `http://localhost:3100` (local `bun run dev` runs `next dev -p 3100`; the Compose template below instead serves the production `next start -p 3000` build on `http://localhost:3000`), generate token, start agent.
 
 Use `bun run dev` from **repository root** so root `.env` is loaded as intended; if launching workspaces separately, ensure environment variables are exported or pass `--env-file` explicitly.
 
@@ -184,19 +184,34 @@ Worker retention is policy-bounded: raw `metric_samples` are kept `METRIC_RAW_RE
   bun run tools/validate-backup-restore.ts compare "$SOURCE_URL" "$TARGET_URL"
   ```
   `restore-db.sh` always verifies the `.sha256` sidecar and `pg_restore --list` integrity **before** touching the target; a tampered or corrupt archive is rejected. Run a restore drill on a disposable database at least quarterly and after any schema change.
-- Protect backup encryption and verify restore in a disposable environment.
+- **At-rest encryption (recommended for production):** set `BACKUP_ENCRYPTION_KEY` (64 hex chars, base64 of 32 bytes, or an >=8-char passphrase) or `BACKUP_ENCRYPTION_KEY_FILE` (a file holding one, e.g. `openssl rand -base64 32 > backup.key`; exactly one of the two may be set). `backup-db.sh` then writes `opspilot-<ts>.dump.enc` (authenticated AES-256-GCM via `tools/backup-crypto.ts`, Bun runtime required — set `BUN_BIN` if `bun` is not on `PATH`): the plaintext dump is staged in a mode-0600 temp file and removed, the `.enc` file is mode 0600, and the `.sha256` sidecar covers the ciphertext. `BACKUP_ENCRYPT=1` forces encryption and fails closed when no valid key is set; a set-but-empty key variable also fails closed. Restore:
+  ```bash
+  BACKUP_ENCRYPTION_KEY_FILE=./backup.key tools/restore-db.sh ./backups/opspilot-<ts>.dump.enc \
+    --target-url postgres://.../restore_drill [--require-encrypted]
+  ```
+  `restore-db.sh` verifies the sidecar over the `.enc` bytes, decrypts into a mode-0600 temp file that is removed on exit, runs `pg_restore --list` on the decrypted archive, and fails closed on a missing/empty key, wrong key or tampered ciphertext before the target is touched. `--require-encrypted` refuses plain `.dump` archives; plain `.dump` archives remain restorable without a key for backward compatibility.
+- **Key management:** back the backup key up separately from the encrypted archives and the database — without it the archives are unrecoverable, and a leaked key plus a leaked archive defeats the encryption. Store the key with restrictive file modes (0600), never in git, logs, URLs or screenshots.
+- Protect backup storage and verify restore in a disposable environment.
 - Back up `agent` identity securely and document rotation; secret reuse after cloning hosts is dangerous.
 - Back up `AI_PROVIDER_ENCRYPTION_KEY` separately; a DB backup without its original master cannot decrypt provider credentials.
 - Config drift snapshot table only holds hashes, **not configuration backup**.
 
+## Operator monitoring (TLS certificates and PostgreSQL disk)
+
+OpsPilot monitors its *managed hosts* (agent telemetry thresholds, disk usage diagnostics, endpoint checks), but it does **not** watch its own deployment infrastructure. Operators must monitor, with alerts well before impact:
+
+- **TLS certificate expiry** for the reverse-proxy certificate (`infra/proxy/certs/fullchain.pem` / whatever your CA issues for `$OPSPILOT_DOMAIN`). An expired certificate takes the dashboard, Hub API, WSS agent connections and curl onboarding down at once. Check expiry out-of-band — e.g. a cron/systemd timer running `openssl x509 -enddate -noout -in fullchain.pem` (or `certbot certificates`), or your monitoring stack's TLS-check probe against `https://$OPSPILOT_DOMAIN` — and alert at least 14 days (warning) and 7 days (critical) before `notAfter`. Automate renewal (e.g. certbot renew hooks) and verify the proxy reloads the new cert; after every renewal, confirm `curl -fsS https://$OPSPILOT_DOMAIN/healthz`-style probes and agent WSS reconnects.
+- **PostgreSQL disk usage** on the database host/volume. Retention bounds table growth but never caps disk: monitor free space on the volume holding `pg_data` (e.g. `df` on the host, or `SELECT pg_database_size(current_database())` plus volume-level checks) and alert at ~80% used (warning) and ~90% (critical). OpsPilot's own `disk` threshold incidents cover *agent hosts*; add the DB host itself to your monitoring (the agent can monitor the machine it runs on). On alert, prune/verify retention windows (`METRIC_*`, `AUDIT_RETENTION_DAYS`, `CONFIG_SNAPSHOT_RETENTION_DAYS`), take a fresh backup, and only then consider expanding the volume. Also alert on failed/slow backup jobs and on restore-drill failures.
+- **Backup freshness:** alert when no successful backup exists within your RPO (e.g. daily backups → alert after 36h), and keep the restore-drill cadence (quarterly and after schema changes) on the calendar.
+
 ## Environment variables
 
-Hub: `DATABASE_URL`, `PORT`, `ADMIN_PASSWORD_HASH`, `SESSION_SECRET`, `ALLOWED_ORIGIN`, `COOKIE_SECURE`, `ALERT_*`, `AI_PROVIDER_ENCRYPTION_KEY`, and optional onboarding settings `OPSPILOT_PUBLIC_HUB_URL`, `OPSPILOT_AGENT_VERSION`, `OPSPILOT_AGENT_REPOSITORY`, `OPSPILOT_DEV_LOOPBACK_INSTALL` described above. Worker: `DATABASE_URL`, `AI_PROVIDER_ENCRYPTION_KEY`, `INVESTIGATION_POLL_MS`, `METRIC_RAW_RETENTION_HOURS`, `METRIC_ROLLUP_RETENTION_DAYS`. Web: `HUB_INTERNAL_URL` (server-side Next rewrite, never the public agent origin or master/provider keys). Agent: `OPSPILOT_HUB_URL`, transient `OPSPILOT_ENROLL_TOKEN`, `OPSPILOT_CA_CERT_FILE` (extra PEM CA bundle for private-proxy TLS), `OPSPILOT_AGENT_STATE_PATH`, `OPSPILOT_ALLOWED_SERVICES`, `OPSPILOT_CONFIG_FILES`, `OPSPILOT_ENABLE_DOCKER`, `OPSPILOT_PROC_ROOT`, `OPSPILOT_DISK_PATH`, `OPSPILOT_INTERVAL_SECONDS`. Backup/restore tools: `DATABASE_URL`, `BACKUP_DIR`, `PG_DUMP_BIN`, `PG_RESTORE_BIN`, `PSQL_BIN` (point at a matching-version binary or a wrapper).
+Hub: `DATABASE_URL`, `PORT`, `ADMIN_PASSWORD_HASH`, `SESSION_SECRET`, `ALLOWED_ORIGIN`, `COOKIE_SECURE`, `ALERT_*`, `AI_PROVIDER_ENCRYPTION_KEY`, and optional onboarding settings `OPSPILOT_PUBLIC_HUB_URL`, `OPSPILOT_AGENT_VERSION`, `OPSPILOT_AGENT_REPOSITORY`, `OPSPILOT_DEV_LOOPBACK_INSTALL` described above. Worker: `DATABASE_URL`, `AI_PROVIDER_ENCRYPTION_KEY`, `INVESTIGATION_POLL_MS`, `METRIC_RAW_RETENTION_HOURS`, `METRIC_ROLLUP_RETENTION_DAYS`. Web: `HUB_INTERNAL_URL` (server-side Next rewrite, never the public agent origin or master/provider keys). Agent: `OPSPILOT_HUB_URL`, transient `OPSPILOT_ENROLL_TOKEN`, `OPSPILOT_CA_CERT_FILE` (extra PEM CA bundle for private-proxy TLS), `OPSPILOT_AGENT_STATE_PATH`, `OPSPILOT_ALLOWED_SERVICES`, `OPSPILOT_CONFIG_FILES`, `OPSPILOT_ENABLE_DOCKER`, `OPSPILOT_PROC_ROOT`, `OPSPILOT_DISK_PATH`, `OPSPILOT_INTERVAL_SECONDS`. Backup/restore tools: `DATABASE_URL`, `BACKUP_DIR`, `PG_DUMP_BIN`, `PG_RESTORE_BIN`, `PSQL_BIN` (point at a matching-version binary or a wrapper), plus optional at-rest encryption `BACKUP_ENCRYPTION_KEY` / `BACKUP_ENCRYPTION_KEY_FILE` / `BACKUP_ENCRYPT` and `BUN_BIN` (see [Backup / restore](#backup--restore)). Note the port split: local `bun run dev` serves Web on **3100** (`next dev -p 3100`), while the Compose/production web image runs `next start -p 3000` on **3000** — set `ALLOWED_ORIGIN` accordingly (`.env.example` uses the dev origin `http://localhost:3100`).
 
 ## Before external deployment
 
-- Add certificate monitoring and correct proxy WSS upgrade.
+- Add certificate monitoring and correct proxy WSS upgrade — see [Operator monitoring](#operator-monitoring-tls-certificates-and-postgresql-disk) for TLS certificate expiry alerting requirements.
 - Restrict admin dashboard to VPN/Tailscale or trusted reverse proxy until auth hardening.
 - Pin container image digests, lock dependencies, scan images.
-- Add disk usage alerts for PostgreSQL; enable data retention and backup validation.
+- Add disk usage alerts for PostgreSQL — see [Operator monitoring](#operator-monitoring-tls-certificates-and-postgresql-disk); enable data retention and backup validation (encrypt backups at rest and rehearse restores).
 - Do not place production secrets in logs sent to LLM providers without policy, consent and tested redaction.

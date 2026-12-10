@@ -33,6 +33,8 @@ bun run dev
 
 Open **http://localhost:3100**. Hub health: **http://localhost:3001/healthz**.
 
+Port note: local `bun run dev` serves the dashboard with `next dev -p 3100` (`apps/web/package.json`), while the production image runs `next start -p 3000`. The Compose template below therefore publishes **3000**, and remote deployments use the public HTTPS origin instead.
+
 Dependency locks (`bun.lock` and `agent/go.sum`) are committed. **CI — Tests & builds** runs Bun tests, workspace typechecks, the Next.js production build and Linux Go tests for branches and pull requests. Version tags run the same checks before release publication.
 
 ### Visual system
@@ -81,7 +83,7 @@ Set `ADMIN_PASSWORD_HASH`, a long `SESSION_SECRET` and `AI_PROVIDER_ENCRYPTION_K
 
 ```bash
 docker compose --profile full up --build -d
-# dashboard on http://localhost:3000; Hub API on localhost:3001
+# dashboard on http://localhost:3000 (production `next start -p 3000`); Hub API on localhost:3001
 ```
 
 For the optional containerized agent, obtain a token through the authenticated manual API first, then:
