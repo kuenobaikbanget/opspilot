@@ -79,7 +79,7 @@ If `OPSPILOT_CONFIG_FILES` includes a readable, regular file, the agent sends it
 
 ## Run all backend services in Compose (experimental template)
 
-Set `ADMIN_PASSWORD_HASH`, a long `SESSION_SECRET` and `AI_PROVIDER_ENCRYPTION_KEY` in `.env`, then:
+Set `ADMIN_PASSWORD_HASH`, a long `SESSION_SECRET` and `AI_PROVIDER_ENCRYPTION_KEY` in `.env`, clear `ADMIN_PASSWORD`, and update `ALLOWED_ORIGIN=http://localhost:3000` for local Compose (`.env.example` defaults to `http://localhost:3100` for `bun run dev`; remote deployments must set their exact `https://...` origin instead), then:
 
 ```bash
 docker compose --profile full up --build -d

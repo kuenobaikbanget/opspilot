@@ -41,12 +41,20 @@ pg_dump_bin="${PG_DUMP_BIN:-pg_dump}"
 mkdir -p "$backup_dir"
 
 # --- Resolve the encryption request (fail closed) ---
-# Encryption is requested by BACKUP_ENCRYPT=1 or by setting either key variable (a set-but-
-# empty key variable still requests encryption and is rejected below by the key check).
+# Encryption is requested by BACKUP_ENCRYPT=1|true|yes (case-insensitive) or by setting
+# either key variable (a set-but-empty key variable still requests encryption and is rejected
+# below by the key check). Any unrecognized BACKUP_ENCRYPT value fails closed instead of
+# silently falling back to a plaintext dump.
 encrypt=0
-if [[ "${BACKUP_ENCRYPT:-}" =~ ^(1|true|yes)$ ]]; then
-  encrypt=1
-fi
+backup_encrypt_lc="$(printf '%s' "${BACKUP_ENCRYPT:-}" | tr '[:upper:]' '[:lower:]')"
+case "$backup_encrypt_lc" in
+  ""|0|false|no) ;;
+  1|true|yes) encrypt=1 ;;
+  *)
+    echo "error: invalid BACKUP_ENCRYPT value '${BACKUP_ENCRYPT}' (expected 1|true|yes or 0|false|no)" >&2
+    exit 2
+    ;;
+esac
 if [[ -n "${BACKUP_ENCRYPTION_KEY:-}" || -n "${BACKUP_ENCRYPTION_KEY_FILE:-}" ]]; then
   encrypt=1
 fi

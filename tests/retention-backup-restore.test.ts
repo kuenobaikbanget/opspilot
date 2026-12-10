@@ -614,6 +614,8 @@ test("backup-db.sh: encrypted backup writes .dump.enc + sidecar (mode 0600), nev
 test("backup-db.sh: encryption requested without a valid key fails closed and writes nothing (negative)", async () => {
   for (const extra of [
     { BACKUP_ENCRYPT: "1" },
+    { BACKUP_ENCRYPT: "TRUE" },
+    { BACKUP_ENCRYPT: "Yes" },
     { BACKUP_ENCRYPTION_KEY: "" }, // set-but-empty still requests encryption
     { BACKUP_ENCRYPTION_KEY: "short" },
   ]) {
@@ -623,6 +625,46 @@ test("backup-db.sh: encryption requested without a valid key fails closed and wr
     expect(result.stderr.toString()).toMatch(/key/i);
     const { readdir } = await import("node:fs/promises");
     expect((await readdir(dir)).length).toBe(0); // no partial archive left behind
+  }
+});
+
+test("backup-db.sh: BACKUP_ENCRYPT validates case-insensitively and fails closed on unrecognized values", async () => {
+  const { readdir } = await import("node:fs/promises");
+
+  // Case-insensitive truthy values with a valid key produce an encrypted archive.
+  for (const value of ["TRUE", "Yes", "1"]) {
+    const dir = join(workDir, `enc-bool-true-${crypto.randomUUID()}`);
+    const result = await runEncryptedBackup(dir, {
+      BACKUP_ENCRYPT: value,
+      BACKUP_ENCRYPTION_KEY: encKeyHex,
+    });
+    expect(result.success).toBe(true);
+    const entries = await readdir(dir);
+    expect(entries.some((e) => e.endsWith(".dump.enc"))).toBe(true);
+    expect(entries.some((e) => e.endsWith(".dump") && !e.endsWith(".enc"))).toBe(false);
+  }
+
+  // Case-insensitive falsy/empty values without a key produce a plaintext archive.
+  for (const value of ["0", "false", "FALSE", "no", "NO", ""]) {
+    const dir = join(workDir, `enc-bool-false-${crypto.randomUUID()}`);
+    const result = await runEncryptedBackup(dir, { BACKUP_ENCRYPT: value });
+    expect(result.success).toBe(true);
+    const entries = await readdir(dir);
+    expect(entries.some((e) => e.endsWith(".dump"))).toBe(true);
+    expect(entries.some((e) => e.endsWith(".enc"))).toBe(false);
+  }
+
+  // Unrecognized BACKUP_ENCRYPT values fail closed (exit 2) without writing anything,
+  // even when no key is set or when a valid key is set.
+  for (const value of ["on", "enabled", "2", "tru", " "]) {
+    for (const extra of [{ BACKUP_ENCRYPT: value }, { BACKUP_ENCRYPT: value, BACKUP_ENCRYPTION_KEY: encKeyHex }]) {
+      const dir = join(workDir, `enc-bool-invalid-${crypto.randomUUID()}`);
+      const result = await runEncryptedBackup(dir, extra);
+      expect(result.success).toBe(false);
+      expect(result.exitCode).toBe(2);
+      expect(result.stderr.toString()).toContain("invalid BACKUP_ENCRYPT");
+      expect((await readdir(dir)).length).toBe(0);
+    }
   }
 });
 

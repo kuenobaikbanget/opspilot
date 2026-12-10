@@ -16,7 +16,9 @@ Use `bun run dev` from **repository root** so root `.env` is loaded as intended;
 ```bash
 cp .env.example .env
 # Fill ADMIN_PASSWORD_HASH, SESSION_SECRET and AI_PROVIDER_ENCRYPTION_KEY
-# Ensure ADMIN_PASSWORD empty and COOKIE_SECURE=false for localhost only.
+# Ensure ADMIN_PASSWORD is empty, COOKIE_SECURE=false, and set ALLOWED_ORIGIN=http://localhost:3000
+# for local Compose (.env.example defaults to http://localhost:3100 for `bun run dev`).
+# For remote deployments, set COOKIE_SECURE=true and ALLOWED_ORIGIN to your exact https://... origin.
 docker compose --profile full up --build -d
 ```
 
@@ -157,7 +159,7 @@ Publish **only** a TLS-terminating reverse proxy; Hub, Web, Worker and PostgreSQ
 ```bash
 # 1. Put your certificate + key at infra/proxy/certs/fullchain.pem and privkey.pem (key 0600, root-owned)
 # 2. Set OPSPILOT_DOMAIN in .env to a name covered by the certificate SAN
-# 3. Hub env: COOKIE_SECURE=true and OPSPILOT_PUBLIC_HUB_URL=https://$OPSPILOT_DOMAIN
+# 3. Hub env: COOKIE_SECURE=true, ALLOWED_ORIGIN=https://$OPSPILOT_DOMAIN, and OPSPILOT_PUBLIC_HUB_URL=https://$OPSPILOT_DOMAIN
 docker compose -f compose.yaml -f compose.tls.yaml --profile full up -d
 ```
 
