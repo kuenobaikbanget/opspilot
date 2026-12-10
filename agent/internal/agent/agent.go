@@ -3,6 +3,8 @@ package agent
 import (
 	"bytes"
 	"context"
+	crand "crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -54,7 +56,8 @@ type telemetry struct {
 }
 
 // protocolVersion is the agent wire protocol version reported on enrollment and hello.
-const protocolVersion = 2
+// v3 adds the envelope-level replay fields (seq/msgId) the Hub strips before validation.
+const protocolVersion = 3
 
 // agentVersion identifies the running binary; overridable at build time via -ldflags.
 var agentVersion = "0.1.0"
@@ -170,13 +173,45 @@ type config struct {
 type safeConn struct {
 	mu sync.Mutex
 	ws *websocket.Conn
+	// seq is the per-connection monotonic envelope sequence number, stamped on every
+	// outbound frame together with a unique msgId so the Hub can drop replays (4005).
+	seq uint64
+}
+
+// stampEnvelope marshals v and adds the envelope-level replay fields: a strictly
+// increasing per-connection `seq` and a fresh random `msgId`. The Hub strips both
+// before its strict per-type validation and uses them for replay protection, so a
+// duplicated or re-ordered delivery of the same frame is rejected instead of
+// double-processed. The sequence resets on each new connection, which is exactly the
+// reconnect boundary, so valid reconnects are unaffected.
+func (c *safeConn) stampEnvelope(v interface{}) ([]byte, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	var envelope map[string]interface{}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return nil, err
+	}
+	c.seq++
+	envelope["seq"] = c.seq
+	msgID := make([]byte, 16)
+	if _, err := crand.Read(msgID); err != nil {
+		return nil, err
+	}
+	envelope["msgId"] = hex.EncodeToString(msgID)
+	return json.Marshal(envelope)
 }
 
 func (c *safeConn) send(v interface{}) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	data, err := c.stampEnvelope(v)
+	if err != nil {
+		return err
+	}
 	_ = c.ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	return c.ws.WriteJSON(v)
+	return c.ws.WriteMessage(websocket.TextMessage, data)
 }
 
 // ping sends a WebSocket control ping under the same mutex as send, so concurrent
@@ -215,6 +250,20 @@ const (
 	// credentialRejectedDelay is the minimum wait after the Hub answers the upgrade
 	// with HTTP 401 (revoked or rotated credential) before trying again.
 	credentialRejectedDelay = 60 * time.Second
+)
+
+// transportSessionTTL is how long one WebSocket transport session may live before the
+// agent tears it down and reconnects, which re-authenticates on the HTTP upgrade. The
+// Hub enforces the same max TTL server-side and closes with code 4006; the agent
+// refreshes proactively so a valid long-running monitor crosses the boundary cleanly.
+var transportSessionTTL = time.Duration(clampInt(env("OPSPILOT_TRANSPORT_TTL_SECONDS", "21600"), 60, 30*86400, 21600)) * time.Second
+
+// Hub close codes that end a connection for protocol reasons (see @opspilot/contracts):
+// 4005 replayed frame, 4006 transport session TTL exceeded, 4007 telemetry flood.
+const (
+	closeReplayDetected     = 4005
+	closeSessionTTLExceeded = 4006
+	closeTelemetryFlood     = 4007
 )
 
 // nextReconnectDelay returns the base backoff for the given failed attempt count
@@ -628,6 +677,13 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 	// Graceful shutdown: closing the socket unblocks the read loop and stops the scheduler.
 	stopOnDone := context.AfterFunc(ctx, func() { _ = ws.Close() })
 	defer stopOnDone()
+	// Transport max-TTL: close this socket when the session reaches its TTL so the
+	// outer loop reconnects and re-authenticates instead of being closed mid-stream.
+	ttlTimer := time.AfterFunc(transportSessionTTL, func() {
+		log.Printf("transport session reached max TTL %s; reconnecting to re-authenticate", transportSessionTTL)
+		_ = ws.Close()
+	})
+	defer ttlTimer.Stop()
 	caps := newCapabilitySet(capabilitiesFor(cfg)...)
 	connGen := uint64(0)
 	if queue != nil {
@@ -790,14 +846,28 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 	go runScheduler(ctx, cancel, ws, caps, tasks, notify)
 	for {
 		var envelope struct {
-			Type            string   `json:"type"`
-			RequestID       string   `json:"requestId"`
-			Tool            string   `json:"tool"`
-			Service         string   `json:"service"`
-			ProtocolVersion int      `json:"protocolVersion"`
-			Capabilities    []string `json:"capabilities"`
+			Type             string   `json:"type"`
+			RequestID        string   `json:"requestId"`
+			Tool             string   `json:"tool"`
+			Service          string   `json:"service"`
+			ProtocolVersion  int      `json:"protocolVersion"`
+			Capabilities     []string `json:"capabilities"`
+			Reason           string   `json:"reason"`
+			Rejected         int      `json:"rejected"`
+			RetryAfterSecond int      `json:"retryAfterSeconds"`
 		}
 		if err := ws.ReadJSON(&envelope); err != nil {
+			var closeErr *websocket.CloseError
+			if errors.As(err, &closeErr) {
+				switch closeErr.Code {
+				case closeReplayDetected:
+					log.Printf("hub closed the socket: replayed frame detected (4005); reconnecting")
+				case closeSessionTTLExceeded:
+					log.Printf("hub closed the socket: transport session TTL exceeded (4006); re-authenticating")
+				case closeTelemetryFlood:
+					log.Printf("hub closed the socket: telemetry quota exceeded (4007); reconnecting")
+				}
+			}
 			return
 		}
 		// Any inbound data frame on this socket confirms writes that already returned
@@ -822,6 +892,10 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 			if caps.has("workloads") && !sendWorkloads() {
 				return
 			}
+		case "frame_rejected":
+			// Bounded hub backpressure/replay signal: never fatal, just logged so the
+			// operator can see a flooding or replaying peer.
+			log.Printf("hub rejected a frame: reason=%s rejected=%d retryAfterSeconds=%d", envelope.Reason, envelope.Rejected, envelope.RetryAfterSecond)
 		case "diagnostic_request":
 			if len(envelope.RequestID) > 100 || !caps.has("diagnostics") {
 				continue

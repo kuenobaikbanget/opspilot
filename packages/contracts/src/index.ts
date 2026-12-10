@@ -21,6 +21,113 @@ export const WS_CLOSE_CREDENTIAL_ROTATED = 4002;
 export const WS_CLOSE_AGENT_REVOKED = 4003;
 /** Hub closes sockets that stay unresponsive past the heartbeat window (silent TCP drop). */
 export const WS_CLOSE_LIVENESS_TIMEOUT = 4004;
+/** Hub closes the socket when an agent frame is a replay (duplicate msgId or non-increasing seq). */
+export const WS_CLOSE_REPLAY_DETECTED = 4005;
+/** Hub closes the socket when the transport session exceeds its max TTL; the agent must reconnect and re-authenticate. */
+export const WS_CLOSE_SESSION_TTL_EXCEEDED = 4006;
+/** Hub closes the socket when one agent floods telemetry past its bounded quota. */
+export const WS_CLOSE_TELEMETRY_FLOOD = 4007;
+
+/**
+ * Envelope-level replay-protection fields every agent → Hub frame may carry.
+ * `seq` is a strictly increasing per-connection sequence number (reset on each new
+ * transport session, so valid reconnects are unaffected); `msgId` is a unique
+ * message id deduplicated across all Hub replicas within its TTL. Both are
+ * optional for backwards compatibility: legacy agents that omit them keep working.
+ */
+export const MAX_FRAME_MSG_ID_LENGTH = 128;
+export const FRAME_MSG_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+
+/** Parsed envelope of an agent → Hub frame: replay fields plus the stripped payload. */
+export type AgentFrameEnvelope = {
+  type: string;
+  /** Monotonic per-connection sequence number, or null when the frame omits it. */
+  seq: number | null;
+  /** Unique message id, or null when the frame omits it. */
+  msgId: string | null;
+  /** The frame payload with `seq`/`msgId` removed, ready for the strict typed parsers. */
+  payload: Record<string, unknown>;
+};
+
+/**
+ * Validates and strips the envelope-level replay fields from a raw agent frame.
+ * Returns null when `type` is missing/not a string, `seq` is present but not a
+ * positive safe integer, or `msgId` is present but malformed. `seq` and `msgId`
+ * are removed from the returned payload so the strict per-type parsers (which
+ * reject unknown keys) keep working unchanged.
+ */
+export function parseFrameEnvelope(value: unknown): AgentFrameEnvelope | null {
+  if (!requestObject(value) || typeof value.type !== "string" || value.type.length === 0 || value.type.length > 64) {
+    return null;
+  }
+  let seq: number | null = null;
+  let msgId: string | null = null;
+  const payload: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (key === "seq") {
+      if (typeof item !== "number" || !Number.isSafeInteger(item) || item < 1) return null;
+      seq = item;
+      continue;
+    }
+    if (key === "msgId") {
+      if (typeof item !== "string" || !FRAME_MSG_ID_PATTERN.test(item)) return null;
+      msgId = item;
+      continue;
+    }
+    payload[key] = item;
+  }
+  return { type: value.type, seq, msgId, payload };
+}
+
+/** Default maximum agent transport session TTL (6h); the Hub closes (4006) older sockets. */
+export const DEFAULT_AGENT_TRANSPORT_TTL_SECONDS = 6 * 3600;
+/** How long a consumed `msgId` is remembered for replay detection (10 minutes). */
+export const AGENT_REPLAY_TTL_SECONDS = 600;
+/** Per-session replay tolerance: after this many replayed frames the Hub closes with 4005. */
+export const MAX_REPLAYED_FRAMES_PER_SESSION = 5;
+
+/** Per-agent telemetry ingestion quota (window-scoped, enforced per Hub replica). */
+export const TELEMETRY_QUOTA_WINDOW_MS = 60_000;
+/** Max telemetry frames one agent may deliver per window (normal 15s interval = 4/min). */
+export const TELEMETRY_MAX_FRAMES_PER_WINDOW = 40;
+/** Max config-hash drift work (entries) one agent may trigger per window (20 per frame). */
+export const TELEMETRY_MAX_CONFIG_HASHES_PER_WINDOW = 200;
+/** Consecutive rejected telemetry frames after which the Hub closes with 4007. */
+export const TELEMETRY_MAX_REJECTED_BEFORE_CLOSE = 10;
+/** Hard cap on per-agent quota entries tracked in memory, so the map stays bounded. */
+export const TELEMETRY_QUOTA_MAX_AGENTS = 10_000;
+
+/** Hub → agent control frame: a frame was rejected with a bounded reason. */
+export type FrameRejected = {
+  type: "frame_rejected";
+  reason: "replay" | "rate_limited" | "work_quota";
+  /** Seconds the agent should wait before sending more of this kind, when known. */
+  retryAfterSeconds?: number;
+  /** Running count of rejected frames on this transport session. */
+  rejected: number;
+};
+
+/** Builds the bounded rejection frame the Hub sends back to a misbehaving agent. */
+export function frameRejected(reason: FrameRejected["reason"], rejected: number, retryAfterSeconds = 0): FrameRejected {
+  return retryAfterSeconds > 0
+    ? { type: "frame_rejected", reason, retryAfterSeconds, rejected }
+    : { type: "frame_rejected", reason, rejected };
+}
+
+/** Parses a hub → agent `frame_rejected` control frame; null for anything else. */
+export function parseFrameRejected(value: unknown): FrameRejected | null {
+  if (!requestObject(value) || value.type !== "frame_rejected") return null;
+  const keys = Object.keys(value);
+  if (keys.length < 3 || keys.length > 4 || !keys.every((key) => ["type", "reason", "rejected", "retryAfterSeconds"].includes(key))) return null;
+  if (value.reason !== "replay" && value.reason !== "rate_limited" && value.reason !== "work_quota") return null;
+  if (typeof value.rejected !== "number" || !Number.isSafeInteger(value.rejected) || value.rejected < 1) return null;
+  if (Object.hasOwn(value, "retryAfterSeconds") &&
+      (typeof value.retryAfterSeconds !== "number" || !Number.isSafeInteger(value.retryAfterSeconds) || value.retryAfterSeconds < 0 || value.retryAfterSeconds > 3600)) {
+    return null;
+  }
+  return value as FrameRejected;
+}
+
 
 export type {
   MemoryEmbeddingStatus,
@@ -262,8 +369,12 @@ export function parseTelemetry(value: unknown, now = Date.now()): AgentTelemetry
   return value as AgentTelemetry;
 }
 
-/** Wire protocol version understood by this Hub; agents above it are refused on hello. */
-export const PROTOCOL_VERSION = 2;
+/**
+ * Wire protocol version understood by this Hub; agents above it are refused on hello.
+ * v3 adds the envelope-level replay fields (`seq`/`msgId`) that strict per-type parsers
+ * strip before validation; v1/v2 agents remain accepted.
+ */
+export const PROTOCOL_VERSION = 3;
 /** Oldest agent wire protocol version still accepted. */
 export const MIN_PROTOCOL_VERSION = 1;
 

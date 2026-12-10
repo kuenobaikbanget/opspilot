@@ -1,10 +1,16 @@
 import { isIP } from "node:net";
+import type { SQL } from "bun";
 
 /**
- * Bounded in-memory sliding-window rate limiter for sensitive hub endpoints.
- * State is per-process and intentionally small; it is a backstop against
- * brute force, not a cross-instance quota (PostgreSQL remains the source of
- * truth for sessions and agent credentials).
+ * Rate limiting for sensitive hub endpoints.
+ *
+ * Two interchangeable stores implement the same {@link RateLimitStore} interface:
+ *  - {@link MemoryRateLimitStore}: per-process sliding window (unit tests, dev,
+ *    `RATE_LIMIT_STORE=memory`). Intentionally small; a brute-force backstop.
+ *  - {@link PostgresRateLimitStore}: shared fixed-window counters in PostgreSQL
+ *    (migration 021), so multiple Hub replicas enforce ONE shared quota for
+ *    login / enroll / admin-write. PostgreSQL remains the source of truth for
+ *    sessions and agent credentials; the worker prunes expired window rows.
  */
 
 export type RateLimitBucket = {
@@ -18,6 +24,14 @@ export type RateLimitResult = {
   retryAfterSeconds: number;
   remaining: number;
 };
+
+/** Store interface: `hit` records one hit for `key` inside `bucket` and reports the verdict. */
+export interface RateLimitStore {
+  hit(key: string, bucket: RateLimitBucket): Promise<RateLimitResult>;
+}
+
+/** Longest bucket key persisted or kept in memory; keys are derived from scope + client IP. */
+export const RATE_LIMIT_KEY_MAX = 200;
 
 type Hit = { at: number };
 
@@ -77,30 +91,126 @@ const envInt = (name: string, fallback: number, min: number, max: number): numbe
 };
 
 /** Per-IP buckets for the sensitive endpoints. Tunable via environment, bounded. */
-export const loginLimiter = () =>
-  new RateLimiter({
-    windowMs: envInt("RATE_LIMIT_LOGIN_WINDOW_MS", 5 * 60_000, 1_000, 3_600_000),
-    max: envInt("RATE_LIMIT_LOGIN_MAX", 5, 1, 1_000),
-  });
+export const loginBucket = (): RateLimitBucket => ({
+  windowMs: envInt("RATE_LIMIT_LOGIN_WINDOW_MS", 5 * 60_000, 1_000, 3_600_000),
+  max: envInt("RATE_LIMIT_LOGIN_MAX", 5, 1, 1_000),
+});
 
-export const enrollLimiter = () =>
-  new RateLimiter({
-    windowMs: envInt("RATE_LIMIT_ENROLL_WINDOW_MS", 10 * 60_000, 1_000, 3_600_000),
-    max: envInt("RATE_LIMIT_ENROLL_MAX", 10, 1, 1_000),
-  });
+export const enrollBucket = (): RateLimitBucket => ({
+  windowMs: envInt("RATE_LIMIT_ENROLL_WINDOW_MS", 10 * 60_000, 1_000, 3_600_000),
+  max: envInt("RATE_LIMIT_ENROLL_MAX", 10, 1, 1_000),
+});
 
-export const adminWriteLimiter = () =>
-  new RateLimiter({
-    windowMs: envInt("RATE_LIMIT_ADMIN_WINDOW_MS", 60_000, 1_000, 3_600_000),
-    max: envInt("RATE_LIMIT_ADMIN_MAX", 600, 1, 100_000),
-  });
+export const adminWriteBucket = (): RateLimitBucket => ({
+  windowMs: envInt("RATE_LIMIT_ADMIN_WINDOW_MS", 60_000, 1_000, 3_600_000),
+  max: envInt("RATE_LIMIT_ADMIN_MAX", 600, 1, 100_000),
+});
 
 /** Tighter bucket for synthetic webhook test sends (bounded outbound egress per client). */
-export const notificationTestLimiter = () =>
-  new RateLimiter({
-    windowMs: envInt("RATE_LIMIT_NOTIFICATION_TEST_WINDOW_MS", 60_000, 1_000, 3_600_000),
-    max: envInt("RATE_LIMIT_NOTIFICATION_TEST_MAX", 10, 1, 1_000),
-  });
+export const notificationTestBucket = (): RateLimitBucket => ({
+  windowMs: envInt("RATE_LIMIT_NOTIFICATION_TEST_WINDOW_MS", 60_000, 1_000, 3_600_000),
+  max: envInt("RATE_LIMIT_NOTIFICATION_TEST_MAX", 10, 1, 1_000),
+});
+
+/**
+ * In-memory store: one {@link RateLimiter} per distinct bucket, so unit tests without
+ * a database exercise the exact sliding-window semantics. Per-process by design.
+ */
+export class MemoryRateLimitStore implements RateLimitStore {
+  private readonly limiters = new Map<string, RateLimiter>();
+  private readonly now: () => number;
+
+  constructor(now: () => number = Date.now) {
+    this.now = now;
+  }
+
+  async hit(key: string, bucket: RateLimitBucket): Promise<RateLimitResult> {
+    const id = `${bucket.windowMs}:${bucket.max}`;
+    let limiter = this.limiters.get(id);
+    if (!limiter) {
+      limiter = new RateLimiter(bucket, this.now);
+      this.limiters.set(id, limiter);
+    }
+    return limiter.hit(key.slice(0, RATE_LIMIT_KEY_MAX));
+  }
+}
+
+/**
+ * Shared PostgreSQL-backed store (migration 021 `rate_limit_windows`). Each hit is one
+ * atomic upsert on the aligned fixed window; the sliding-window estimate is the current
+ * window's hits plus the previous window's hits weighted by the remaining overlap, which
+ * is the standard fixed-window approximation of a sliding window. All Hub replicas that
+ * share the database enforce the same quota.
+ */
+export class PostgresRateLimitStore implements RateLimitStore {
+  constructor(
+    private readonly db: SQL,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  async hit(key: string, bucket: RateLimitBucket): Promise<RateLimitResult> {
+    const now = this.now();
+    const windowMs = bucket.windowMs;
+    const windowStart = Math.floor(now / windowMs) * windowMs;
+    const windowEnd = windowStart + windowMs;
+    const bucketKey = key.slice(0, RATE_LIMIT_KEY_MAX);
+    const rows = await this.db<{ cur: number; prev: number }[]>`
+      WITH cur AS (
+        INSERT INTO rate_limit_windows (bucket_key, window_start, hits)
+        VALUES (${bucketKey}, ${new Date(windowStart).toISOString()}, 1)
+        ON CONFLICT (bucket_key, window_start) DO UPDATE SET hits = rate_limit_windows.hits + 1
+        RETURNING hits
+      ), prev AS (
+        SELECT hits FROM rate_limit_windows
+        WHERE bucket_key = ${bucketKey} AND window_start = ${new Date(windowStart - windowMs).toISOString()}
+      )
+      SELECT (SELECT hits FROM cur) AS cur, COALESCE((SELECT hits FROM prev), 0) AS prev`;
+    const cur = Number(rows[0]?.cur ?? 1);
+    const prev = Number(rows[0]?.prev ?? 0);
+    // Fraction of the previous window still inside the sliding window.
+    const overlap = Math.min(1, Math.max(0, (windowEnd - now) / windowMs));
+    const effective = cur + prev * overlap;
+    // Same semantics as the in-memory limiter: exactly `max` hits in the window are
+    // allowed, the next one is rejected.
+    if (effective > bucket.max) {
+      // Capacity frees when the current fixed window rolls over (bounded by windowMs).
+      const retryAfterSeconds = Math.max(1, Math.ceil((windowEnd - now) / 1000));
+      return { allowed: false, retryAfterSeconds, remaining: 0 };
+    }
+    return {
+      allowed: true,
+      retryAfterSeconds: 0,
+      remaining: Math.max(0, Math.floor(bucket.max - effective)),
+    };
+  }
+
+  /** Bounded cleanup of expired window rows; also run by the worker's retention pass. */
+  async pruneExpired(olderThanMs: number, limit = 10_000): Promise<number> {
+    const [row] = await this.db<{ n: number }[]>`
+      WITH deleted AS (
+        DELETE FROM rate_limit_windows
+        WHERE ctid IN (
+          SELECT ctid FROM rate_limit_windows
+          WHERE window_start < NOW() - ${olderThanMs} * INTERVAL '1 millisecond'
+          LIMIT ${limit}
+        )
+        RETURNING 1
+      ) SELECT COUNT(*)::int AS n FROM deleted`;
+    return row?.n ?? 0;
+  }
+}
+
+/**
+ * Production store selection: PostgreSQL (shared across Hub replicas) by default;
+ * `RATE_LIMIT_STORE=memory` forces the per-process store (tests/dev escape hatch).
+ */
+export function sharedRateLimitStore(db: SQL): RateLimitStore {
+  const mode = (process.env.RATE_LIMIT_STORE ?? "postgres").trim().toLowerCase();
+  return mode === "memory" ? new MemoryRateLimitStore() : new PostgresRateLimitStore(db);
+}
+
+/** Tighter per-process limiter kept for direct callers/unit tests. */
+export const notificationTestLimiter = () => new RateLimiter(notificationTestBucket());
 
 type IpMatcher = (ip: string) => boolean;
 

@@ -625,14 +625,19 @@ export function operationalRetentionConfig() {
 }
 
 /**
- * Operational DB retention pass (sessions, audit trail, config snapshots). Runs are
- * idempotent and each statement is a single bounded DELETE:
+ * Operational DB retention pass (sessions, audit trail, config snapshots, shared
+ * rate-limit windows, agent replay rows, agent transport sessions). Runs are
+ * idempotent and each statement is a single bounded DELETE (CTID-limited where the
+ * predicate could match many rows, so no run is unbounded):
  *  - `sessions`: revoked sessions and expired sessions older than 30 days are removed.
  *  - `audit_events`: rows older than AUDIT_RETENTION_DAYS (default 90, clamped 7..3650).
  *  - `config_snapshots`: rows older than CONFIG_SNAPSHOT_RETENTION_DAYS (default 90,
  *    clamped 7..3650) EXCEPT the latest snapshot per (agent_id, file_path), any snapshot
  *    tied to an incident (incident_id IS NOT NULL) and any snapshot referenced by
  *    incident_change_links.config_snapshot_id — those are kept for timeline evidence.
+ *  - `rate_limit_windows`: fixed-window rows older than 1 day (migration 021).
+ *  - `agent_replay_seen`: consumed msgIds past their TTL (migration 021).
+ *  - `agent_transport_sessions`: closed sessions, or rows expired more than 1 day ago.
  */
 export async function runOperationalRetention(db: SQL): Promise<boolean> {
   const { auditDays, configSnapshotDays } = operationalRetentionConfig();
@@ -663,14 +668,49 @@ export async function runOperationalRetention(db: SQL): Promise<boolean> {
         )
       RETURNING 1
     ) SELECT COUNT(*)::int AS n FROM deleted`;
+  // Migration 021 shared-state cleanup: bounded (CTID-limited) deletes of expired
+  // rate-limit windows, consumed replay msgIds and closed/expired transport sessions.
+  const [rateWindows] = await db<{ n: number }[]>`WITH deleted AS (
+      DELETE FROM rate_limit_windows
+      WHERE ctid IN (
+        SELECT ctid FROM rate_limit_windows
+        WHERE window_start < NOW() - INTERVAL '1 day'
+        LIMIT 10000
+      )
+      RETURNING 1
+    ) SELECT COUNT(*)::int AS n FROM deleted`;
+  const [replayRows] = await db<{ n: number }[]>`WITH deleted AS (
+      DELETE FROM agent_replay_seen
+      WHERE ctid IN (
+        SELECT ctid FROM agent_replay_seen
+        WHERE expires_at < NOW()
+        LIMIT 10000
+      )
+      RETURNING 1
+    ) SELECT COUNT(*)::int AS n FROM deleted`;
+  const [transportRows] = await db<{ n: number }[]>`WITH deleted AS (
+      DELETE FROM agent_transport_sessions
+      WHERE ctid IN (
+        SELECT ctid FROM agent_transport_sessions
+        WHERE (closed_at IS NOT NULL AND closed_at < NOW() - INTERVAL '1 day')
+           OR expires_at < NOW() - INTERVAL '1 day'
+        LIMIT 10000
+      )
+      RETURNING 1
+    ) SELECT COUNT(*)::int AS n FROM deleted`;
 
-  const removed = (sessions?.n ?? 0) + (audit?.n ?? 0) + (snapshots?.n ?? 0);
+  const removed =
+    (sessions?.n ?? 0) + (audit?.n ?? 0) + (snapshots?.n ?? 0) +
+    (rateWindows?.n ?? 0) + (replayRows?.n ?? 0) + (transportRows?.n ?? 0);
   if (removed > 0) {
     console.log(
       "Operational retention pruned",
       sessions?.n ?? 0, "sessions,",
       audit?.n ?? 0, "audit events,",
-      snapshots?.n ?? 0, "config snapshots",
+      snapshots?.n ?? 0, "config snapshots,",
+      rateWindows?.n ?? 0, "rate-limit windows,",
+      replayRows?.n ?? 0, "replay rows,",
+      transportRows?.n ?? 0, "transport sessions",
     );
   }
   return removed > 0;

@@ -177,32 +177,16 @@ test("clientIp ignores a spoofed X-Forwarded-For unless a trusted proxy matches"
   expect(auth.clientIp(spoofed(), { remoteAddress: null })).toBeNull();
 });
 
-test("pruneLastSeenTouch evicts idle entries and caps the map at a bounded size", () => {
+test("shouldTouchLastSeen throttles writes to one per interval, shared via the DB row", () => {
   const base = Date.now();
-  auth.lastSeenTouch.clear();
-  try {
-    // 50 entries older than the idle timeout + 20 fresh ones.
-    for (let i = 0; i < 50; i++) {
-      auth.lastSeenTouch.set(`stale-${i}`, base - auth.SESSION_IDLE_TIMEOUT_SECONDS * 1000 - 1_000 - i);
-    }
-    for (let i = 0; i < 20; i++) auth.lastSeenTouch.set(`fresh-${i}`, base - i);
-    expect(auth.lastSeenTouchCount()).toBe(70);
-    auth.pruneLastSeenTouch(base);
-    expect(auth.lastSeenTouchCount()).toBe(20);
-    expect(auth.lastSeenTouch.has("stale-0")).toBe(false);
-    expect(auth.lastSeenTouch.has("fresh-19")).toBe(true);
-
-    // Bounded size: more entries than the cap evicts the oldest first.
-    auth.lastSeenTouch.clear();
-    for (let i = 0; i < auth.LAST_SEEN_TOUCH_MAX_ENTRIES + 500; i++) {
-      auth.lastSeenTouch.set(`k${i}`, base - i);
-    }
-    auth.pruneLastSeenTouch(base);
-    expect(auth.lastSeenTouchCount()).toBe(auth.LAST_SEEN_TOUCH_MAX_ENTRIES);
-    // The oldest entries (smallest timestamps, here the highest indices) are evicted first.
-    expect(auth.lastSeenTouch.has(`k${auth.LAST_SEEN_TOUCH_MAX_ENTRIES + 499}`)).toBe(false);
-    expect(auth.lastSeenTouch.has("k0")).toBe(true);
-  } finally {
-    auth.lastSeenTouch.clear();
-  }
+  // Fresh rows are not touched again within the 30s interval...
+  expect(auth.shouldTouchLastSeen(base - 1_000, base)).toBe(false);
+  expect(auth.shouldTouchLastSeen(base - auth.LAST_SEEN_TOUCH_INTERVAL_MS, base)).toBe(false);
+  // ...and stale rows are touched exactly once per interval, on every Hub replica,
+  // because the throttle lives in sessions.last_seen_at itself (no per-process map).
+  expect(auth.shouldTouchLastSeen(base - auth.LAST_SEEN_TOUCH_INTERVAL_MS - 1, base)).toBe(true);
+  expect(auth.shouldTouchLastSeen(base - 3_600_000, base)).toBe(true);
+  // Custom interval for tests.
+  expect(auth.shouldTouchLastSeen(base - 100, base, 50)).toBe(true);
+  expect(auth.shouldTouchLastSeen(base - 10, base, 50)).toBe(false);
 });

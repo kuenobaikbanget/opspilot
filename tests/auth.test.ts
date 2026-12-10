@@ -19,6 +19,9 @@ function spawnHub(env: Record<string, string>) {
       PATH: process.env.PATH || "",
       DATABASE_URL: dummyDb,
       ALLOWED_ORIGIN: origin,
+      // These auth-bypass tests spawn many throwaway hubs against one shared dev DB;
+      // keep per-process rate limiting so they do not depend on the shared 021 tables.
+      RATE_LIMIT_STORE: "memory",
       ...env,
     },
     stdout: "pipe",

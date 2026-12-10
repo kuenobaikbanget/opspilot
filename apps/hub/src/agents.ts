@@ -1,5 +1,6 @@
 import type { ServerWebSocket } from "bun";
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { hostname } from "node:os";
 import {
   MAX_CONFIG_SNAPSHOT_BYTES,
   MAX_HOST_SIGNALS_BYTES,
@@ -12,11 +13,16 @@ import {
   WS_CLOSE_AGENT_REVOKED,
   WS_CLOSE_CREDENTIAL_ROTATED,
   WS_CLOSE_LIVENESS_TIMEOUT,
+  WS_CLOSE_REPLAY_DETECTED,
+  WS_CLOSE_SESSION_TTL_EXCEEDED,
   WS_CLOSE_SUPERSEDED,
+  WS_CLOSE_TELEMETRY_FLOOD,
+  frameRejected,
   negotiateCapabilities,
   parseAgentHello,
   parseAgentTimestamp,
   parseConfigSnapshot,
+  parseFrameEnvelope,
   parseHostSignals,
   parseSystemdReport,
   parseTelemetry,
@@ -34,9 +40,33 @@ import { checkThresholds, addEvidence } from "./incidents";
 import { storeHostSignals } from "./host-signals";
 import { storeSystemdReport } from "./systemd";
 import { storeWorkloadInventory } from "./workloads";
+import {
+  TelemetryQuota,
+  agentTransportTtlMs,
+  isTransportSessionExpired,
+  msgIdAlreadySeen,
+  ReplayGuard,
+} from "./transport";
 
 /** Per-connection metadata attached to authenticated agent WebSockets. */
-export type SocketData = { agentId: string; sessionId: string };
+export type SocketData = {
+  agentId: string;
+  sessionId: string;
+  /** Transport session start (epoch ms); the max-TTL check compares against this. */
+  connectedAtMs: number;
+  /** Transport session absolute expiry (epoch ms) = connectedAtMs + max TTL. */
+  expiresAtMs: number;
+};
+
+/** Re-exported so the HTTP upgrade path can size new transport sessions. */
+export { agentTransportTtlMs };
+
+/** Replay guard: monotonic per-session seq + replay counting (in-memory, bounded). */
+const replayGuard = new ReplayGuard();
+/** Per-agent telemetry resource accounting (rate/burst + config-hash work budgets). */
+const telemetryQuota = new TelemetryQuota();
+/** Identity of this Hub replica recorded on agent transport sessions. */
+const hubInstance = `${hostname()}:${process.pid}`;
 
 type PendingDiagnostic = {
   agentId: string;
@@ -49,6 +79,12 @@ type PendingDiagnostic = {
 const connections = new Map<string, ServerWebSocket<SocketData>>();
 /** In-flight frame writes, keyed by agent id and frame type, so one agent cannot overlap the same write. */
 const writingFrames = new Set<string>();
+/**
+ * Per-agent telemetry write chains: a backfill flush sends many frames back-to-back,
+ * so telemetry writes are serialized per agent (in arrival order) instead of dropping
+ * frames while one write is in flight. Bounded by the per-agent telemetry quota.
+ */
+const telemetryChains = new Map<string, Promise<void>>();
 const pending = new Map<string, PendingDiagnostic>();
 
 function frameKey(agentId: string, type: string): string {
@@ -280,6 +316,17 @@ export function socketOpened(ws: ServerWebSocket<SocketData>) {
   const existing = connections.get(ws.data.agentId);
   connections.set(ws.data.agentId, ws);
   touchSocket(ws.data.agentId);
+  replayGuard.open(ws.data.sessionId);
+  // Record the transport session (migration 021) so the max-TTL policy and the
+  // worker retention pass see every live socket across Hub replicas. Best-effort:
+  // the in-memory TTL check below does not depend on this row.
+  if (Number.isFinite(ws.data.expiresAtMs)) {
+    void db`INSERT INTO agent_transport_sessions (session_id, agent_id, hub_instance, expires_at)
+      VALUES (${ws.data.sessionId}, ${ws.data.agentId}, ${hubInstance}, ${new Date(ws.data.expiresAtMs).toISOString()})
+      ON CONFLICT (session_id) DO NOTHING`
+      .execute()
+      .catch(console.error);
+  }
   if (existing && existing !== ws) {
     try {
       existing.close(WS_CLOSE_SUPERSEDED, "Superseded by new session");
@@ -303,6 +350,10 @@ export function socketClosed(ws: ServerWebSocket<SocketData>) {
     liveness.delete(ws.data.agentId);
     if (connections.size === 0) stopHeartbeat();
   }
+  replayGuard.close(ws.data.sessionId);
+  void db`UPDATE agent_transport_sessions SET closed_at=NOW() WHERE session_id=${ws.data.sessionId} AND closed_at IS NULL`
+    .execute()
+    .catch(console.error);
 }
 
 /**
@@ -332,27 +383,53 @@ export async function socketMessage(
   } catch {
     return;
   }
-  if (!msg || typeof msg !== "object" || !("type" in msg)) return;
 
   const agentId = ws.data.agentId;
-  if (connections.get(agentId) === ws) touchSocket(agentId);
-  if (msg.type === "hello") {
-    // Refuse agents speaking a newer wire protocol instead of silently misreading them.
-    const advertised = "protocolVersion" in msg ? msg.protocolVersion : undefined;
+
+  // Envelope-level replay fields (seq/msgId) are stripped before the strict typed parsers.
+  const envelope = parseFrameEnvelope(msg);
+  if (!envelope) return;
+  const frame = envelope.payload;
+
+  // Refuse agents speaking a newer wire protocol instead of silently misreading them.
+  if (frame.type === "hello") {
+    const advertised = "protocolVersion" in frame ? frame.protocolVersion : undefined;
     if (typeof advertised === "number" && Number.isSafeInteger(advertised) && advertised > PROTOCOL_VERSION) {
       ws.close(4000, "Unsupported protocol version");
       return;
     }
-    const hello = parseAgentHello(msg);
+  }
+
+  if (connections.get(agentId) !== ws) return;
+  touchSocket(agentId);
+
+  // Transport max-TTL: a socket older than the session TTL is closed (4006); the agent
+  // reconnects and re-authenticates on the HTTP upgrade. Valid reconnects are unaffected
+  // because every new socket gets a fresh TTL.
+  if (Number.isFinite(ws.data.connectedAtMs) && isTransportSessionExpired(ws.data.connectedAtMs, Date.now(), ws.data.expiresAtMs - ws.data.connectedAtMs)) {
+    closeAndUnregisterSocket(ws, WS_CLOSE_SESSION_TTL_EXCEEDED, "Transport session TTL exceeded; reconnect and re-authenticate", true);
+    return;
+  }
+
+  // Replay protection: monotonic per-session seq plus cross-replica msgId dedupe.
+  if (envelope.seq !== null && !replayGuard.checkSeq(ws.data.sessionId, envelope.seq)) {
+    return rejectReplayFrame(ws, "replay");
+  }
+  if (envelope.msgId !== null && (await msgIdAlreadySeen(db, agentId, envelope.msgId))) {
+    return rejectReplayFrame(ws, "replay");
+  }
+
+  if (frame.type === "hello") {
+    const hello = parseAgentHello(frame);
     if (!hello || connections.get(agentId) !== ws) return;
     const negotiated = negotiateCapabilities(hello.capabilities);
     await db`UPDATE agents SET version=${hello.agentVersion},protocol_version=${hello.protocolVersion},capabilities=${capsLiteral(negotiated)}::text[],last_seen_at=NOW() WHERE id=${agentId}`;
     const ack: HelloAck = { type: "hello_ack", protocolVersion: PROTOCOL_VERSION, capabilities: negotiated };
     ws.send(JSON.stringify(ack));
-  } else if (msg.type === "systemd_status") {
+  } else if (frame.type === "systemd_status") {
     const key = frameKey(agentId, "systemd_status");
     if (bytes > MAX_SYSTEMD_REPORT_BYTES || connections.get(agentId) !== ws || writingFrames.has(key)) return;
-    const report = parseSystemdReport(msg);
+    const report = parseSystemdReport(frame);
     if (!report) return;
     writingFrames.add(key);
     try {
@@ -360,10 +437,10 @@ export async function socketMessage(
     } finally {
       writingFrames.delete(key);
     }
-  } else if (msg.type === "workload_inventory") {
+  } else if (frame.type === "workload_inventory") {
     const key = frameKey(agentId, "workload_inventory");
     if (bytes > MAX_WORKLOAD_INVENTORY_BYTES || connections.get(agentId) !== ws || writingFrames.has(key)) return;
-    const report = parseWorkloadInventory(msg);
+    const report = parseWorkloadInventory(frame);
     if (!report) return;
     writingFrames.add(key);
     try {
@@ -371,10 +448,10 @@ export async function socketMessage(
     } finally {
       writingFrames.delete(key);
     }
-  } else if (msg.type === "host_signals") {
+  } else if (frame.type === "host_signals") {
     const key = frameKey(agentId, "host_signals");
     if (bytes > MAX_HOST_SIGNALS_BYTES || connections.get(agentId) !== ws || writingFrames.has(key)) return;
-    const report = parseHostSignals(msg);
+    const report = parseHostSignals(frame);
     if (!report) return;
     writingFrames.add(key);
     try {
@@ -382,43 +459,57 @@ export async function socketMessage(
     } finally {
       writingFrames.delete(key);
     }
-  } else if (msg.type === "config_snapshot") {
+  } else if (frame.type === "config_snapshot") {
     const key = frameKey(agentId, "config_snapshot");
     if (bytes > MAX_CONFIG_SNAPSHOT_BYTES || connections.get(agentId) !== ws || writingFrames.has(key)) return;
-    const frame = parseConfigSnapshot(msg);
-    if (!frame) return;
+    const parsed = parseConfigSnapshot(frame);
+    if (!parsed) return;
     writingFrames.add(key);
     try {
-      const options: ConfigTransitionOptions = frame.status === "redacted_snapshot"
-        ? { frameStatus: "redacted_snapshot", truncated: frame.truncated, redactionCount: frame.redactionCount }
-        : { frameStatus: "hash_only", unavailableReason: frame.unavailableReason };
-      const content = frame.status === "redacted_snapshot" ? frame.contentRedacted : null;
-      await recordConfigTransition(agentId, frame.filePath, frame.checksumSha256, content, options);
+      const options: ConfigTransitionOptions = parsed.status === "redacted_snapshot"
+        ? { frameStatus: "redacted_snapshot", truncated: parsed.truncated, redactionCount: parsed.redactionCount }
+        : { frameStatus: "hash_only", unavailableReason: parsed.unavailableReason };
+      const content = parsed.status === "redacted_snapshot" ? parsed.contentRedacted : null;
+      await recordConfigTransition(agentId, parsed.filePath, parsed.checksumSha256, content, options);
     } finally {
       writingFrames.delete(key);
     }
-  } else if (msg.type === "telemetry") {
+  } else if (frame.type === "telemetry") {
     // Strict contract validation: finite bounded metrics, sane timestamp, bounded config
     // hashes, and an optional bounded sampledAt for offline-queued backfill samples.
-    const m = parseTelemetry(msg);
+    const m = parseTelemetry(frame);
     if (!m || connections.get(agentId) !== ws) return;
 
-    // Persist at the original collection time (sampledAt ?? timestamp) so draining a
-    // reconnect backlog charts at real sample times instead of clustering at NOW().
-    const sampledAtMs = telemetrySampledAtMs(m);
-    const sampledAt = new Date(sampledAtMs).toISOString();
-    await db`INSERT INTO metric_samples(agent_id,sampled_at,cpu_percent,memory_percent,disk_percent,network_rx_bytes,network_tx_bytes,uptime_seconds) VALUES(${agentId},${sampledAt},${m.cpuPercent},${m.memoryPercent},${m.diskPercent},${m.networkRxBytes},${m.networkTxBytes},${m.uptimeSeconds})`;
-    await db`UPDATE agents SET last_seen_at=NOW() WHERE id=${agentId}`;
-    // Only fresh samples drive live threshold incidents; hours of queued backfill drained
-    // on reconnect must not trigger a false alert storm. Config-hash drift still applies.
-    if (isLiveSample(sampledAtMs)) {
-      await checkThresholds(agentId, m);
+    // Per-agent resource accounting: a noisy agent gets bounded rejection frames and,
+    // past the flood tolerance, a 4007 close — instead of exhausting Hub CPU/memory or
+    // PostgreSQL write throughput.
+    const quota = telemetryQuota.check(agentId, Object.keys(m.configHashes).length);
+    if (!quota.allowed) {
+      if (quota.shouldClose) {
+        closeAndUnregisterSocket(ws, WS_CLOSE_TELEMETRY_FLOOD, "Telemetry quota exceeded", true);
+        return;
+      }
+      try {
+        ws.send(JSON.stringify(frameRejected(quota.reason, quota.rejected, quota.retryAfterSeconds)));
+      } catch {
+        // socket already gone
+      }
+      return;
     }
-    for (const [path, checksum] of Object.entries(m.configHashes).slice(0, 20)) {
-      await recordConfigTransition(agentId, path, checksum, null);
-    }
-  } else if (msg.type === "diagnostic_result") {
-    const r = msg as DiagnosticResult;
+
+    // One serialized write chain per agent bounds concurrent DB work without dropping
+    // frames: a reconnect backfill flush is processed in arrival order.
+    const key = frameKey(agentId, "telemetry");
+    const prev = telemetryChains.get(key) ?? Promise.resolve();
+    const run = prev.then(() => processTelemetry(agentId, m));
+    const chain = run.catch(() => {});
+    telemetryChains.set(key, chain);
+    void chain.finally(() => {
+      if (telemetryChains.get(key) === chain) telemetryChains.delete(key);
+    });
+    await run;
+  } else if (frame.type === "diagnostic_result") {
+    const r = frame as DiagnosticResult;
     const p = pending.get(r.requestId);
     if (!p || p.agentId !== agentId || p.tool !== r.tool) {
       return;
@@ -432,6 +523,41 @@ export async function socketMessage(
       `success=${Boolean(r.ok)}; output=${String(r.content).slice(0, 5000)}`,
     );
     p.resolve(Boolean(r.ok));
+  }
+}
+
+/** Persists one validated telemetry frame and runs live threshold/drift evaluation. */
+async function processTelemetry(agentId: string, m: AgentTelemetry): Promise<void> {
+  // Persist at the original collection time (sampledAt ?? timestamp) so draining a
+  // reconnect backlog charts at real sample times instead of clustering at NOW().
+  const sampledAtMs = telemetrySampledAtMs(m);
+  const sampledAt = new Date(sampledAtMs).toISOString();
+  await db`INSERT INTO metric_samples(agent_id,sampled_at,cpu_percent,memory_percent,disk_percent,network_rx_bytes,network_tx_bytes,uptime_seconds) VALUES(${agentId},${sampledAt},${m.cpuPercent},${m.memoryPercent},${m.diskPercent},${m.networkRxBytes},${m.networkTxBytes},${m.uptimeSeconds})`;
+  await db`UPDATE agents SET last_seen_at=NOW() WHERE id=${agentId}`;
+  // Only fresh samples drive live threshold incidents; hours of queued backfill drained
+  // on reconnect must not trigger a false alert storm. Config-hash drift still applies.
+  if (isLiveSample(sampledAtMs)) {
+    await checkThresholds(agentId, m);
+  }
+  for (const [path, checksum] of Object.entries(m.configHashes).slice(0, 20)) {
+    await recordConfigTransition(agentId, path, checksum, null);
+  }
+}
+
+/**
+ * Handles a replayed frame: counts it, sends one bounded `frame_rejected` control frame,
+ * and closes the socket with 4005 once the session exceeds the replay tolerance.
+ */
+function rejectReplayFrame(ws: ServerWebSocket<SocketData>, reason: "replay"): void {
+  const replays = replayGuard.noteReplay(ws.data.sessionId);
+  if (replayGuard.shouldClose(ws.data.sessionId)) {
+    closeAndUnregisterSocket(ws, WS_CLOSE_REPLAY_DETECTED, "Replayed frame detected", true);
+    return;
+  }
+  try {
+    ws.send(JSON.stringify(frameRejected(reason, replays)));
+  } catch {
+    // socket already gone
   }
 }
 
