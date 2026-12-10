@@ -103,14 +103,14 @@ test("hostSignalsCurrent enforces !failed and client-side staleness against HOST
   expect(hostSignalsCurrent(snapshot, Date.parse(freshAt) + HOST_SIGNALS_STALE_AFTER_SECONDS * 1000, false)).toBe(false);
 });
 
-test("021_shared_ratelimit_and_replay.sql is the last listed migration and 019/020/021 do not touch metric samples", async () => {
+test("022_evidence_retention_guard.sql is the last listed migration and 019/020/021/022 do not touch metric samples", async () => {
   const names = (await readdir(join(root, "infra/db"))).filter((name) => /^\d+_.+\.sql$/.test(name)).sort();
-  expect(names.at(-1)).toBe("021_shared_ratelimit_and_replay.sql");
+  expect(names.at(-1)).toBe("022_evidence_retention_guard.sql");
   expect(names).not.toContain("018_host_signals.sql");
   const source = await Bun.file(join(root, "tests/ai-provider-migrations.integration.test.ts")).text();
   const list = source.match(/const migrationNames = \[([\s\S]*?)\];/)?.[1] ?? "";
   const listed = [...list.matchAll(/"(\d+_[^"]+\.sql)"/g)].map((match) => match[1]);
-  expect(listed.at(-1)).toBe("021_shared_ratelimit_and_replay.sql");
+  expect(listed.at(-1)).toBe("022_evidence_retention_guard.sql");
   expect(listed).toEqual(names);
   const sql019 = await Bun.file(join(root, "infra/db/019_host_signals.sql")).text();
   expect(sql019).toContain("host_signal_reports");
@@ -119,11 +119,17 @@ test("021_shared_ratelimit_and_replay.sql is the last listed migration and 019/0
   expect(sql020).toContain("notification_channels");
   expect(sql020).toContain("notification_deliveries");
   expect(sql020.toLowerCase()).not.toContain("metric_samples");
+  expect(sql020.toLowerCase()).not.toContain("host_signal_reports");
   const sql021 = await Bun.file(join(root, "infra/db/021_shared_ratelimit_and_replay.sql")).text();
   expect(sql021).toContain("rate_limit_windows");
   expect(sql021).toContain("agent_replay_seen");
   expect(sql021).toContain("agent_transport_sessions");
   expect(sql021.toLowerCase()).not.toContain("metric_samples");
+  const sql022 = await Bun.file(join(root, "infra/db/022_evidence_retention_guard.sql")).text();
+  expect(sql022).toContain("sanitization_summary");
+  expect(sql022).toContain("idx_incidents_unresolved");
+  expect(sql022.toLowerCase()).not.toContain("metric_samples");
+  expect(sql022.toLowerCase()).not.toContain("host_signal_reports");
 });
 
 test("unauthenticated GET /api/hosts/:id/signals is 401", async () => {

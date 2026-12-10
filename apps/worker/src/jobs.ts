@@ -621,12 +621,13 @@ export function operationalRetentionConfig() {
   return {
     auditDays: retentionDays("AUDIT_RETENTION_DAYS", 90),
     configSnapshotDays: retentionDays("CONFIG_SNAPSHOT_RETENTION_DAYS", 90),
+    evidenceDays: retentionDays("EVIDENCE_RETENTION_DAYS", 90),
   };
 }
 
 /**
- * Operational DB retention pass (sessions, audit trail, config snapshots, shared
- * rate-limit windows, agent replay rows, agent transport sessions). Runs are
+ * Operational DB retention pass (sessions, audit trail, config snapshots, evidence,
+ * shared rate-limit windows, agent replay rows, agent transport sessions). Runs are
  * idempotent and each statement is a single bounded DELETE (CTID-limited where the
  * predicate could match many rows, so no run is unbounded):
  *  - `sessions`: revoked sessions and expired sessions older than 30 days are removed.
@@ -638,9 +639,13 @@ export function operationalRetentionConfig() {
  *  - `rate_limit_windows`: fixed-window rows older than 1 day (migration 021).
  *  - `agent_replay_seen`: consumed msgIds past their TTL (migration 021).
  *  - `agent_transport_sessions`: closed sessions, or rows expired more than 1 day ago.
+ *  - `evidence`: rows older than EVIDENCE_RETENTION_DAYS (default 90, clamped 7..3650)
+ *    EXCEPT any row whose incident is still unresolved (incidents.status != 'resolved')
+ *    or that has a non-terminal investigation (queued/running) — evidence belonging to
+ *    an open investigation is never pruned (guard indexes from migration 022).
  */
 export async function runOperationalRetention(db: SQL): Promise<boolean> {
-  const { auditDays, configSnapshotDays } = operationalRetentionConfig();
+  const { auditDays, configSnapshotDays, evidenceDays } = operationalRetentionConfig();
 
   // Single bounded statements; counts come from CTEs so no row payloads are materialized.
   const [sessions] = await db<{ n: number }[]>`WITH deleted AS (
@@ -698,10 +703,20 @@ export async function runOperationalRetention(db: SQL): Promise<boolean> {
       )
       RETURNING 1
     ) SELECT COUNT(*)::int AS n FROM deleted`;
+  const [evidence] = await db<{ n: number }[]>`WITH deleted AS (
+      DELETE FROM evidence e
+      WHERE e.created_at < NOW() - make_interval(days => ${evidenceDays})
+        -- Retention guard: evidence on an unresolved incident or under an active
+        -- (queued/running) investigation is never pruned (migration 022 indexes).
+        AND NOT EXISTS (SELECT 1 FROM incidents i WHERE i.id = e.incident_id AND i.status <> 'resolved')
+        AND NOT EXISTS (SELECT 1 FROM investigations v WHERE v.incident_id = e.incident_id AND v.status IN ('queued','running'))
+      RETURNING 1
+    ) SELECT COUNT(*)::int AS n FROM deleted`;
 
   const removed =
     (sessions?.n ?? 0) + (audit?.n ?? 0) + (snapshots?.n ?? 0) +
-    (rateWindows?.n ?? 0) + (replayRows?.n ?? 0) + (transportRows?.n ?? 0);
+    (rateWindows?.n ?? 0) + (replayRows?.n ?? 0) + (transportRows?.n ?? 0) +
+    (evidence?.n ?? 0);
   if (removed > 0) {
     console.log(
       "Operational retention pruned",
@@ -710,7 +725,8 @@ export async function runOperationalRetention(db: SQL): Promise<boolean> {
       snapshots?.n ?? 0, "config snapshots,",
       rateWindows?.n ?? 0, "rate-limit windows,",
       replayRows?.n ?? 0, "replay rows,",
-      transportRows?.n ?? 0, "transport sessions",
+      transportRows?.n ?? 0, "transport sessions,",
+      evidence?.n ?? 0, "evidence rows",
     );
   }
   return removed > 0;

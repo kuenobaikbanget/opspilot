@@ -232,3 +232,197 @@ export function redactValue(value: unknown, options: RedactionOptions = {}): { v
 export function redact(text: string): string {
   return redactText(text).text;
 }
+
+// ---------------------------------------------------------------------------
+// Terminal-output sanitization and bounded data minimization.
+//
+// A compromised or buggy agent can emit ANSI escape sequences, terminal control
+// characters or NUL bytes inside diagnostic output. Those must never reach the
+// database, the UI, or an LLM prompt: escape sequences can rewrite terminal
+// screens, and control characters can confuse downstream parsers. Everything here
+// is deterministic and only ever records non-secret counters in
+// {@link SanitizationSummary} — raw content is never logged or summarized.
+// ---------------------------------------------------------------------------
+
+/**
+ * ANSI/VT escape sequences: CSI (`ESC [ ... final`), OSC (`ESC ] ... BEL|ST`),
+ * other two-character ESC sequences, and the 8-bit C1 CSI form.
+ */
+const ANSI_ESCAPE_PATTERN =
+  /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|\x9b[0-?]*[ -/]*[@-~]/g;
+
+/**
+ * C0 control characters except `\n` (0x0A) and `\t` (0x09), DEL (0x7F) and the C1
+ * range (U+0080–U+009F). In a decoded JS string these are single code points, so
+ * removing them can never corrupt multi-byte UTF-8 characters.
+ */
+const CONTROL_CHAR_PATTERN = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f]/g;
+const NON_NULL_CONTROL_CHAR_PATTERN = /[\x01-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f]/g;
+const NULL_BYTE_PATTERN = /\x00/g;
+
+/** Non-secret sanitization/minimization counters recorded alongside stored evidence. */
+export type SanitizationSummary = {
+  ansiEscapesRemoved: number;
+  controlCharsRemoved: number;
+  nullBytesRemoved: number;
+  linesBefore: number;
+  linesAfter: number;
+  bytesBefore: number;
+  bytesAfter: number;
+  truncated: boolean;
+  /** Diagnostic tool name when the text came from a tool result, else null. */
+  tool: string | null;
+};
+
+/** Empty summary; `tool` records where the text came from (non-secret metadata). */
+export function emptySanitizationSummary(tool: string | null = null): SanitizationSummary {
+  return {
+    ansiEscapesRemoved: 0,
+    controlCharsRemoved: 0,
+    nullBytesRemoved: 0,
+    linesBefore: 0,
+    linesAfter: 0,
+    bytesBefore: 0,
+    bytesAfter: 0,
+    truncated: false,
+    tool,
+  };
+}
+
+const encoder = new TextEncoder();
+
+/** UTF-8 byte length of a string without relying on Node's Buffer. */
+export function utf8ByteLength(text: string): number {
+  return encoder.encode(text).length;
+}
+
+/** Deterministic line count (`""` is zero lines, `"a\n"` is two). */
+export function countLines(text: string): number {
+  return text.length === 0 ? 0 : text.split("\n").length;
+}
+
+/**
+ * Strips ANSI escape sequences, terminal control characters (preserving `\n` and
+ * `\t`) and NUL bytes from untrusted text. Returns the cleaned text plus counters.
+ */
+export function sanitizeText(text: string): {
+  text: string;
+  ansiEscapesRemoved: number;
+  controlCharsRemoved: number;
+  nullBytesRemoved: number;
+} {
+  const ansiEscapesRemoved = (text.match(ANSI_ESCAPE_PATTERN) ?? []).length;
+  let output = text.replace(ANSI_ESCAPE_PATTERN, "");
+  const nullBytesRemoved = (output.match(NULL_BYTE_PATTERN) ?? []).length;
+  // Count remaining non-NUL controls directly after stripping ANSI escapes so NUL bytes
+  // inside OSC sequences never push controlCharsRemoved negative or undercount controls.
+  const controlCharsRemoved = (output.match(NON_NULL_CONTROL_CHAR_PATTERN) ?? []).length;
+  output = output.replace(CONTROL_CHAR_PATTERN, "");
+  return { text: output, ansiEscapesRemoved, controlCharsRemoved, nullBytesRemoved };
+}
+
+/**
+ * Deterministic whitespace normalization: CRLF/CR become LF, trailing spaces/tabs
+ * are removed per line, and runs of 3+ newlines collapse to a single blank line.
+ * Leading indentation and single tabs/spaces inside a line are preserved so aligned
+ * command output (df, ss, docker ps) stays readable.
+ */
+export function normalizeWhitespace(text: string): string {
+  return text
+    .replace(/\r\n?/g, "\n")
+    .replace(/[ \t]+$/gm, "")
+    .replace(/\n{3,}/g, "\n\n");
+}
+
+/** Hard input cap applied before per-tool minimization (chars, not bytes). */
+export const MAX_DIAGNOSTIC_INPUT_CHARS = 16_000;
+
+export type DiagnosticMinimizationRule = {
+  maxLines: number;
+  maxChars: number;
+  /** Which end of the output survives line capping: logs keep the newest (tail). */
+  keep: "head" | "tail";
+};
+
+/**
+ * Per-tool minimization rules so superfluous fields/excess lines are trimmed
+ * deterministically. Line caps are defense in depth on top of the agent's own caps.
+ */
+export const DIAGNOSTIC_MINIMIZATION_RULES: Record<string, DiagnosticMinimizationRule> = {
+  // journalctl output: newest lines matter most, so keep the tail.
+  recent_logs: { maxLines: 100, maxChars: 12_000, keep: "tail" },
+  // ss output: one header line plus one line per socket.
+  listening_ports: { maxLines: 64, maxChars: 8_000, keep: "head" },
+  // docker ps --format: one line per container.
+  docker_status: { maxLines: 64, maxChars: 8_000, keep: "head" },
+  // systemctl is-active: exactly one short word.
+  service_status: { maxLines: 1, maxChars: 200, keep: "head" },
+  // df -P: one header line plus one line per mount.
+  disk_usage: { maxLines: 33, maxChars: 8_000, keep: "head" },
+};
+
+export const DEFAULT_MINIMIZATION_RULE: DiagnosticMinimizationRule = { maxLines: 100, maxChars: 12_000, keep: "head" };
+
+/** Resolves the deterministic minimization rule for a diagnostic tool name. */
+export function diagnosticMinimizationRule(tool: string): DiagnosticMinimizationRule {
+  return DIAGNOSTIC_MINIMIZATION_RULES[tool] ?? DEFAULT_MINIMIZATION_RULE;
+}
+
+/**
+ * Sanitizes and minimizes one diagnostic tool output: strips ANSI/control/NUL,
+ * normalizes whitespace, then applies the per-tool line/char caps deterministically.
+ * Returns the minimized text plus a non-secret {@link SanitizationSummary}.
+ */
+export function minimizeDiagnosticOutput(content: string, tool: string): { text: string; summary: SanitizationSummary } {
+  const summary = emptySanitizationSummary(tool);
+  summary.bytesBefore = utf8ByteLength(content);
+  summary.linesBefore = countLines(content);
+
+  const rule = diagnosticMinimizationRule(tool);
+  let text =
+    content.length > MAX_DIAGNOSTIC_INPUT_CHARS
+      ? rule.keep === "tail"
+        ? content.slice(content.length - MAX_DIAGNOSTIC_INPUT_CHARS)
+        : content.slice(0, MAX_DIAGNOSTIC_INPUT_CHARS)
+      : content;
+  if (text.length < content.length) summary.truncated = true;
+
+  const sanitized = sanitizeText(text);
+  summary.ansiEscapesRemoved += sanitized.ansiEscapesRemoved;
+  summary.controlCharsRemoved += sanitized.controlCharsRemoved;
+  summary.nullBytesRemoved += sanitized.nullBytesRemoved;
+  text = normalizeWhitespace(sanitized.text);
+
+  const lines = text.length === 0 ? [] : text.split("\n");
+  if (lines.length > rule.maxLines) {
+    text = (rule.keep === "tail" ? lines.slice(lines.length - rule.maxLines) : lines.slice(0, rule.maxLines)).join("\n");
+    summary.truncated = true;
+  }
+  if (text.length > rule.maxChars) {
+    text = rule.keep === "tail" ? text.slice(text.length - rule.maxChars) : text.slice(0, rule.maxChars);
+    summary.truncated = true;
+  }
+
+  summary.linesAfter = countLines(text);
+  summary.bytesAfter = utf8ByteLength(text);
+  return { text, summary };
+}
+
+/**
+ * Sanitizes arbitrary incoming evidence text (any source, not just tool output):
+ * strips ANSI/control/NUL, normalizes whitespace. Callers layer `redactText` and
+ * their own size cap on top. Returns the cleaned text plus non-secret counters.
+ */
+export function sanitizeEvidenceText(content: string): { text: string; summary: SanitizationSummary } {
+  const summary = emptySanitizationSummary(null);
+  summary.bytesBefore = utf8ByteLength(content);
+  summary.linesBefore = countLines(content);
+  const sanitized = sanitizeText(content);
+  summary.ansiEscapesRemoved += sanitized.ansiEscapesRemoved;
+  summary.controlCharsRemoved += sanitized.controlCharsRemoved;
+  summary.nullBytesRemoved += sanitized.nullBytesRemoved;
+  const text = normalizeWhitespace(sanitized.text);
+  summary.linesAfter = countLines(text);
+  summary.bytesAfter = utf8ByteLength(text);
+  return { text, summary };
+}

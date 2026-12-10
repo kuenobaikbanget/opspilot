@@ -1,4 +1,4 @@
-import { parseEnrollRequest } from "@opspilot/contracts";
+import { MAX_WS_MESSAGE_BYTES, parseEnrollRequest } from "@opspilot/contracts";
 import { isDevLoopbackInstallEnabled, loadHttpsAgentInstaller, readAgentInstallConfig } from "./agent-install";
 import {
   agentAdminRoutes,
@@ -257,7 +257,9 @@ const server = Bun.serve<SocketData>({
     }
   },
   websocket: {
-    maxPayloadLength: 64 * 1024,
+    // Allow 1 KiB headroom above MAX_WS_MESSAGE_BYTES so socketMessage returns an explicit
+    // 1009 close frame for slightly oversized frames while Bun still hard-drops huge payloads.
+    maxPayloadLength: MAX_WS_MESSAGE_BYTES + 1024,
     sendPings: true,
     open(ws) {
       socketOpened(ws);
