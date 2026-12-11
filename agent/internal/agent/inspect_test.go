@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func shellQuote(s string) string {
@@ -404,6 +405,159 @@ func TestBoundDiagnosticContentRespectsKeepSemanticsAndUTF16Limit(t *testing.T) 
 		}
 		if !strings.HasPrefix(bounded, "🔥") || !strings.HasSuffix(bounded, "🔥") {
 			t.Fatalf("%s split a multi-byte UTF-8 rune", tool)
+		}
+	}
+}
+
+func TestTailByteCaptureWrapAndUTF8Boundary(t *testing.T) {
+	// Sequential writes crossing maxBytes wrap cleanly and drop split leading UTF-8 bytes.
+	capBuf := tailByteCapture{maxBytes: 6, drainCap: 100}
+	if _, err := capBuf.Write([]byte("🔥")); err != nil { // 4 bytes
+		t.Fatal(err)
+	}
+	if _, err := capBuf.Write([]byte("abcd")); err != nil { // total 8 bytes -> keeps last 6 bytes: 2 tail bytes of 🔥 + "abcd"
+		t.Fatal(err)
+	}
+	got := capBuf.String()
+	if got != "abcd" {
+		t.Fatalf("wrapped UTF-8 tail = %q, want %q", got, "abcd")
+	}
+
+	// Single write larger than maxBytes retains exact tail and marks wrapped.
+	big := tailByteCapture{maxBytes: 5, drainCap: 100}
+	if _, err := big.Write([]byte("0123456789")); err != nil {
+		t.Fatal(err)
+	}
+	if got := big.String(); got != "56789" {
+		t.Fatalf("oversized single write tail = %q, want %q", got, "56789")
+	}
+
+	// Exact maxBytes initial write does not strip valid leading bytes.
+	exact := tailByteCapture{maxBytes: 4, drainCap: 100}
+	if _, err := exact.Write([]byte("🔥")); err != nil {
+		t.Fatal(err)
+	}
+	if got := exact.String(); got != "🔥" {
+		t.Fatalf("exact write = %q, want %q", got, "🔥")
+	}
+
+	// Exceeding drainCap returns an error.
+	if _, err := exact.Write([]byte(strings.Repeat("x", 100))); err == nil {
+		t.Fatal("expected output cap exceeded error when drainCap exceeded")
+	}
+}
+
+func TestInspectDockerLogsLargeStderrAndStdoutPreservesTail(t *testing.T) {
+	t.Run("stderr_over_4KiB_succeeds", func(t *testing.T) {
+		bin := t.TempDir()
+		// Emit ~10 KiB purely on stderr (> workloadStderrCap 4 KiB).
+		script := `#!/bin/sh
+i=1
+while [ "$i" -le 50 ]; do
+  printf 'stderr-line-%04d: %0180d\n' "$i" 0 >&2
+  i=$((i + 1))
+done
+`
+		if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin)
+
+		ok, out := inspect(config{Docker: true}, diagnosticRequest{Tool: "docker_logs", Service: "storefront"})
+		if !ok {
+			t.Fatalf("docker_logs with >4KiB stderr failed: %q", out)
+		}
+		if !strings.Contains(out, "stderr-line-0001:") || !strings.Contains(out, "stderr-line-0050:") {
+			t.Fatalf("expected all 50 stderr lines (~10 KiB) preserved, got len=%d", len(out))
+		}
+	})
+
+	t.Run("combined_stdout_and_stderr_over_32KiB_keeps_tail", func(t *testing.T) {
+		bin := t.TempDir()
+		// Emit >45 KiB across stdout and stderr (> workloadOutputCap 32 KiB) with multi-byte UTF-8.
+		script := `#!/bin/sh
+printf 'OLD_STDOUT_PREFIX %0900d\n' 0
+printf 'OLD_STDERR_PREFIX %0900d\n' 0 >&2
+i=1
+while [ "$i" -le 50 ]; do
+  printf 'stdout-%04d 🔥 %0420d\n' "$i" 0
+  printf 'stderr-%04d 🔥 %0420d\n' "$i" 0 >&2
+  i=$((i + 1))
+done
+printf 'NEWEST_STDERR_TAIL\n' >&2
+`
+		if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin)
+
+		ok, out := inspect(config{Docker: true}, diagnosticRequest{Tool: "docker_logs", Service: "storefront"})
+		if !ok {
+			t.Fatalf("docker_logs with >32KiB combined output failed: %q", out)
+		}
+		if !utf8.ValidString(out) {
+			t.Fatal("docker_logs output is not valid UTF-8")
+		}
+		if utf16Len(out) > maxDiagnosticResultContentChars {
+			t.Fatalf("utf16Len = %d > %d", utf16Len(out), maxDiagnosticResultContentChars)
+		}
+		if strings.Contains(out, "OLD_STDOUT_PREFIX") || strings.Contains(out, "OLD_STDERR_PREFIX") {
+			t.Fatal("expected oldest stdout/stderr prefix to be trimmed")
+		}
+		if !strings.Contains(out, "stdout-0050") || !strings.Contains(out, "stderr-0050") || !strings.HasSuffix(out, "NEWEST_STDERR_TAIL\n") {
+			t.Fatalf("expected newest stdout/stderr tail preserved, tail=%q", out[max(0, len(out)-200):])
+		}
+	})
+
+	t.Run("preserves_failure_and_stderr_error", func(t *testing.T) {
+		bin := t.TempDir()
+		script := "#!/bin/sh\necho 'Error response from daemon: No such container: storefront' >&2\nexit 1\n"
+		if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin)
+
+		ok, out := inspect(config{Docker: true}, diagnosticRequest{Tool: "docker_logs", Service: "storefront"})
+		if ok || !strings.Contains(out, "No such container: storefront") {
+			t.Fatalf("expected failure with stderr error, got ok=%v out=%q", ok, out)
+		}
+	})
+}
+
+func TestInspectRecentLogsAndOOMEventsLargeOutputKeepsTail(t *testing.T) {
+	bin := t.TempDir()
+	// Emit ~40 KiB (> workloadOutputCap 32 KiB) so journalctl logs preserve the newest tail.
+	script := `#!/bin/sh
+printf 'OLD_JOURNAL_HEAD %0900d\n' 0
+i=1
+while [ "$i" -le 50 ]; do
+  printf '2026-12-11T16:00:00+0000 host unit[1]: line-%04d %0800d\n' "$i" 0
+  i=$((i + 1))
+done
+printf 'NEWEST_JOURNAL_TAIL\n'
+`
+	if err := os.WriteFile(filepath.Join(bin, "journalctl"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+
+	cfg := config{AllowedServices: map[string]bool{"nginx": true}}
+	for _, req := range []diagnosticRequest{
+		{Tool: "recent_logs", Service: "nginx"},
+		{Tool: "oom_events"},
+	} {
+		ok, out := inspect(cfg, req)
+		if !ok {
+			t.Fatalf("%s with >32KiB output failed: %q", req.Tool, out)
+		}
+		if utf16Len(out) > maxDiagnosticResultContentChars {
+			t.Fatalf("%s utf16Len = %d > %d", req.Tool, utf16Len(out), maxDiagnosticResultContentChars)
+		}
+		if strings.Contains(out, "OLD_JOURNAL_HEAD") {
+			t.Fatalf("%s did not trim oldest head", req.Tool)
+		}
+		if !strings.Contains(out, "line-0050") || !strings.HasSuffix(out, "NEWEST_JOURNAL_TAIL\n") {
+			t.Fatalf("%s did not preserve newest tail", req.Tool)
 		}
 	}
 }
