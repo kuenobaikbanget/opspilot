@@ -377,14 +377,14 @@
 
 @media (prefers-reduced-motion: reduce) {
   .overview-pressure-fill,
-  .overview-pressure-overrun {
+  .overview-pressure-overrun,
+  .overview-inventory-meter-fill {
     transition: none;
   }
 
   .overview-pressure-track[data-pressure-anim="play"] > .overview-pressure-fill,
   .overview-pressure-track[data-pressure-anim="play"] > .overview-pressure-overrun,
-  .overview-pressure-track[data-pressure-anim="play"] > .overview-pressure-marker,
-  .overview-inventory-row:not([data-ar-s]) .overview-inventory-meter-fill {
+  .overview-pressure-track[data-pressure-anim="play"] > .overview-pressure-marker {
     animation: none;
   }
 }
@@ -466,10 +466,7 @@
   width: clamp(0%, var(--usage, 0%), 100%);
   height: 100%;
   background: var(--overview-pressure-ink, var(--color-border-strong));
-}
-
-.overview-inventory-row:not([data-ar-s]) .overview-inventory-meter-fill {
-  animation: overview-pressure-clip-in 480ms steps(10, end) both;
+  transition: width 260ms steps(8, end);
 }
 
 .overview-risk-services {

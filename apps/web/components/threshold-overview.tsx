@@ -509,6 +509,7 @@ export function ThresholdOverview({
   const inspectorId = useId();
   const inspector = useRef<HTMLElement>(null);
   const inventoryHeading = useRef<HTMLHeadingElement>(null);
+  const autoSelectedHostId = useRef<string | null>(null);
   const loaded = fleet?.hosts.length ?? 0;
   const cached = Boolean(fleet && fleetError);
 
@@ -557,9 +558,21 @@ export function ThresholdOverview({
 
   const selectedEndpointId = selection?.kind === "endpoint" ? selection.id : undefined;
   const selectedEndpoint = endpointRows?.find(({ endpoint }) => endpoint.id === selectedEndpointId);
-  const selectedRisk = selectedEndpointId === undefined
-    ? risks.find(({ host }) => host.id === selection?.id) ?? risks[0]
+  const explicitRisk = selectedEndpointId === undefined && selection?.kind === "host"
+    ? risks.find(({ host }) => host.id === selection.id)
     : undefined;
+  if (explicitRisk) autoSelectedHostId.current = explicitRisk.host.id;
+  const stickyRisk = selectedEndpointId === undefined && !explicitRisk && autoSelectedHostId.current
+    ? risks.find(({ host }) => host.id === autoSelectedHostId.current)
+    : undefined;
+  const selectedRisk = selectedEndpointId === undefined
+    ? explicitRisk ?? stickyRisk ?? risks[0]
+    : undefined;
+  if (selectedRisk && !autoSelectedHostId.current) {
+    autoSelectedHostId.current = selectedRisk.host.id;
+  } else if (!risks.length) {
+    autoSelectedHostId.current = null;
+  }
   const matchingIncidents = selectedRisk ? incidents.filter(i =>
     i.agent_id === selectedRisk.host.id && i.category === categoryForResource(selectedRisk.reading.key),
   ) : [];
