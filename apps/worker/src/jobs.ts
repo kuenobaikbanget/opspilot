@@ -1,5 +1,15 @@
 import type { SQL } from "bun";
-import { generateDiagnosis, generateDiagnosisWithUsage, supportsEmbeddings, generateEmbedding, type GeneratedEmbedding, type ProviderConnection } from "@opspilot/ai";
+import {
+  generateDiagnosis,
+  generateDiagnosisWithUsage,
+  MAX_DIAGNOSIS_EVIDENCE_ITEMS,
+  scoreEvidenceRelevance,
+  sortScoredEvidence,
+  supportsEmbeddings,
+  generateEmbedding,
+  type GeneratedEmbedding,
+  type ProviderConnection,
+} from "@opspilot/ai";
 import { decryptProviderKey, ProviderCredentialError } from "@opspilot/ai/credentials";
 import { ProviderError, type ProviderErrorCode } from "@opspilot/ai/provider-http";
 import type { InvestigationMemoryAttribution, ProviderProtocol, RetrievedMemoryItem } from "@opspilot/contracts";
@@ -408,8 +418,24 @@ export async function runOneInvestigation(
       await db.begin((tx) => failInvestigation(tx, job, { code: "provider_unavailable", httpStatus: null }, workerId, retryBackoffMs));
       return true;
     }
-    const evidence = await db<Parameters<typeof generateDiagnosis>[2]>`SELECT id,source,content FROM evidence
-      WHERE incident_id=${job.incident_id} ORDER BY created_at DESC LIMIT 12`;
+    const rawEvidence = await db<{ id: string; source: string; content: string; created_at: Date | string | null }[]>`SELECT id,source,content,created_at FROM evidence
+      WHERE incident_id=${job.incident_id} ORDER BY created_at DESC LIMIT 50`;
+    // Score and deterministically rank evidence before applying the prompt cap so
+    // all planned probes and the highest-signal trigger evidence reach the model.
+    const scoredEvidence = sortScoredEvidence(
+      scoreEvidenceRelevance(
+        incident,
+        rawEvidence.map((item) => ({
+          id: item.id,
+          source: item.source,
+          content: item.content,
+          created_at: item.created_at instanceof Date ? item.created_at.toISOString() : (item.created_at ?? null),
+        })),
+      ),
+    );
+    const evidence = scoredEvidence
+      .slice(0, MAX_DIAGNOSIS_EVIDENCE_ITEMS)
+      .map(({ id, source, content }) => ({ id, source, content }));
     // Hybrid retrieval (FTS always; vector/RRF when embeddings are enabled and the
     // provider supports them) over canonical memories only — merged duplicates are
     // never candidates. A retrieval failure is stored on the attempt; an empty list

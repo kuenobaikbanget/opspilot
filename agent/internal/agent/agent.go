@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -21,6 +22,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 )
@@ -329,8 +331,16 @@ func readConfig() config {
 			allowed[s] = true
 		}
 	}
+	// The explicitly opted-in systemd unit is a local operator decision, so it is
+	// always allowlisted for service_status/recent_logs diagnostics when it is set
+	// and valid. This only adds that one unit; every other service still requires an
+	// explicit OPSPILOT_ALLOWED_SERVICES entry and un-allowlisted names stay rejected.
+	unit := os.Getenv("OPSPILOT_SYSTEMD_UNIT")
+	if systemdUnitName.MatchString(unit) {
+		allowed[unit] = true
+	}
 	statePath := env("OPSPILOT_AGENT_STATE_PATH", filepath.Join(home, ".local", "share", "opspilot-agent", "identity.json"))
-	return config{HubURL: strings.TrimRight(env("OPSPILOT_HUB_URL", "http://localhost:3001"), "/"), StatePath: statePath, ProcRoot: env("OPSPILOT_PROC_ROOT", "/proc"), DiskPath: env("OPSPILOT_DISK_PATH", "/"), Interval: time.Duration(seconds) * time.Second, AllowedServices: allowed, ConfigFiles: splitCSV(env("OPSPILOT_CONFIG_FILES", "")), ConfigDiffs: env("OPSPILOT_CONFIG_DIFFS", "false") == "true", Docker: env("OPSPILOT_ENABLE_DOCKER", "false") == "true", WorkloadDocker: env("OPSPILOT_WORKLOADS_DOCKER", "false") == "true", WorkloadSystemd: env("OPSPILOT_WORKLOADS_SYSTEMD", "false") == "true", SystemdUnit: os.Getenv("OPSPILOT_SYSTEMD_UNIT"),
+	return config{HubURL: strings.TrimRight(env("OPSPILOT_HUB_URL", "http://localhost:3001"), "/"), StatePath: statePath, ProcRoot: env("OPSPILOT_PROC_ROOT", "/proc"), DiskPath: env("OPSPILOT_DISK_PATH", "/"), Interval: time.Duration(seconds) * time.Second, AllowedServices: allowed, ConfigFiles: splitCSV(env("OPSPILOT_CONFIG_FILES", "")), ConfigDiffs: env("OPSPILOT_CONFIG_DIFFS", "false") == "true", Docker: env("OPSPILOT_ENABLE_DOCKER", "false") == "true", WorkloadDocker: env("OPSPILOT_WORKLOADS_DOCKER", "false") == "true", WorkloadSystemd: env("OPSPILOT_WORKLOADS_SYSTEMD", "false") == "true", SystemdUnit: unit,
 		QueuePath:       env("OPSPILOT_QUEUE_PATH", filepath.Join(filepath.Dir(statePath), "queue.jsonl")),
 		MaxQueueEntries: clampInt(env("OPSPILOT_QUEUE_MAX_ENTRIES", "2000"), 1, 100_000, 2000),
 		MaxQueueAge:     time.Duration(clampInt(env("OPSPILOT_QUEUE_MAX_AGE_SECONDS", "86400"), 60, 604_800, 86_400)) * time.Second,
@@ -939,7 +949,8 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 			request := diagnosticRequest{Type: envelope.Type, RequestID: envelope.RequestID, Tool: envelope.Tool, Service: envelope.Service}
 			go func(r diagnosticRequest) {
 				ok, out := inspect(cfg, r)
-				res := diagnosticResult{Type: "diagnostic_result", RequestID: r.RequestID, Tool: r.Tool, Ok: ok, Content: redact(out)}
+				content := boundDiagnosticContent(r.Tool, redact(out), maxDiagnosticResultContentChars)
+				res := diagnosticResult{Type: "diagnostic_result", RequestID: r.RequestID, Tool: r.Tool, Ok: ok, Content: content}
 				if err := conn.send(res); err != nil {
 					log.Printf("result send failed: %v", err)
 				}
@@ -964,6 +975,261 @@ func sample(cfg config, cpu *cpuSampler) (telemetry, bool) {
 		return telemetry{}, false
 	}
 	return telemetry{Type: "telemetry", Timestamp: time.Now().UTC().Format(time.RFC3339), CPUPercent: cpuPct, MemoryPercent: mem, DiskPercent: disk, NetworkRxBytes: rx, NetworkTxBytes: tx, UptimeSeconds: up, ConfigHashes: configHashes(cfg.ConfigFiles)}, true
+}
+
+const (
+	// maxDiagnosticResultContentChars matches MAX_DIAGNOSTIC_RESULT_CONTENT_CHARS in @opspilot/contracts (UTF-16 code units).
+	maxDiagnosticResultContentChars = 16000
+	// topProcessesMaxLines matches DIAGNOSTIC_MINIMIZATION_RULES.top_processes.maxLines.
+	topProcessesMaxLines = 64
+	// topProcessesDrainCap bounds total stdout drained from ps before aborting.
+	topProcessesDrainCap = 4 * 1024 * 1024
+	// logTailDrainCap bounds total stdout+stderr drained from log tools before aborting.
+	logTailDrainCap = 4 * 1024 * 1024
+)
+
+func runTimedDiagnosticCommand(stdout, stderr io.Writer, args ...string) error {
+	if len(args) == 0 {
+		return errors.New("no command")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), workloadCmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	cmd.Env = []string{"LC_ALL=C"}
+	cmd.WaitDelay = 100 * time.Millisecond
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	err := cmd.Run()
+	if ctx.Err() == context.DeadlineExceeded {
+		return context.DeadlineExceeded
+	}
+	return err
+}
+
+// tailByteCapture retains the trailing maxBytes written to it while draining up
+// to drainCap total bytes so log commands with large stdout or stderr succeed
+// without tripping boundedOutput's early cap error.
+type tailByteCapture struct {
+	mu       sync.Mutex
+	buf      []byte
+	maxBytes int
+	pos      int
+	wrapped  bool
+	drained  int
+	drainCap int
+}
+
+func (t *tailByteCapture) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	origLen := len(p)
+	if t.drained+origLen > t.drainCap {
+		return 0, errors.New("output cap exceeded")
+	}
+	t.drained += origLen
+	if origLen == 0 || t.maxBytes <= 0 {
+		return origLen, nil
+	}
+	if origLen >= t.maxBytes {
+		if origLen > t.maxBytes || t.pos > 0 || t.wrapped {
+			t.wrapped = true
+		}
+		if len(t.buf) < t.maxBytes {
+			t.buf = make([]byte, t.maxBytes)
+		}
+		copy(t.buf, p[origLen-t.maxBytes:])
+		t.pos = 0
+		return origLen, nil
+	}
+	if !t.wrapped {
+		if len(t.buf)+origLen <= t.maxBytes {
+			t.buf = append(t.buf, p...)
+			t.pos = len(t.buf) % t.maxBytes
+			return origLen, nil
+		}
+		if len(t.buf) < t.maxBytes {
+			full := make([]byte, t.maxBytes)
+			copy(full, t.buf)
+			t.pos = len(t.buf)
+			t.buf = full
+		}
+	}
+	t.wrapped = true
+	n := copy(t.buf[t.pos:], p)
+	if n < origLen {
+		copy(t.buf, p[n:])
+		t.pos = origLen - n
+	} else {
+		t.pos = (t.pos + n) % t.maxBytes
+	}
+	return origLen, nil
+}
+
+func (t *tailByteCapture) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.wrapped {
+		return string(t.buf)
+	}
+	out := make([]byte, len(t.buf))
+	n := copy(out, t.buf[t.pos:])
+	copy(out[n:], t.buf[:t.pos])
+	// Wrapping can cut inside a multi-byte UTF-8 rune; drop leading continuation
+	// bytes so valid UTF-8 output stays intact at the start.
+	skip := 0
+	for skip < len(out) && skip < utf8.UTFMax-1 && (out[skip]&0xC0) == 0x80 {
+		skip++
+	}
+	return string(out[skip:])
+}
+
+// runTailBoundedCommand executes a fixed non-shell command with a 5s deadline,
+// routing stdout and stderr through a shared tail ring buffer bounded to
+// maxUTF16 UTF-16 code units while draining up to logTailDrainCap bytes.
+// Sharing one writer prevents container stderr logs (e.g. docker logs) from
+// tripping workloadStderrCap and preserves interleaved write ordering.
+func runTailBoundedCommand(maxUTF16 int, args ...string) (bool, string) {
+	bufCap := maxUTF16 * utf8.UTFMax
+	if bufCap <= 0 {
+		bufCap = maxDiagnosticResultContentChars * utf8.UTFMax
+	}
+	capture := tailByteCapture{maxBytes: bufCap, drainCap: logTailDrainCap}
+	err := runTimedDiagnosticCommand(&capture, &capture, args...)
+	text := boundTailUTF16(capture.String(), maxUTF16)
+	if err != nil {
+		return false, fmt.Sprintf("%v: %s", err, text)
+	}
+	return true, text
+}
+
+// headLineCapture writes at most maxLines newline-terminated lines and maxBytes
+// into buf, then discards remaining writes up to drainCap so commands like ps on
+// busy hosts exit cleanly instead of failing with an output-cap error.
+type headLineCapture struct {
+	buf      bytes.Buffer
+	lines    int
+	maxLines int
+	maxBytes int
+	drained  int
+	drainCap int
+	full     bool
+}
+
+func (h *headLineCapture) Write(p []byte) (int, error) {
+	origLen := len(p)
+	if h.drained+origLen > h.drainCap {
+		return 0, errors.New("output cap exceeded")
+	}
+	h.drained += origLen
+	if h.full {
+		return origLen, nil
+	}
+	for len(p) > 0 {
+		remaining := h.maxBytes - h.buf.Len()
+		if remaining <= 0 || h.lines >= h.maxLines {
+			h.full = true
+			return origLen, nil
+		}
+		idx := bytes.IndexByte(p, '\n')
+		if idx == -1 {
+			chunk := p
+			if len(chunk) > remaining {
+				chunk = chunk[:remaining]
+				h.full = true
+			}
+			h.buf.Write(chunk)
+			break
+		}
+		line := p[:idx+1]
+		if len(line) > remaining {
+			h.buf.Write(line[:remaining])
+			h.full = true
+			break
+		}
+		h.buf.Write(line)
+		h.lines++
+		p = p[idx+1:]
+		if h.lines >= h.maxLines {
+			h.full = true
+			break
+		}
+	}
+	return origLen, nil
+}
+
+// runHeadBoundedCommand executes a fixed non-shell command with a 5s deadline,
+// capturing at most maxLines lines / maxBytes of stdout while safely draining
+// remaining stdout up to topProcessesDrainCap so unbounded commands like ps
+// succeed on busy hosts.
+func runHeadBoundedCommand(maxLines, maxBytes int, args ...string) (bool, string) {
+	stdout := headLineCapture{maxLines: maxLines, maxBytes: maxBytes, drainCap: topProcessesDrainCap}
+	var stderr boundedOutput
+	stderr.cap = workloadStderrCap
+	err := runTimedDiagnosticCommand(&stdout, &stderr, args...)
+	text := stdout.buf.String()
+	if stderrText := stderr.buf.String(); stderrText != "" {
+		if text != "" && !strings.HasSuffix(text, "\n") {
+			text += "\n"
+		}
+		text += stderrText
+	}
+	if err != nil {
+		return false, fmt.Sprintf("%v: %s", err, text)
+	}
+	return true, text
+}
+
+func topProcesses() (bool, string) {
+	return runHeadBoundedCommand(topProcessesMaxLines, maxDiagnosticResultContentChars, "ps", "-eo", "pid,ppid,comm,%cpu,%mem", "--sort=-%cpu")
+}
+
+func utf16UnitsForRune(r rune) int {
+	if r > 0xFFFF {
+		return 2
+	}
+	return 1
+}
+
+func boundTailUTF16(content string, maxUTF16 int) string {
+	if maxUTF16 <= 0 {
+		return ""
+	}
+	units := 0
+	start := len(content)
+	for start > 0 {
+		r, size := utf8.DecodeLastRuneInString(content[:start])
+		u := utf16UnitsForRune(r)
+		if units+u > maxUTF16 {
+			break
+		}
+		units += u
+		start -= size
+	}
+	return content[start:]
+}
+
+// boundDiagnosticContent caps diagnostic content to maxUTF16 UTF-16 code units
+// (matching JS string.length checked by Hub parseDiagnosticResult) on valid UTF-8
+// rune boundaries, keeping the tail for log tools and the head for table/status tools.
+func boundDiagnosticContent(tool, content string, maxUTF16 int) string {
+	if maxUTF16 <= 0 {
+		return ""
+	}
+	if tool == "recent_logs" || tool == "oom_events" || tool == "docker_logs" {
+		return boundTailUTF16(content, maxUTF16)
+	}
+	units := 0
+	end := 0
+	for end < len(content) {
+		r, size := utf8.DecodeRuneInString(content[end:])
+		u := utf16UnitsForRune(r)
+		if units+u > maxUTF16 {
+			break
+		}
+		units += u
+		end += size
+	}
+	return content[:end]
 }
 
 // commandResult runs one diagnostic or unit query through the bounded executor.
@@ -995,6 +1261,24 @@ func inspect(cfg config, r diagnosticRequest) (bool, string) {
 		}
 		return commandResult("docker", "ps", "--format", "{{.Names}} {{.Status}} {{.Ports}}")
 	}
+	if r.Tool == "top_processes" {
+		return topProcesses()
+	}
+	if r.Tool == "oom_events" {
+		return runTailBoundedCommand(maxDiagnosticResultContentChars, "journalctl", "-k", "--since", "-30min", "-n", "40", "--no-pager", "--output", "short-iso")
+	}
+	if r.Tool == "docker_logs" {
+		if !cfg.Docker {
+			return false, "Docker inspection disabled by agent configuration"
+		}
+		// The container name is the only variable and must match the strict
+		// dockerContainerName pattern, so a leading "-" (option injection into
+		// `docker logs`) or any unsafe character is rejected before execution.
+		if !dockerContainerName.MatchString(r.Service) {
+			return false, "Invalid container name"
+		}
+		return runTailBoundedCommand(maxDiagnosticResultContentChars, "docker", "logs", "--tail", "50", "--since", "15m", r.Service)
+	}
 	if r.Tool == "service_status" || r.Tool == "recent_logs" {
 		if !cfg.AllowedServices[r.Service] {
 			return false, "Service not allowlisted"
@@ -1002,7 +1286,7 @@ func inspect(cfg config, r diagnosticRequest) (bool, string) {
 		if r.Tool == "service_status" {
 			return commandResult("systemctl", "is-active", r.Service)
 		}
-		return commandResult("journalctl", "-u", r.Service, "--since", "-15min", "-n", "50", "--no-pager", "--output", "short-iso")
+		return runTailBoundedCommand(maxDiagnosticResultContentChars, "journalctl", "-u", r.Service, "--since", "-15min", "-n", "50", "--no-pager", "--output", "short-iso")
 	}
 	return false, "Unknown diagnostic tool"
 }

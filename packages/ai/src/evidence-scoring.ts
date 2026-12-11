@@ -45,16 +45,16 @@ const ERROR_INDICATORS = [
 ] as const;
 
 /** Sources whose tool output is generally most diagnostic, ranked first. */
-const PRIORITY_SOURCES = new Set(["recent_logs", "service_status"]);
+const PRIORITY_SOURCES = new Set(["recent_logs", "service_status", "docker_logs"]);
 
 /** Evidence sources whose subject area should match the incident category. */
 const CATEGORY_SOURCES: Record<string, string[]> = {
   disk: ["disk_usage", "disk", "disk_space", "df"],
   config_drift: ["config_hash", "config", "drift"],
-  service: ["service_status", "recent_logs", "listening_ports", "docker_status"],
-  cpu: ["service_status", "recent_logs", "listening_ports", "docker_status"],
-  memory: ["service_status", "recent_logs", "listening_ports", "docker_status"],
-  manual: ["service_status", "recent_logs", "listening_ports", "disk_usage"],
+  service: ["service_status", "recent_logs", "docker_logs", "listening_ports", "docker_status", "top_processes", "oom_events"],
+  cpu: ["service_status", "recent_logs", "docker_logs", "listening_ports", "docker_status", "top_processes", "oom_events"],
+  memory: ["service_status", "recent_logs", "docker_logs", "listening_ports", "docker_status", "top_processes", "oom_events"],
+  manual: ["service_status", "recent_logs", "docker_logs", "listening_ports", "disk_usage", "top_processes", "oom_events"],
 };
 
 const STOPWORDS = new Set([
@@ -72,6 +72,12 @@ const WEIGHTS = {
   errorSignalPerIndicator: 8,
   errorSignalMax: 24,
 } as const;
+
+/** Normalizes a stored evidence source name by stripping any `tool:` prefix. */
+function normalizeSourceName(source: string): string {
+  const lower = source.trim().toLowerCase();
+  return lower.startsWith("tool:") ? lower.slice("tool:".length) : lower;
+}
 
 /** Lowercased alphanumeric tokens with stopwords and single characters removed. */
 function tokenize(text: string): string[] {
@@ -126,14 +132,16 @@ export function scoreEvidenceRelevance(
       score += Math.min(WEIGHTS.errorSignalMax, indicators.length * WEIGHTS.errorSignalPerIndicator);
     }
 
+    const normalizedSource = normalizeSourceName(item.source);
+
     // Source relevance to the incident category.
-    if (categorySources.some((source) => item.source.toLowerCase().includes(source))) {
+    if (categorySources.some((source) => normalizedSource.includes(source))) {
       signals.push("category_match");
       score += WEIGHTS.categoryMatch;
     }
 
     // Generally diagnostic sources, ranked first regardless of category.
-    if (PRIORITY_SOURCES.has(item.source.toLowerCase())) {
+    if (PRIORITY_SOURCES.has(normalizedSource)) {
       signals.push("source_priority");
       score += WEIGHTS.sourcePriority;
     }

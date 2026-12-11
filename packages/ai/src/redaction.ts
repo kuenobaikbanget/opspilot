@@ -359,6 +359,12 @@ export const DIAGNOSTIC_MINIMIZATION_RULES: Record<string, DiagnosticMinimizatio
   service_status: { maxLines: 1, maxChars: 200, keep: "head" },
   // df -P: one header line plus one line per mount.
   disk_usage: { maxLines: 33, maxChars: 8_000, keep: "head" },
+  // ps sorted by CPU: the most CPU-hungry processes are first, so keep the head.
+  top_processes: { maxLines: 64, maxChars: 8_000, keep: "head" },
+  // journalctl kernel output: newest lines matter most, so keep the tail.
+  oom_events: { maxLines: 100, maxChars: 12_000, keep: "tail" },
+  // docker logs: newest lines matter most, so keep the tail.
+  docker_logs: { maxLines: 100, maxChars: 12_000, keep: "tail" },
 };
 
 export const DEFAULT_MINIMIZATION_RULE: DiagnosticMinimizationRule = { maxLines: 100, maxChars: 12_000, keep: "head" };

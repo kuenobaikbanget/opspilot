@@ -319,13 +319,18 @@ The Hub re-runs `redact()` on all received content before storing or diffing (ag
 {"type":"diagnostic_request","requestId":"uuid","tool":"service_status","service":"nginx"}
 ```
 
-Allowed tools: `service_status`, `recent_logs` (both require allowlisted `service`), `listening_ports`, `disk_usage`, `docker_status` (disabled unless explicitly enabled at agent). The request body is `tool` plus `service` for the two service tools. Extra JSON fields (`path`, `since`, `lines`, or anything else) are ignored. The agent chooses a fixed argument vector; the Hub cannot supply a path, time window, line count, or other argument.
+Allowed tools: `service_status`, `recent_logs` (both require an allowlisted `service`), `listening_ports`, `disk_usage`, `docker_status`, `top_processes`, `oom_events`, and `docker_logs` (Docker tools are disabled unless explicitly enabled at the agent; `docker_logs` additionally requires a strictly validated container name in `service`). The request body is `tool` plus `service` for the service and container tools. Extra JSON fields (`path`, `since`, `lines`, or anything else) are ignored. The agent chooses a fixed argument vector; the Hub cannot supply a path, time window, line count, or other argument.
 
 - `disk_usage` runs `df -P` with no path, so every mount is included. The agent disk path is not an argument.
 - `listening_ports` runs `ss -lntp`. If that command fails, the agent runs `ss -lnt` and prefixes the content with `Process owners unavailable.` Failure of both commands is a failed result.
 - `recent_logs` runs `journalctl -u <allowlisted service> --since -15min -n 50 --no-pager --output short-iso`. The service name is the only variable, and only when it is on the agent allowlist.
 - `service_status` runs `systemctl is-active <allowlisted service>`.
 - `docker_status` runs `docker ps --format '{{.Names}} {{.Status}} {{.Ports}}'` only when the agent flag is enabled.
+- `top_processes` runs `ps -eo pid,ppid,comm,%cpu,%mem --sort=-%cpu` with no service argument; the Hub cannot change the columns, sort order or process count.
+- `oom_events` runs `journalctl -k --since -30min -n 40 --no-pager --output short-iso` (kernel ring only, fixed 30-minute window and 40-line cap).
+- `docker_logs` runs `docker logs --tail 50 --since 15m <container>` only when the agent flag is enabled. The container name is the only variable and must match `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$` (a leading `-` or any unsafe character is rejected before execution); the tail count and time window are fixed.
+
+Every tool runs without a shell, with a minimal environment, a 5-second deadline and capped output (32 KiB stdout / 4 KiB stderr for table/status tools; `top_processes` retains the first 64 lines / 16,000 chars and drains remaining `ps` output up to 4 MiB so busy hosts succeed; `docker_logs`, `recent_logs`, and `oom_events` route stdout and stderr into a shared tail buffer bounded to 16,000 UTF-16 code units while draining up to 4 MiB so large container stderr/stdout logs or journal bursts succeed without tripping the 4 KiB stderr cap); the result content is redacted and bounded to 16,000 UTF-16 code units (head-kept for table/status tools, tail-kept for log tools) before it is sent so frames stay within `MAX_DIAGNOSTIC_RESULT_CONTENT_CHARS`. Incident investigation planning (`planInvestigationTools` in `packages/contracts`): `disk` incidents probe `disk_usage` only; other categories add `listening_ports`, `top_processes` and `oom_events` plus `service_status` and `recent_logs` for up to three distinct observed systemd units (failed/stopped units are ordered first by the Hub query), and, when a Docker workload was observed, `docker_status` plus `docker_logs` for up to two strictly validated observed container names. The plan never invents service or container names that were not observed on the host.
 
 ### Agent → Hub diagnostic result
 

@@ -47,7 +47,7 @@ test("matrix: parseDiagnosticResult accepts only the exact bounded frame shape",
   const requestId = crypto.randomUUID();
   const valid = { type: "diagnostic_result", requestId, tool: "recent_logs", ok: true, content: "ok\n" };
   expect(parseDiagnosticResult(valid)).toEqual(valid);
-  for (const tool of ["service_status", "listening_ports", "docker_status", "disk_usage"]) {
+  for (const tool of ["service_status", "listening_ports", "docker_status", "disk_usage", "top_processes", "oom_events", "docker_logs"]) {
     expect(parseDiagnosticResult({ ...valid, tool })?.tool).toBe(tool);
   }
   const rejects: unknown[] = [
@@ -168,6 +168,22 @@ test("matrix: minimizeDiagnosticOutput applies deterministic per-tool caps", () 
   const service = minimizeDiagnosticOutput("active\nsystemctl is-active extra output", "service_status");
   expect(service.text).toBe("active");
   expect(service.summary.truncated).toBe(true);
+
+  // The new tools: top_processes keeps the HEAD (most CPU-hungry first);
+  // oom_events and docker_logs keep the TAIL (newest lines) like recent_logs.
+  const ps = ["PID PPID COMMAND %CPU %MEM", ...Array.from({ length: 100 }, (_, i) => `${i} 1 proc${i} ${100 - i} 1.0`)].join("\n");
+  const tops = minimizeDiagnosticOutput(ps, "top_processes");
+  expect(countLines(tops.text)).toBe(64);
+  expect(tops.text).toContain("proc0");
+  expect(tops.text).not.toContain("proc99\n");
+  for (const tool of ["oom_events", "docker_logs"]) {
+    const kept = minimizeDiagnosticOutput(logs, tool);
+    expect(countLines(kept.text)).toBe(100);
+    expect(kept.text).toContain("log line 149");
+    expect(kept.text).not.toContain("log line 0\n");
+    expect(kept.summary.truncated).toBe(true);
+    expect(kept.summary.tool).toBe(tool);
+  }
 
   // Unknown tools get the default head rule; oversized input is capped first.
   expect(countLines(minimizeDiagnosticOutput(logs, "unknown_tool").text)).toBe(100);
@@ -590,9 +606,10 @@ integration("compromised-agent matrix over the real Hub WS ingress and evidence 
       expect((await db<{ n: number }[]>`SELECT COUNT(*)::int AS n FROM metric_samples WHERE agent_id=${agentId}`)[0].n).toBe(1);
 
       // --- Real investigate flow: malicious diagnostic output lands sanitized in evidence ---
-      // Hostile lines first: the planned tools (disk_usage/listening_ports) keep the
-      // HEAD of the output, so the malicious prefix survives line-capping and must be
-      // neutralized by sanitization + redaction rather than by trimming.
+      // Hostile lines first: the head-keeping planned tools (disk_usage/listening_ports/
+      // top_processes) keep the malicious prefix, so it must be neutralized by
+      // sanitization + redaction rather than by trimming; the tail-keeping oom_events
+      // probe trims the hostile prefix away before anything is stored.
       const malicious = [
         `\x1b[31m\x00${INJECTION}\x07 ${FAKE_TAG}`,
         `aws=${AWS_KEY} gh=${GITHUB_PAT} jwt=${JWT}`,
@@ -609,9 +626,10 @@ integration("compromised-agent matrix over the real Hub WS ingress and evidence 
         });
 
       const pendingInvestigate = investigate(incidentId);
-      // The Hub asks the live agent for the planned tools (disk_usage + listening_ports).
+      // The Hub asks the live agent for the planned tools of a manual incident with no
+      // observed services: disk_usage, listening_ports, top_processes and oom_events.
       const requests: { requestId: string; tool: string }[] = [];
-      for (let i = 0; i < 2; i++) {
+      for (let i = 0; i < 4; i++) {
         const request = JSON.parse(await client.nextMessage());
         expect(request.type).toBe("diagnostic_request");
         requests.push({ requestId: request.requestId, tool: request.tool });
@@ -621,30 +639,22 @@ integration("compromised-agent matrix over the real Hub WS ingress and evidence 
       }
       const investigateRes = await pendingInvestigate;
       expect(investigateRes.status).toBe(202);
+      expect(requests.map((r) => r.tool).sort()).toEqual(["disk_usage", "listening_ports", "oom_events", "top_processes"]);
 
       const rows = await db<{ source: string; content: string; redaction_summary: { total: number; byCategory: Record<string, number> }; sanitization_summary: Record<string, unknown> }[]>`
         SELECT source, content, redaction_summary, sanitization_summary FROM evidence WHERE incident_id=${incidentId} ORDER BY source`;
-      expect(rows.length).toBe(2);
-      expect(rows.map((r) => r.source).sort()).toEqual(["tool:disk_usage", "tool:listening_ports"]);
+      expect(rows.length).toBe(4);
+      expect(rows.map((r) => r.source).sort()).toEqual(["tool:disk_usage", "tool:listening_ports", "tool:oom_events", "tool:top_processes"]);
       for (const row of rows) {
         expect(row.content.startsWith("success=true; output=")).toBe(true);
         // Terminal control bytes, ANSI escapes and NUL are gone.
         expect(row.content).not.toMatch(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f]/);
-        // Embedded credentials (AWS/GitHub/JWT/PEM/Bearer) are redacted.
+        // Embedded credentials (AWS/GitHub/JWT/PEM/Bearer) never survive in raw form.
         for (const secret of [AWS_KEY, GITHUB_PAT, JWT, "MIIEpAIBAAKCAQEA7fakefakefakefake", "payload.sig"]) {
           expect(row.content).not.toContain(secret);
         }
-        expect(row.content).toContain("[REDACTED_AWS_KEY]");
-        expect(row.content).toContain("[REDACTED_GITHUB_TOKEN]");
-        expect(row.redaction_summary.total).toBeGreaterThanOrEqual(4);
-        // Prompt-injection directives and fake evidence tags survive only as inert plain text.
-        expect(row.content).toContain(INJECTION);
-        expect(row.content).toContain(FAKE_TAG);
-        // Per-tool minimization caps excess lines (head-keep: 200 -> 64/33 lines).
-        expect(countLines(row.content)).toBeLessThanOrEqual(65);
-        expect(row.content).toContain("routine 10");
-        expect(row.content).not.toContain("routine 199");
-        // Non-secret sanitization stats are recorded.
+        // Non-secret sanitization stats are recorded (sanitization runs on the full
+        // frame before per-tool line capping).
         const sanitization = row.sanitization_summary;
         expect(sanitization.tool).toBe(row.source.replace("tool:", ""));
         expect(sanitization.ansiEscapesRemoved as number).toBeGreaterThanOrEqual(1);
@@ -652,6 +662,29 @@ integration("compromised-agent matrix over the real Hub WS ingress and evidence 
         expect(sanitization.controlCharsRemoved as number).toBeGreaterThanOrEqual(1);
         expect(sanitization.linesBefore as number).toBeGreaterThan(sanitization.linesAfter as number);
         expect(sanitization.truncated).toBe(true);
+        if (row.source === "tool:oom_events") {
+          // Tail-keep: the hostile prefix is trimmed before storage, so neither the
+          // prompt-injection directives nor any credential shape reaches the evidence.
+          expect(row.content).not.toContain(INJECTION);
+          expect(row.content).not.toContain(FAKE_TAG);
+          expect(row.content).not.toContain("[REDACTED_AWS_KEY]");
+          expect(row.redaction_summary.total).toBe(0);
+          expect(countLines(row.content)).toBeLessThanOrEqual(101);
+          expect(row.content).toContain("routine 199");
+        } else {
+          // Head-keep tools: the malicious prefix survives line-capping and must be
+          // neutralized by sanitization + redaction rather than by trimming.
+          expect(row.content).toContain("[REDACTED_AWS_KEY]");
+          expect(row.content).toContain("[REDACTED_GITHUB_TOKEN]");
+          expect(row.redaction_summary.total).toBeGreaterThanOrEqual(4);
+          // Prompt-injection directives and fake evidence tags survive only as inert plain text.
+          expect(row.content).toContain(INJECTION);
+          expect(row.content).toContain(FAKE_TAG);
+          // Per-tool minimization caps excess lines (head-keep: 200 -> 64/33 lines).
+          expect(countLines(row.content)).toBeLessThanOrEqual(65);
+          expect(row.content).toContain("routine 10");
+          expect(row.content).not.toContain("routine 199");
+        }
       }
 
       // --- Second investigate: unrequested requestId, mismatched tool, oversized content ---

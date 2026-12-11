@@ -1,10 +1,48 @@
 import { expect, test } from "bun:test";
-import { AGENT_CAPABILITIES, AI_PROVIDER_PRESETS, MAX_CLOCK_SKEW_MS, MAX_QUEUED_TELEMETRY_AGE_MS, MAX_TELEMETRY_AGE_MS, PROTOCOL_VERSION, finitePercent, isProviderProtocol, negotiateCapabilities, parseAgentCapabilities, parseAgentHello, parseAgentTimestamp, parseCreateAiProviderRequest, parseEnrollRequest, parseInvestigateRequest, parseTelemetry, parseThresholdsUpdate, parseUpdateAiProviderRequest, safeTool } from "../packages/contracts/src/index";
+import { AGENT_CAPABILITIES, AI_PROVIDER_PRESETS, ALLOWED_TOOLS, MAX_CLOCK_SKEW_MS, MAX_QUEUED_TELEMETRY_AGE_MS, MAX_TELEMETRY_AGE_MS, PROTOCOL_VERSION, finitePercent, isProviderProtocol, negotiateCapabilities, parseAgentCapabilities, parseAgentHello, parseAgentTimestamp, parseCreateAiProviderRequest, parseDiagnosticResult, parseEnrollRequest, parseInvestigateRequest, parseTelemetry, parseThresholdsUpdate, parseUpdateAiProviderRequest, safeTool } from "../packages/contracts/src/index";
 import { redact } from "../packages/ai/src/index";
 
 test("only supported read-only diagnostics", () => {
   expect(safeTool("service_status")).toBe(true);
+  expect(safeTool("top_processes")).toBe(true);
+  expect(safeTool("oom_events")).toBe(true);
+  expect(safeTool("docker_logs")).toBe(true);
+  // The allowlist is exactly the enumerated read-only set: no shell, no file read.
+  expect([...ALLOWED_TOOLS]).toEqual([
+    "service_status",
+    "listening_ports",
+    "docker_status",
+    "disk_usage",
+    "recent_logs",
+    "top_processes",
+    "oom_events",
+    "docker_logs",
+  ]);
   expect(safeTool("execute_shell")).toBe(false);
+  expect(safeTool("cat")).toBe(false);
+  expect(safeTool("docker_logs ")).toBe(false);
+  expect(safeTool("TOP_PROCESSES")).toBe(false);
+});
+
+test("parseDiagnosticResult accepts the new tools and keeps rejecting everything else", () => {
+  const requestId = crypto.randomUUID();
+  for (const tool of ["top_processes", "oom_events", "docker_logs"] as const) {
+    const frame = { type: "diagnostic_result", requestId, tool, ok: true, content: "ok\n" };
+    expect(parseDiagnosticResult(frame)).toEqual(frame);
+  }
+  // Strictness is unchanged: unknown keys, non-UUID requestId, oversized content and
+  // non-allowlisted tools still reject.
+  const valid = { type: "diagnostic_result", requestId, tool: "top_processes", ok: true, content: "ok\n" };
+  for (const bad of [
+    { ...valid, tool: "shell" },
+    { ...valid, tool: "top processes" },
+    { ...valid, requestId: "not-a-uuid" },
+    { ...valid, extra: true },
+    { ...valid, content: "x".repeat(16_001) },
+    { type: "diagnostic_request", requestId, tool: "top_processes", ok: true, content: "ok\n" },
+  ]) {
+    expect(parseDiagnosticResult(bad)).toBeNull();
+  }
 });
 
 test("reject nonfinite or out-of-range metrics", () => {
