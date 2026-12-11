@@ -162,6 +162,9 @@ export const ALLOWED_TOOLS = [
   "docker_status",
   "disk_usage",
   "recent_logs",
+  "top_processes",
+  "oom_events",
+  "docker_logs",
 ] as const;
 
 /** Union of supported read-only diagnostic tool names. */

@@ -495,8 +495,15 @@ async function investigateIncident(req: Request, incidentId: string): Promise<Re
   // Collect live diagnostics before queuing so a polling worker never starts the LLM
   // call before diagnostic evidence is persisted.
   if (agentOnline(preflight.agentId)) {
+    // One row per distinct (name,runtime) carrying that pair's worst observed state,
+    // ordered failed/stopped first so the bounded service-probe budget prioritizes
+    // unhealthy units over healthy ones.
     const observedServices = await db<{ name: string; runtime: string }[]>`
-      SELECT DISTINCT name,runtime FROM host_services WHERE agent_id=${preflight.agentId} ORDER BY runtime,name LIMIT ${MAX_OBSERVED_SERVICES}`;
+      SELECT name,runtime FROM (
+        SELECT DISTINCT ON (name,runtime) name,runtime,state FROM host_services WHERE agent_id=${preflight.agentId}
+        ORDER BY name,runtime,CASE state WHEN 'failed' THEN 0 WHEN 'stopped' THEN 1 WHEN 'unknown' THEN 2 ELSE 3 END
+      ) observed
+      ORDER BY CASE state WHEN 'failed' THEN 0 WHEN 'stopped' THEN 1 WHEN 'unknown' THEN 2 ELSE 3 END,runtime,name LIMIT ${MAX_OBSERVED_SERVICES}`;
     // The opted-in unit lives on the systemd report. Include it when inventory has no systemd row for that unit.
     if (observedServices.length < MAX_OBSERVED_SERVICES) {
       const [reported] = await db<{ unit: string }[]>`SELECT unit FROM host_systemd_reports

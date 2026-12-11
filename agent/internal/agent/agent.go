@@ -329,8 +329,16 @@ func readConfig() config {
 			allowed[s] = true
 		}
 	}
+	// The explicitly opted-in systemd unit is a local operator decision, so it is
+	// always allowlisted for service_status/recent_logs diagnostics when it is set
+	// and valid. This only adds that one unit; every other service still requires an
+	// explicit OPSPILOT_ALLOWED_SERVICES entry and un-allowlisted names stay rejected.
+	unit := os.Getenv("OPSPILOT_SYSTEMD_UNIT")
+	if systemdUnitName.MatchString(unit) {
+		allowed[unit] = true
+	}
 	statePath := env("OPSPILOT_AGENT_STATE_PATH", filepath.Join(home, ".local", "share", "opspilot-agent", "identity.json"))
-	return config{HubURL: strings.TrimRight(env("OPSPILOT_HUB_URL", "http://localhost:3001"), "/"), StatePath: statePath, ProcRoot: env("OPSPILOT_PROC_ROOT", "/proc"), DiskPath: env("OPSPILOT_DISK_PATH", "/"), Interval: time.Duration(seconds) * time.Second, AllowedServices: allowed, ConfigFiles: splitCSV(env("OPSPILOT_CONFIG_FILES", "")), ConfigDiffs: env("OPSPILOT_CONFIG_DIFFS", "false") == "true", Docker: env("OPSPILOT_ENABLE_DOCKER", "false") == "true", WorkloadDocker: env("OPSPILOT_WORKLOADS_DOCKER", "false") == "true", WorkloadSystemd: env("OPSPILOT_WORKLOADS_SYSTEMD", "false") == "true", SystemdUnit: os.Getenv("OPSPILOT_SYSTEMD_UNIT"),
+	return config{HubURL: strings.TrimRight(env("OPSPILOT_HUB_URL", "http://localhost:3001"), "/"), StatePath: statePath, ProcRoot: env("OPSPILOT_PROC_ROOT", "/proc"), DiskPath: env("OPSPILOT_DISK_PATH", "/"), Interval: time.Duration(seconds) * time.Second, AllowedServices: allowed, ConfigFiles: splitCSV(env("OPSPILOT_CONFIG_FILES", "")), ConfigDiffs: env("OPSPILOT_CONFIG_DIFFS", "false") == "true", Docker: env("OPSPILOT_ENABLE_DOCKER", "false") == "true", WorkloadDocker: env("OPSPILOT_WORKLOADS_DOCKER", "false") == "true", WorkloadSystemd: env("OPSPILOT_WORKLOADS_SYSTEMD", "false") == "true", SystemdUnit: unit,
 		QueuePath:       env("OPSPILOT_QUEUE_PATH", filepath.Join(filepath.Dir(statePath), "queue.jsonl")),
 		MaxQueueEntries: clampInt(env("OPSPILOT_QUEUE_MAX_ENTRIES", "2000"), 1, 100_000, 2000),
 		MaxQueueAge:     time.Duration(clampInt(env("OPSPILOT_QUEUE_MAX_AGE_SECONDS", "86400"), 60, 604_800, 86_400)) * time.Second,
@@ -994,6 +1002,24 @@ func inspect(cfg config, r diagnosticRequest) (bool, string) {
 			return false, "Docker inspection disabled by agent configuration"
 		}
 		return commandResult("docker", "ps", "--format", "{{.Names}} {{.Status}} {{.Ports}}")
+	}
+	if r.Tool == "top_processes" {
+		return commandResult("ps", "-eo", "pid,ppid,comm,%cpu,%mem", "--sort=-%cpu")
+	}
+	if r.Tool == "oom_events" {
+		return commandResult("journalctl", "-k", "--since", "-30min", "-n", "40", "--no-pager", "--output", "short-iso")
+	}
+	if r.Tool == "docker_logs" {
+		if !cfg.Docker {
+			return false, "Docker inspection disabled by agent configuration"
+		}
+		// The container name is the only variable and must match the strict
+		// dockerContainerName pattern, so a leading "-" (option injection into
+		// `docker logs`) or any unsafe character is rejected before execution.
+		if !dockerContainerName.MatchString(r.Service) {
+			return false, "Invalid container name"
+		}
+		return commandResult("docker", "logs", "--tail", "50", "--since", "15m", r.Service)
 	}
 	if r.Tool == "service_status" || r.Tool == "recent_logs" {
 		if !cfg.AllowedServices[r.Service] {

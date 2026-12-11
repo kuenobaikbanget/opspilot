@@ -124,8 +124,12 @@ test("investigateIncident probes service_status for opted-in systemd unit even w
   expect(diagnosticsCalls.map((call) => [call.tool, call.service])).toEqual([
     ["disk_usage", null],
     ["listening_ports", null],
+    ["top_processes", null],
+    ["oom_events", null],
     ["service_status", "api.service"],
+    ["recent_logs", "api.service"],
     ["docker_status", null],
+    ["docker_logs", "api.service"],
   ]);
 });
 
@@ -141,7 +145,11 @@ test("investigateIncident does not duplicate service_status when the systemd uni
   expect(diagnosticsCalls.map((call) => [call.tool, call.service])).toEqual([
     ["disk_usage", null],
     ["listening_ports", null],
+    ["top_processes", null],
+    ["oom_events", null],
     ["service_status", "api.service"],
+    ["recent_logs", "api.service"],
     ["docker_status", null],
+    ["docker_logs", "api.service"],
   ]);
 });

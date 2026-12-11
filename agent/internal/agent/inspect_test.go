@@ -22,7 +22,7 @@ func installDiagnosticStubs(t *testing.T, ssMode string) string {
 	record := "printf '%s' \"$0\" >> " + quotedLog + "\n" +
 		"for a in \"$@\"; do printf '\\t%s' \"$a\" >> " + quotedLog + "; done\n" +
 		"printf '\\n' >> " + quotedLog + "\n"
-	for _, name := range []string{"df", "ss", "journalctl", "systemctl", "docker"} {
+	for _, name := range []string{"df", "ss", "journalctl", "systemctl", "docker", "ps"} {
 		body := "#!/bin/sh\n" + record
 		switch {
 		case name == "ss" && ssMode == "fallback":
@@ -113,6 +113,26 @@ func TestInspectFixedArgvIgnoresHubFields(t *testing.T) {
 		t.Fatalf("docker_status = %v %q", ok, out)
 	}
 
+	// The three new tools take no Hub-controlled arguments: hostile extra fields
+	// are ignored and the fixed argv still runs.
+	tops := mustDecode(t, `{"type":"diagnostic_request","requestId":"t1","tool":"top_processes","service":"nginx","lines":999}`)
+	ok, out = inspect(cfg, tops)
+	if !ok || out != "ok\n" {
+		t.Fatalf("top_processes = %v %q", ok, out)
+	}
+
+	oom := mustDecode(t, `{"type":"diagnostic_request","requestId":"o1","tool":"oom_events","since":"2020-01-01","lines":1,"service":"nginx"}`)
+	ok, out = inspect(cfg, oom)
+	if !ok || out != "ok\n" {
+		t.Fatalf("oom_events = %v %q", ok, out)
+	}
+
+	dlogs := mustDecode(t, `{"type":"diagnostic_request","requestId":"c1","tool":"docker_logs","service":"storefront","tail":999,"since":"-1h"}`)
+	ok, out = inspect(cfg, dlogs)
+	if !ok || out != "ok\n" {
+		t.Fatalf("docker_logs = %v %q", ok, out)
+	}
+
 	got := recordedArgv(t, logPath)
 	want := [][]string{
 		{"df", "-P"},
@@ -120,6 +140,9 @@ func TestInspectFixedArgvIgnoresHubFields(t *testing.T) {
 		{"ss", "-lntp"},
 		{"systemctl", "is-active", "nginx"},
 		{"docker", "ps", "--format", "{{.Names}} {{.Status}} {{.Ports}}"},
+		{"ps", "-eo", "pid,ppid,comm,%cpu,%mem", "--sort=-%cpu"},
+		{"journalctl", "-k", "--since", "-30min", "-n", "40", "--no-pager", "--output", "short-iso"},
+		{"docker", "logs", "--tail", "50", "--since", "15m", "storefront"},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("argv lines = %q", got)
@@ -191,5 +214,95 @@ func TestInspectRejectsClosedTools(t *testing.T) {
 	}
 	if got := recordedArgv(t, logPath); len(got) != 0 {
 		t.Fatalf("closed tools executed %q", got)
+	}
+}
+
+func TestInspectDockerLogsClosedPaths(t *testing.T) {
+	logPath := installDiagnosticStubs(t, "")
+	cfg := config{AllowedServices: map[string]bool{"nginx": true}, Docker: false}
+
+	// Docker disabled: the tool is refused before any execution.
+	ok, out := inspect(cfg, diagnosticRequest{Tool: "docker_logs", Service: "storefront"})
+	if ok || out != "Docker inspection disabled by agent configuration" {
+		t.Fatalf("docker_logs with docker disabled = %v %q", ok, out)
+	}
+
+	// Unsafe container names are rejected before docker ever runs: a leading "-"
+	// (option injection), shell metacharacters, whitespace, empty, over-long and
+	// non-alphanumeric-leading names.
+	cfg.Docker = true
+	for _, name := range []string{
+		"--tail",
+		"-",
+		"storefront;rm -rf /",
+		"storefront|cat /etc/passwd",
+		"store front",
+		"",
+		".hidden",
+		"_underscore",
+		strings.Repeat("x", 129),
+		"store\nfront",
+	} {
+		ok, out = inspect(cfg, diagnosticRequest{Tool: "docker_logs", Service: name})
+		if ok || out != "Invalid container name" {
+			t.Fatalf("docker_logs with unsafe container name %q = %v %q", name, ok, out)
+		}
+	}
+	if got := recordedArgv(t, logPath); len(got) != 0 {
+		t.Fatalf("rejected docker_logs calls executed %q", got)
+	}
+
+	// A strictly valid name still runs the fixed command.
+	ok, out = inspect(cfg, diagnosticRequest{Tool: "docker_logs", Service: "storefront"})
+	if !ok || out != "ok\n" {
+		t.Fatalf("docker_logs with valid name = %v %q", ok, out)
+	}
+	got := recordedArgv(t, logPath)
+	if len(got) != 1 {
+		t.Fatalf("docker_logs argv = %q", got)
+	}
+	fields := argvFields(got[0])
+	want := []string{"docker", "logs", "--tail", "50", "--since", "15m", "storefront"}
+	if filepath.Base(fields[0]) != "docker" || strings.Join(fields[1:], "\x00") != strings.Join(want[1:], "\x00") {
+		t.Fatalf("docker_logs argv = %#v, want %#v", fields, want)
+	}
+}
+
+func TestReadConfigAutoAllowsOptedInSystemdUnit(t *testing.T) {
+	installDiagnosticStubs(t, "")
+	t.Setenv("OPSPILOT_ALLOWED_SERVICES", "nginx")
+	t.Setenv("OPSPILOT_SYSTEMD_UNIT", "myapp.service")
+	cfg := readConfig()
+	if !cfg.AllowedServices["myapp.service"] {
+		t.Fatal("valid OPSPILOT_SYSTEMD_UNIT was not allowlisted")
+	}
+	if !cfg.AllowedServices["nginx"] {
+		t.Fatal("explicit OPSPILOT_ALLOWED_SERVICES entry was lost")
+	}
+	// The opted-in unit is usable by the service tools; an un-allowlisted other
+	// service is still rejected without weakening OPSPILOT_ALLOWED_SERVICES.
+	ok, out := inspect(cfg, diagnosticRequest{Tool: "service_status", Service: "myapp.service"})
+	if !ok || out != "ok\n" {
+		t.Fatalf("service_status for opted-in unit = %v %q", ok, out)
+	}
+	ok, out = inspect(cfg, diagnosticRequest{Tool: "recent_logs", Service: "myapp.service"})
+	if !ok || out != "ok\n" {
+		t.Fatalf("recent_logs for opted-in unit = %v %q", ok, out)
+	}
+	ok, out = inspect(cfg, diagnosticRequest{Tool: "service_status", Service: "other.service"})
+	if ok || out != "Service not allowlisted" {
+		t.Fatalf("un-allowlisted service = %v %q", ok, out)
+	}
+}
+
+func TestReadConfigRejectsInvalidSystemdUnitOptIn(t *testing.T) {
+	installDiagnosticStubs(t, "")
+	t.Setenv("OPSPILOT_ALLOWED_SERVICES", "nginx")
+	for _, unit := range []string{"myapp", "myapp.service extra", "-unit.service", "../../etc/passwd", strings.Repeat("x", 80) + ".service"} {
+		t.Setenv("OPSPILOT_SYSTEMD_UNIT", unit)
+		cfg := readConfig()
+		if cfg.AllowedServices[unit] {
+			t.Fatalf("invalid OPSPILOT_UNIT %q was allowlisted", unit)
+		}
 	}
 }

@@ -68,6 +68,54 @@ describe("scoreEvidenceRelevance", () => {
     expect(maxScore).toBeLessThanOrEqual(100);
     expect(scoreEvidenceRelevance(incident, [{ id: "ev-plain", source: "x", content: "nothing notable" }])[0].relevance.score).toBe(0);
   });
+
+  test("top_processes scores as a category match for cpu incidents", () => {
+    const cpuIncident = { title: "CPU saturation on web-01", category: "cpu" };
+    const scored = scoreEvidenceRelevance(cpuIncident, [
+      { id: "ev-tops", source: "top_processes", content: "PID PPID COMMAND %CPU %MEM 123 1 java 190.2 12.1", created_at: "2025-01-01T10:05:00.000Z" },
+      { id: "ev-ports", source: "listening_ports", content: "ports 22 and 443 listening normally", created_at: "2025-01-01T10:04:00.000Z" },
+    ]);
+    const byId = new Map(scored.map((item) => [item.id, item]));
+    expect(byId.get("ev-tops")!.relevance.matchedSignals).toContain("category_match");
+    // The %CPU column overlaps the incident title while idle ports do not.
+    expect(byId.get("ev-tops")!.relevance.matchedSignals).toContain("keyword_overlap");
+    expect(byId.get("ev-tops")!.relevance.score).toBeGreaterThan(byId.get("ev-ports")!.relevance.score);
+  });
+
+  test("oom_events scores as a category match with kernel OOM error signals for memory incidents", () => {
+    const memoryIncident = { title: "Memory pressure on web-01", category: "memory" };
+    const scored = scoreEvidenceRelevance(memoryIncident, [
+      { id: "ev-oom", source: "oom_events", content: "kernel: java invoked oom-killer: gfp_mask=0x201\ncore: Out of memory: Killed process 123 (java)", created_at: "2025-01-01T10:05:00.000Z" },
+    ]);
+    expect(scored[0]!.relevance.matchedSignals).toContain("category_match");
+    expect(scored[0]!.relevance.matchedSignals).toContain("error_signal");
+    expect(scored[0]!.relevance.score).toBeGreaterThan(0);
+  });
+
+  test("docker_logs is a priority source and a category match for service incidents", () => {
+    const serviceIncident = { title: "Storefront unavailable", category: "service" };
+    const scored = scoreEvidenceRelevance(serviceIncident, [
+      { id: "ev-dlogs", source: "docker_logs", content: "Error: connection refused while starting storefront", created_at: "2025-01-01T10:05:00.000Z" },
+    ]);
+    expect(scored[0]!.relevance.matchedSignals).toContain("category_match");
+    expect(scored[0]!.relevance.matchedSignals).toContain("source_priority");
+    expect(scored[0]!.relevance.matchedSignals).toContain("error_signal");
+    // Deterministic: identical inputs produce identical scores.
+    expect(scoreEvidenceRelevance(serviceIncident, [
+      { id: "ev-dlogs", source: "docker_logs", content: "Error: connection refused while starting storefront", created_at: "2025-01-01T10:05:00.000Z" },
+    ])).toEqual(scored);
+  });
+
+  test("the new tools are never category matches for disk incidents", () => {
+    const scored = scoreEvidenceRelevance(incident, [
+      { id: "ev-tops", source: "top_processes", content: "PID PPID COMMAND %CPU %MEM 1 1 proc 1.0 1.0", created_at: "2025-01-01T10:05:00.000Z" },
+      { id: "ev-oom", source: "oom_events", content: "kernel: invoked oom-killer", created_at: "2025-01-01T10:04:00.000Z" },
+      { id: "ev-dlogs", source: "docker_logs", content: "startup completed", created_at: "2025-01-01T10:03:00.000Z" },
+    ]);
+    for (const item of scored) {
+      expect(item.relevance.matchedSignals).not.toContain("category_match");
+    }
+  });
 });
 
 describe("sortScoredEvidence", () => {

@@ -22,6 +22,8 @@ export const LIST_MAX_LIMIT = 200;
 export const HOST_QUERY_MAX_LENGTH = 100;
 /** Maximum number of `service_status` probes planned for one investigation. */
 export const MAX_SERVICE_STATUS_PROBES = 3;
+/** Maximum number of bounded `docker_logs` probes planned for one investigation. */
+export const MAX_DOCKER_LOGS_PROBES = 2;
 /** Bound on observed service rows considered when planning diagnostics. */
 export const MAX_OBSERVED_SERVICES = 50;
 
@@ -171,30 +173,49 @@ export type ObservedService = { name: string; runtime: string };
 export type DiagnosticPlan = Array<readonly [DiagnosticTool, string?]>;
 
 const SYSTEMD_UNIT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.@-]{0,71}\.service$/;
+/**
+ * Strict Docker container name: 1-128 chars, must start with an alphanumeric
+ * character, then only letters, digits, `_`, `.` and `-`. A leading `-` (option
+ * injection into `docker logs`) and any other unsafe character are rejected.
+ */
+const DOCKER_CONTAINER_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 
 /**
  * Plans the allowlisted read-only diagnostics for an investigation from the incident
  * category and the host's observed services (`host_services` rows):
  * - disk incidents probe disk usage only;
- * - other incidents probe disk usage and listening ports, plus `service_status` for up
- *   to MAX_SERVICE_STATUS_PROBES distinct observed systemd units;
- * - `docker_status` is included only when a docker workload was observed on the host.
- * When no allowlisted service is known, the plan falls back to the generic probes only —
- * it never guesses a hardcoded service name.
+ * - other incidents probe disk usage, listening ports, top processes and kernel
+ *   OOM signals, plus `service_status` and `recent_logs` for up to
+ *   MAX_SERVICE_STATUS_PROBES distinct observed systemd units;
+ * - `docker_status` is included only when a docker workload was observed on the
+ *   host, together with bounded `docker_logs` probes for up to MAX_DOCKER_LOGS_PROBES
+ *   strictly validated observed container names.
+ * Callers should order observed services with failed/stopped units first; this
+ * function keeps the given order. When no allowlisted service is known, the plan
+ * falls back to the generic probes only — it never guesses a hardcoded service
+ * or container name.
  */
 export function planInvestigationTools(category: string, services: readonly ObservedService[]): DiagnosticPlan {
   if (category === "disk") return [["disk_usage"]];
-  const plan: DiagnosticPlan = [["disk_usage"], ["listening_ports"]];
+  const plan: DiagnosticPlan = [["disk_usage"], ["listening_ports"], ["top_processes"], ["oom_events"]];
   const seen = new Set<string>();
   for (const service of services) {
     if (service.runtime !== "systemd") continue;
     if (!SYSTEMD_UNIT_PATTERN.test(service.name) || seen.has(service.name)) continue;
+    if (seen.size >= MAX_SERVICE_STATUS_PROBES) break;
     seen.add(service.name);
-    if (plan.length >= 2 + MAX_SERVICE_STATUS_PROBES) break;
-    plan.push(["service_status", service.name]);
+    plan.push(["service_status", service.name], ["recent_logs", service.name]);
   }
   if (services.some((service) => service.runtime === "docker")) {
     plan.push(["docker_status"]);
+    const dockerSeen = new Set<string>();
+    for (const service of services) {
+      if (service.runtime !== "docker") continue;
+      if (!DOCKER_CONTAINER_NAME_PATTERN.test(service.name) || dockerSeen.has(service.name)) continue;
+      if (dockerSeen.size >= MAX_DOCKER_LOGS_PROBES) break;
+      dockerSeen.add(service.name);
+      plan.push(["docker_logs", service.name]);
+    }
   }
   return plan;
 }

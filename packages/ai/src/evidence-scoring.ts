@@ -45,16 +45,16 @@ const ERROR_INDICATORS = [
 ] as const;
 
 /** Sources whose tool output is generally most diagnostic, ranked first. */
-const PRIORITY_SOURCES = new Set(["recent_logs", "service_status"]);
+const PRIORITY_SOURCES = new Set(["recent_logs", "service_status", "docker_logs"]);
 
 /** Evidence sources whose subject area should match the incident category. */
 const CATEGORY_SOURCES: Record<string, string[]> = {
   disk: ["disk_usage", "disk", "disk_space", "df"],
   config_drift: ["config_hash", "config", "drift"],
-  service: ["service_status", "recent_logs", "listening_ports", "docker_status"],
-  cpu: ["service_status", "recent_logs", "listening_ports", "docker_status"],
-  memory: ["service_status", "recent_logs", "listening_ports", "docker_status"],
-  manual: ["service_status", "recent_logs", "listening_ports", "disk_usage"],
+  service: ["service_status", "recent_logs", "docker_logs", "listening_ports", "docker_status", "top_processes", "oom_events"],
+  cpu: ["service_status", "recent_logs", "docker_logs", "listening_ports", "docker_status", "top_processes", "oom_events"],
+  memory: ["service_status", "recent_logs", "docker_logs", "listening_ports", "docker_status", "top_processes", "oom_events"],
+  manual: ["service_status", "recent_logs", "docker_logs", "listening_ports", "disk_usage", "top_processes", "oom_events"],
 };
 
 const STOPWORDS = new Set([

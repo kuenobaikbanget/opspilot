@@ -4,6 +4,7 @@ import {
   LIST_DEFAULT_LIMIT,
   LIST_MAX_LIMIT,
   HOST_QUERY_MAX_LENGTH,
+  MAX_DOCKER_LOGS_PROBES,
   MAX_SERVICE_STATUS_PROBES,
   RESOLUTION_MIN_LENGTH,
   RESOLUTION_MAX_LENGTH,
@@ -97,12 +98,29 @@ test("parseResolveIncidentRequest rejects invalid consent values, unknown keys a
 
 test("planInvestigationTools probes disk usage only for disk incidents", () => {
   expect(planInvestigationTools("disk", [{ name: "nginx.service", runtime: "systemd" }])).toEqual([["disk_usage"]]);
+  // The focused disk plan has no process, kernel or service probes at all.
+  const plan = planInvestigationTools("disk", [
+    { name: "nginx.service", runtime: "systemd" },
+    { name: "storefront", runtime: "docker" },
+  ]);
+  expect(plan).toEqual([["disk_usage"]]);
+  expect(plan.some(([tool]) => tool === "top_processes" || tool === "oom_events" || tool === "docker_logs")).toBe(false);
 });
 
 test("planInvestigationTools never guesses a hardcoded service when nothing is observed", () => {
   const plan = planInvestigationTools("cpu", []);
-  expect(plan).toEqual([["disk_usage"], ["listening_ports"]]);
+  expect(plan).toEqual([["disk_usage"], ["listening_ports"], ["top_processes"], ["oom_events"]]);
   expect(plan.flat().some(tool => tool === "nginx")).toBe(false);
+});
+
+test("planInvestigationTools schedules top_processes and oom_events for non-disk categories only", () => {
+  for (const category of ["cpu", "memory", "service", "manual"]) {
+    const plan = planInvestigationTools(category, []);
+    expect(plan).toContainEqual(["top_processes"]);
+    expect(plan).toContainEqual(["oom_events"]);
+  }
+  const diskPlan = planInvestigationTools("disk", []);
+  expect(diskPlan.some(([tool]) => tool === "top_processes" || tool === "oom_events")).toBe(false);
 });
 
 test("planInvestigationTools plans service_status for observed systemd units, bounded and deduplicated", () => {
@@ -115,7 +133,16 @@ test("planInvestigationTools plans service_status for observed systemd units, bo
     { name: "ignored", runtime: "process" },
   ];
   const plan = planInvestigationTools("memory", services);
-  expect(plan.slice(0, 2)).toEqual([["disk_usage"], ["listening_ports"]]);
+  expect(plan.slice(0, 4)).toEqual([["disk_usage"], ["listening_ports"], ["top_processes"], ["oom_events"]]);
+  // Each observed systemd unit gets service_status paired with recent_logs.
+  expect(plan.slice(4)).toEqual([
+    ["service_status", "nginx.service"],
+    ["recent_logs", "nginx.service"],
+    ["service_status", "postgres.service"],
+    ["recent_logs", "postgres.service"],
+    ["service_status", "redis.service"],
+    ["recent_logs", "redis.service"],
+  ]);
   const probed = plan.filter(([tool]) => tool === "service_status").map(([, unit]) => unit);
   expect(probed).toEqual(["nginx.service", "postgres.service", "redis.service"]);
   expect(probed.length).toBeLessThanOrEqual(MAX_SERVICE_STATUS_PROBES);
@@ -128,6 +155,25 @@ test("planInvestigationTools only includes docker_status when a docker workload 
   expect(planInvestigationTools("cpu", [{ name: "storefront", runtime: "process" }]).some(([t]) => t === "docker_status")).toBe(false);
 });
 
+test("planInvestigationTools adds bounded docker_logs probes for strictly validated observed containers", () => {
+  const services = [
+    { name: "storefront", runtime: "docker" },
+    { name: "storefront", runtime: "docker" },
+    { name: "worker.1", runtime: "docker" },
+    { name: "cache-redis", runtime: "docker" },
+    { name: "skipped-because-over-cap", runtime: "docker" },
+  ];
+  const plan = planInvestigationTools("service", services);
+  const logProbes = plan.filter(([tool]) => tool === "docker_logs").map(([, name]) => name);
+  // Observed order is kept, duplicates collapse, and the probe count is capped.
+  expect(logProbes).toEqual(["storefront", "worker.1"]);
+  expect(logProbes.length).toBeLessThanOrEqual(MAX_DOCKER_LOGS_PROBES);
+  expect(MAX_DOCKER_LOGS_PROBES).toBe(2);
+  expect(plan).toContainEqual(["docker_status"]);
+  // No docker probes at all without an observed docker workload.
+  expect(planInvestigationTools("service", [{ name: "nginx.service", runtime: "systemd" }]).some(([t]) => t === "docker_logs")).toBe(false);
+});
+
 test("planInvestigationTools skips malformed or unsafe unit names", () => {
   const services = [
     { name: "rm -rf /.service", runtime: "systemd" },
@@ -136,8 +182,27 @@ test("planInvestigationTools skips malformed or unsafe unit names", () => {
     { name: ".hidden.service", runtime: "systemd" },
     { name: "ok.service", runtime: "systemd" },
   ];
-  const probed = planInvestigationTools("cpu", services).filter(([tool]) => tool === "service_status").map(([, unit]) => unit);
+  const plan = planInvestigationTools("cpu", services);
+  const probed = plan.filter(([tool]) => tool === "service_status").map(([, unit]) => unit);
   expect(probed).toEqual(["ok.service"]);
+  expect(plan.filter(([tool]) => tool === "recent_logs").map(([, unit]) => unit)).toEqual(["ok.service"]);
+});
+
+test("planInvestigationTools never probes unsafe container names with docker_logs", () => {
+  const services = [
+    { name: "--tail", runtime: "docker" },
+    { name: "-storefront", runtime: "docker" },
+    { name: "store;front", runtime: "docker" },
+    { name: "store front", runtime: "docker" },
+    { name: "", runtime: "docker" },
+    { name: `${"x".repeat(129)}`, runtime: "docker" },
+    { name: ".hidden", runtime: "docker" },
+  ];
+  const plan = planInvestigationTools("cpu", services);
+  // docker_status still runs because a docker workload was observed, but no
+  // unsafe name is ever passed as a docker_logs target.
+  expect(plan).toContainEqual(["docker_status"]);
+  expect(plan.filter(([tool]) => tool === "docker_logs")).toEqual([]);
 });
 
 // ---------------------------------------------------------------------------
