@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.3.0](https://github.com/kuenobaikbanget/opspilot/compare/v0.2.0...v0.3.0) (2026-12-11)
+
+
+### Features
+
+* **phase3-wave2:** multi-hub shared state, telemetry resource accounting, agent transport hardening ([c08394e](https://github.com/kuenobaikbanget/opspilot/commit/c08394e915f6adcd99d4d447caf643c15fb83dd0))
+* **phase4-wave2:** diagnostic sanitization/minimization, evidence retention guard, compromised-agent matrix ([236cff7](https://github.com/kuenobaikbanget/opspilot/commit/236cff79f8d3795d6c7abd8202e3279d11aec85f))
+* **security:** add diagnostic sanitization, evidence retention guard, and compromised-agent matrix ([7625996](https://github.com/kuenobaikbanget/opspilot/commit/7625996599b051912ec9a32ee5ea4d0a70658744))
+* **transport:** add shared rate limiting, telemetry quotas, and replay/TTL hardening ([ba4cfa3](https://github.com/kuenobaikbanget/opspilot/commit/ba4cfa3ab72834fe7f555c3946d3e2fda4fac435))
+
+
+### Bug Fixes
+
+* **agent:** bump Go to 1.27.5 and x/net to v0.65.0 ([b0f47ff](https://github.com/kuenobaikbanget/opspilot/commit/b0f47ffa6573b30f3288e55774ff3fba64bb471d))
+* **agent:** bump Go to 1.27.5 and x/net to v0.65.0 for govulncheck ([c2548df](https://github.com/kuenobaikbanget/opspilot/commit/c2548df547d76274b118db8ceb90e85a0d72c4d3))
+* **ai,hub:** fix sanitizeText NUL/OSC counting and recent_logs tail preservation ([f209589](https://github.com/kuenobaikbanget/opspilot/commit/f209589a20a080803fe958c0109d452f24760bf7))
+* **hub:** allow 1 KiB websocket headroom so oversized frames return 1009 across Bun versions ([474b1b7](https://github.com/kuenobaikbanget/opspilot/commit/474b1b7af307d6bf861d513b1b899c926471e158))
+* **release:** align Release Please tags with v* and clear autorelease pending label ([ea72665](https://github.com/kuenobaikbanget/opspilot/commit/ea72665a7cb33c9267e6c22c8b3e33f6d4852ea8))
+* **release:** align Release Please tags with v* and clear autorelease pending label ([ead0593](https://github.com/kuenobaikbanget/opspilot/commit/ead059300526cc879b4f442eb6b302730826ec42))
+* **release:** validate HTTP status when updating release PR labels ([2815eef](https://github.com/kuenobaikbanget/opspilot/commit/2815eefa84dc269e9e78668e31ac578fd1f53ca4))
+* **transport:** harden backfill pacing, quota reset, rate-limit upsert, and v3 replay enforcement ([d331bdf](https://github.com/kuenobaikbanget/opspilot/commit/d331bdfa397100731b775e51c99b6df4b4d1c80a))
+
 ## [0.2.0](https://github.com/kuenobaikbanget/opspilot/compare/opspilot-v0.1.0...opspilot-v0.2.0) (2026-12-10)
 
 
