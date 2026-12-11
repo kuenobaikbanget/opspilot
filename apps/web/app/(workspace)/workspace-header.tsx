@@ -1,7 +1,7 @@
 "use client";
 
 import type { ReactNode } from "react";
-import { AsciiCardReveal, AsciiLoading, OVERVIEW_CARD_REVEAL } from "../../components/ascii-card-reveal";
+import { AsciiCardReveal, AsciiLoading, OVERVIEW_FAST_REVEAL } from "../../components/ascii-card-reveal";
 import { Button, Notice } from "../../components/ui";
 import { WorkspaceIcon } from "../../components/workspace-shell";
 import { useWorkspace } from "./workspace";
@@ -55,7 +55,7 @@ export function WorkspaceHeader({ title, description, actions, summary, onRefres
   );
   return <>
     {ascii ? (
-      <AsciiCardReveal revealOnMount={true} {...OVERVIEW_CARD_REVEAL}>
+      <AsciiCardReveal revealOnMount={true} {...OVERVIEW_FAST_REVEAL}>
         {headerContent}
       </AsciiCardReveal>
     ) : headerContent}

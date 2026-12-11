@@ -98,6 +98,7 @@ test("overview risk card and pressure inspector display the host systemd service
   expect(ok.riskServices).toContain("Running");
   expect(ok.inspectorSystemd).toContain("mock-edge-proxy.service");
   expect(ok.inspectorSystemd).toContain("Fresh");
+  expect(ok.serviceRequests).toBe(1);
 
   const failed = await scenario("overview-services-error");
   expect(failed.riskServices).toContain("Unavailable");

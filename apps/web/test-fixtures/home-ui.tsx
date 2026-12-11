@@ -357,6 +357,7 @@ try {
       console.log(JSON.stringify({
         riskServices: document.querySelector(".overview-risk-services")?.textContent,
         inspectorSystemd: document.querySelector(".overview-inspector .host-systemd")?.textContent,
+        serviceRequests: requests.filter(r => r === `/api/hosts/${hostId}/services`).length,
       }));
       break;
     case "overview-services-stale-timer": {

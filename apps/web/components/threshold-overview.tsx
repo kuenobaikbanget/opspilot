@@ -5,7 +5,7 @@ import { ENDPOINT_STALE_AFTER_MS, endpointBadgeText, endpointBadgeTone, endpoint
 import { categoryForResource, hasFreshSample, nearLimitHeadroom, percent, pressure, resourcePressure, resources, type Pressure, type Resource } from "../lib/host-pressure";
 import { EndpointMonitorRow, EndpointProbeDetails } from "./endpoint-monitors";
 import { HostSystemd, systemdCollection, systemdStates } from "./host-systemd";
-import { AsciiCardReveal, AsciiCardSkeleton, AsciiLoading, AsciiPressureTrack, OVERVIEW_CARD_REVEAL } from "./ascii-card-reveal";
+import { AsciiCardReveal, AsciiCardSkeleton, AsciiLoading, AsciiPressureTrack, OVERVIEW_CARD_REVEAL, OVERVIEW_FAST_REVEAL } from "./ascii-card-reveal";
 import { Badge, Button, ButtonLink } from "./ui";
 
 type OverviewIncidentSummary = {
@@ -54,6 +54,7 @@ type DetailSelection = { kind: "host" | "endpoint"; id: string };
 // Every Overview card reveals as one full-card dither wave. useCanAnimateAscii() inside
 // AsciiCardReveal still falls back to plain rendering under reduced motion or without Canvas 2D.
 const cardReveal = OVERVIEW_CARD_REVEAL;
+const fastReveal = OVERVIEW_FAST_REVEAL;
 
 const icons = {
   server: <><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01"/></>,
@@ -651,7 +652,7 @@ export function ThresholdOverview({
       <div className="overview-pressure-workspace">
         <div className="overview-pressure-sources">
           <section className="overview-watchlist" aria-labelledby="overview-watchlist-heading">
-            <AsciiCardReveal revealOnMount={true} {...cardReveal}>
+            <AsciiCardReveal revealOnMount={true} {...fastReveal}>
               <div className="overview-section-head">
                 <h2 id="overview-watchlist-heading">Devices at risk</h2>
                 <span className="overview-meta overview-sort"><OverviewIcon name="sort" fade /> Risk first</span>
@@ -689,7 +690,7 @@ export function ThresholdOverview({
                 ))}
               </div>
             ) : <p className="overview-empty">{emptyWatchlist}</p>}
-            <AsciiCardReveal lazy={true} revealOnMount={true} {...cardReveal}>
+            <AsciiCardReveal lazy={true} revealOnMount={true} {...fastReveal}>
               <p className="overview-rule">Devices are ranked by smallest limit margin. Near limit means no more than {nearLimitHeadroom} percentage points below the configured limit. Readings at or above it count toward the exceeded total.</p>
             </AsciiCardReveal>
           </section>
@@ -752,7 +753,7 @@ export function ThresholdOverview({
         )}
         {visibleDevices?.length ? (
           <>
-            <AsciiCardReveal lazy={true} revealOnMount={true} {...cardReveal}>
+            <AsciiCardReveal lazy={true} revealOnMount={true} {...fastReveal}>
               <div className="overview-inventory-columns" aria-hidden="true">
                 <span>Device</span>
                 <span>Status</span>

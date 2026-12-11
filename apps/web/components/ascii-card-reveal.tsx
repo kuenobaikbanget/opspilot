@@ -256,6 +256,10 @@ export function AsciiLoading({
 // AsciiCardReveal still falls back to plain rendering under reduced motion or without Canvas 2D.
 export const OVERVIEW_CARD_REVEAL = { preset: "dither", duration: "cinematic", speed: 1 } as const;
 
+// Non-card headers, labels, and inline async blocks use the fast dither wave so LCP stays
+// snappy and simultaneous reveal bursts avoid saturating the main thread.
+export const OVERVIEW_FAST_REVEAL = { preset: "dither", duration: "fast", speed: 1 } as const;
+
 const PRESSURE_RAMP = " ░▒▓█";
 
 function hashCell(a: number, b: number, c = 1): number {
@@ -285,12 +289,14 @@ export function AsciiPressureTrack({ value, limit }: { value: number; limit: num
     track.setAttribute("data-pressure-anim", "pending");
 
     let raf = 0;
-    let pollRaf = 0;
+    let observer: MutationObserver | null = null;
     let started = false;
 
     const startWave = () => {
       if (started) return;
       started = true;
+      observer?.disconnect();
+      observer = null;
       track.setAttribute("data-pressure-anim", "play");
 
       const rect = track.getBoundingClientRect();
@@ -391,19 +397,26 @@ export function AsciiPressureTrack({ value, limit }: { value: number; limit: num
       raf = window.requestAnimationFrame(frame);
     };
 
-    const surface = track.closest('[data-ascii="surface"]');
-    const checkSurfaceVisible = () => {
-      if (!surface || !surface.hasAttribute("data-ar-s") || parseFloat(getComputedStyle(surface).opacity) > 0.05) {
-        startWave();
-        return;
-      }
-      pollRaf = window.requestAnimationFrame(checkSurfaceVisible);
+    const surface = track.closest('[data-ascii="surface"]') as HTMLElement | null;
+    const isSurfaceVisible = () => {
+      if (!surface || !surface.hasAttribute("data-ar-s")) return true;
+      const arOpacity = parseFloat(surface.style.getPropertyValue("--ar-o"));
+      return Number.isFinite(arOpacity) && arOpacity > 0.05;
     };
 
-    pollRaf = window.requestAnimationFrame(checkSurfaceVisible);
+    if (isSurfaceVisible()) {
+      startWave();
+    } else if (surface && typeof MutationObserver === "function") {
+      observer = new MutationObserver(() => {
+        if (isSurfaceVisible()) startWave();
+      });
+      observer.observe(surface, { attributes: true, attributeFilter: ["style", "data-ar-s"] });
+    } else {
+      startWave();
+    }
 
     return () => {
-      if (pollRaf) window.cancelAnimationFrame(pollRaf);
+      observer?.disconnect();
       if (raf) window.cancelAnimationFrame(raf);
       track.removeAttribute("data-pressure-anim");
     };

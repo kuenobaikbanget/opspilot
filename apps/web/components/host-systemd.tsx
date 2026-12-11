@@ -1,7 +1,7 @@
 import { useEffect, useId, useState, type ReactNode } from "react";
 import { SYSTEMD_STALE_AFTER_SECONDS, type HostSystemdStatus } from "@opspilot/contracts";
 import { api, ApiError } from "../lib/api";
-import { AsciiCardReveal, AsciiLoading, OVERVIEW_CARD_REVEAL } from "./ascii-card-reveal";
+import { AsciiCardReveal, AsciiLoading, OVERVIEW_FAST_REVEAL } from "./ascii-card-reveal";
 import { Badge } from "./ui";
 
 export const systemdStates = {
@@ -30,6 +30,91 @@ export function systemdReportCurrent(status: HostSystemdStatus | null | undefine
   return Boolean(status?.report?.current && observedAt && systemdObservedCurrent(observedAt, now) && !failed);
 }
 
+type SystemdSnapshot = {
+  result: HostSystemdStatus | null;
+  failed: boolean;
+  receivedAt: number;
+};
+
+type SystemdEntry = {
+  snapshot: SystemdSnapshot;
+  refreshKey: number;
+  pending: boolean;
+  refCount: number;
+  timer: ReturnType<typeof setInterval> | null;
+  listeners: Set<(snapshot: SystemdSnapshot) => void>;
+};
+
+const systemdStore = new Map<string, SystemdEntry>();
+
+function notifyEntry(entry: SystemdEntry) {
+  for (const listener of entry.listeners) listener(entry.snapshot);
+}
+
+async function fetchEntry(hostId: string, entry: SystemdEntry) {
+  if (entry.pending) return;
+  entry.pending = true;
+  try {
+    const next: HostSystemdStatus = await api(`/hosts/${hostId}/services`);
+    if (systemdStore.get(hostId) !== entry) return;
+    entry.snapshot = { result: next, failed: false, receivedAt: Date.now() };
+    notifyEntry(entry);
+  } catch (cause) {
+    if (systemdStore.get(hostId) !== entry) return;
+    if (!(cause instanceof ApiError && cause.status === 401)) {
+      entry.snapshot = { ...entry.snapshot, failed: true };
+      notifyEntry(entry);
+    }
+  } finally {
+    entry.pending = false;
+  }
+}
+
+function subscribeSystemd(
+  hostId: string,
+  refreshKey: number,
+  listener: (snapshot: SystemdSnapshot) => void,
+): () => void {
+  let entry = systemdStore.get(hostId);
+  const isNew = !entry;
+  if (!entry) {
+    entry = {
+      snapshot: { result: null, failed: false, receivedAt: 0 },
+      refreshKey,
+      pending: false,
+      refCount: 0,
+      timer: null,
+      listeners: new Set(),
+    };
+    systemdStore.set(hostId, entry);
+  }
+  entry.refCount += 1;
+  entry.listeners.add(listener);
+  listener(entry.snapshot);
+
+  if (isNew || entry.refreshKey !== refreshKey) {
+    entry.refreshKey = refreshKey;
+    void fetchEntry(hostId, entry);
+  }
+
+  if (!entry.timer) {
+    entry.timer = setInterval(() => {
+      if (systemdStore.get(hostId) === entry) void fetchEntry(hostId, entry);
+    }, 10_000);
+  }
+
+  return () => {
+    const currentEntry = systemdStore.get(hostId);
+    if (currentEntry !== entry) return;
+    entry.listeners.delete(listener);
+    entry.refCount -= 1;
+    if (entry.refCount <= 0) {
+      if (entry.timer) clearInterval(entry.timer);
+      systemdStore.delete(hostId);
+    }
+  };
+}
+
 export function HostSystemd({ hostId, refreshKey, ascii = false, children }: {
   hostId: string;
   refreshKey: number;
@@ -37,35 +122,20 @@ export function HostSystemd({ hostId, refreshKey, ascii = false, children }: {
   children?: (view: { result: HostSystemdStatus | null; failed: boolean; loading: boolean; current: boolean }) => ReactNode;
 }) {
   const titleId = useId();
-  const [result, setResult] = useState<HostSystemdStatus | null>(null);
-  const [failed, setFailed] = useState(false);
+  const [snapshot, setSnapshot] = useState<SystemdSnapshot>(() => {
+    const existing = systemdStore.get(hostId)?.snapshot;
+    return existing ?? { result: null, failed: false, receivedAt: 0 };
+  });
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
-    let active = true;
-    let pending = false;
-    async function load() {
-      if (pending) return;
-      pending = true;
-      try {
-        const next: HostSystemdStatus = await api(`/hosts/${hostId}/services`);
-        if (!active) return;
-        setResult(next);
-        setFailed(false);
-        setNow(Date.now());
-      } catch (cause) {
-        if (active && !(cause instanceof ApiError && cause.status === 401)) setFailed(true);
-      } finally {
-        pending = false;
-      }
-    }
-    void load();
-    const poll = setInterval(() => void load(), 10_000);
-    return () => {
-      active = false;
-      clearInterval(poll);
-    };
+    return subscribeSystemd(hostId, refreshKey, (next) => {
+      setSnapshot(next);
+      if (next.receivedAt) setNow(next.receivedAt);
+    });
   }, [hostId, refreshKey]);
+
+  const { result, failed } = snapshot;
 
   useEffect(() => {
     const observedAt = result?.report?.observed_at;
@@ -107,7 +177,7 @@ export function HostSystemd({ hostId, refreshKey, ascii = false, children }: {
       {view.loading ? (
         <AsciiLoading label="Loading service status…" lines={1} widths={["76%"]} />
       ) : ascii ? (
-        <AsciiCardReveal revealOnMount={true} {...OVERVIEW_CARD_REVEAL}>
+        <AsciiCardReveal revealOnMount={true} {...OVERVIEW_FAST_REVEAL}>
           {observation}
         </AsciiCardReveal>
       ) : observation}
