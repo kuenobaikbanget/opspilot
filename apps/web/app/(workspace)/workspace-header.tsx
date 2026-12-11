@@ -1,7 +1,7 @@
 "use client";
 
 import type { ReactNode } from "react";
-import { AsciiLoading } from "../../components/ascii-card-reveal";
+import { AsciiCardReveal, AsciiLoading, OVERVIEW_CARD_REVEAL } from "../../components/ascii-card-reveal";
 import { Button, Notice } from "../../components/ui";
 import { WorkspaceIcon } from "../../components/workspace-shell";
 import { useWorkspace } from "./workspace";
@@ -17,34 +17,48 @@ export function WorkspaceNotices({ action }: { action?: ActionError }) {
   </>;
 }
 
-export function WorkspaceHeader({ title, description, actions, summary, onRefresh, actionError }: {
+export function WorkspaceHeader({ title, description, actions, summary, onRefresh, actionError, ascii = false }: {
   title: string;
   description: string;
   actions?: ReactNode;
   summary?: "fleet" | { open: number | null };
   onRefresh?: () => void;
   actionError?: ActionError;
+  ascii?: boolean;
 }) {
   const { fleet, fleetError, incidentsError, refresh } = useWorkspace();
-  return <>
-    <header className="topbar">
-      <div>
-        <h1 tabIndex={-1}>{title}</h1>
-        <p className="muted">{description}</p>
+  const fade = ascii ? ("fade" as const) : undefined;
+  const fleetMeta = fleet && (
+    <span className="workspace-meta">· {fleet.total} {fleet.total === 1 ? "host" : "hosts"}{fleetError ? " · cached" : ""}</span>
+  );
+  const headerContent = (
+    <>
+      <header className="topbar">
+        <div>
+          <h1 tabIndex={-1}>{title}</h1>
+          <p className="muted">{description}</p>
+        </div>
+        <div className="header-actions">{actions}</div>
+      </header>
+      <div className="workspace-toolbar">
+        <span className="workspace-context" data-ascii={fade}>{summary === "fleet" ? <>
+          Local workspace {fleetMeta}
+        </> : summary ? <>
+          {summary.open === null ? incidentsError ? "Incident data unavailable" : <AsciiLoading as="span" className="workspace-context-loading" label="Loading incidents…" lines={1} widths={["100%"]} /> : `${summary.open} open${incidentsError ? " · cached" : ""}`}
+        </> : "Local workspace"}</span>
+        {summary && <div className="workspace-toolbar-actions">
+          <span className="workspace-meta">{summary === "fleet" ? "Fleet" : "Incident"} refresh · 10s</span>
+          <Button size="sm" data-ascii={fade} onClick={onRefresh ?? (() => void refresh())}><WorkspaceIcon name="refresh" />Refresh</Button>
+        </div>}
       </div>
-      <div className="header-actions">{actions}</div>
-    </header>
-    <div className="workspace-toolbar">
-      <span className="workspace-context">{summary === "fleet" ? <>
-        Local workspace {fleet && <span className="workspace-meta">· {fleet.total} {fleet.total === 1 ? "host" : "hosts"}{fleetError ? " · cached" : ""}</span>}
-      </> : summary ? <>
-        {summary.open === null ? incidentsError ? "Incident data unavailable" : <AsciiLoading as="span" className="workspace-context-loading" label="Loading incidents…" lines={1} widths={["100%"]} /> : `${summary.open} open${incidentsError ? " · cached" : ""}`}
-      </> : "Local workspace"}</span>
-      {summary && <div className="workspace-toolbar-actions">
-        <span className="workspace-meta">{summary === "fleet" ? "Fleet" : "Incident"} refresh · 10s</span>
-        <Button size="sm" onClick={onRefresh ?? (() => void refresh())}><WorkspaceIcon name="refresh" />Refresh</Button>
-      </div>}
-    </div>
+    </>
+  );
+  return <>
+    {ascii ? (
+      <AsciiCardReveal revealOnMount={true} {...OVERVIEW_CARD_REVEAL}>
+        {headerContent}
+      </AsciiCardReveal>
+    ) : headerContent}
     <WorkspaceNotices action={actionError} />
   </>;
 }

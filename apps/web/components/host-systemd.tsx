@@ -1,7 +1,7 @@
 import { useEffect, useId, useState, type ReactNode } from "react";
 import { SYSTEMD_STALE_AFTER_SECONDS, type HostSystemdStatus } from "@opspilot/contracts";
 import { api, ApiError } from "../lib/api";
-import { AsciiLoading } from "./ascii-card-reveal";
+import { AsciiCardReveal, AsciiLoading, OVERVIEW_CARD_REVEAL } from "./ascii-card-reveal";
 import { Badge } from "./ui";
 
 export const systemdStates = {
@@ -30,9 +30,10 @@ export function systemdReportCurrent(status: HostSystemdStatus | null | undefine
   return Boolean(status?.report?.current && observedAt && systemdObservedCurrent(observedAt, now) && !failed);
 }
 
-export function HostSystemd({ hostId, refreshKey, children }: {
+export function HostSystemd({ hostId, refreshKey, ascii = false, children }: {
   hostId: string;
   refreshKey: number;
+  ascii?: boolean;
   children?: (view: { result: HostSystemdStatus | null; failed: boolean; loading: boolean; current: boolean }) => ReactNode;
 }) {
   const titleId = useId();
@@ -82,10 +83,9 @@ export function HostSystemd({ hostId, refreshKey, children }: {
 
   const { report, service, online } = result ?? {};
   const fresh = service?.freshness === "fresh" && current;
-  return (
-    <section className="host-systemd" aria-labelledby={titleId}>
-      <h3 id={titleId}>systemd status</h3>
-      {!result && !failed && <AsciiLoading label="Loading service status…" lines={1} widths={["76%"]} />}
+  const fade = ascii ? ("fade" as const) : undefined;
+  const observation = (
+    <>
       {failed ? (
         <p className="muted small" role="status">Service refresh failed. {service ? "Showing the last received observation." : "Service status is unavailable."}</p>
       ) : result && (
@@ -95,10 +95,22 @@ export function HostSystemd({ hostId, refreshKey, children }: {
       {service && (
         <div className="host-systemd-observation">
           <strong>{service.name}</strong>
-          <Badge tone={fresh ? systemdStates[service.state].tone : "neutral"} dot>{systemdStates[service.state].label}</Badge>
+          <Badge tone={fresh ? systemdStates[service.state].tone : "neutral"} dot data-ascii={fade}>{systemdStates[service.state].label}</Badge>
           <span className="tiny">{fresh ? "Fresh" : !failed && !online ? "Stale · Agent offline" : "Stale"} · Observed <time dateTime={service.observed_at}>{new Date(service.observed_at).toLocaleString()}</time></span>
         </div>
       )}
+    </>
+  );
+  return (
+    <section className="host-systemd" aria-labelledby={titleId}>
+      <h3 id={titleId}>systemd status</h3>
+      {view.loading ? (
+        <AsciiLoading label="Loading service status…" lines={1} widths={["76%"]} />
+      ) : ascii ? (
+        <AsciiCardReveal revealOnMount={true} {...OVERVIEW_CARD_REVEAL}>
+          {observation}
+        </AsciiCardReveal>
+      ) : observation}
       <p className="tiny">Agent-reported unit state, not endpoint reachability.</p>
     </section>
   );
