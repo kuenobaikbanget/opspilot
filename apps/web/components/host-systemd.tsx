@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { SYSTEMD_STALE_AFTER_SECONDS, type HostSystemdStatus } from "@opspilot/contracts";
 import { api, ApiError } from "../lib/api";
 import { AsciiCardReveal, AsciiLoading, OVERVIEW_FAST_REVEAL } from "./ascii-card-reveal";
@@ -40,6 +40,8 @@ type SystemdEntry = {
   snapshot: SystemdSnapshot;
   refreshKey: number;
   pending: boolean;
+  requestSeq: number;
+  abort: AbortController | null;
   refCount: number;
   timer: ReturnType<typeof setInterval> | null;
   listeners: Set<(snapshot: SystemdSnapshot) => void>;
@@ -51,22 +53,36 @@ function notifyEntry(entry: SystemdEntry) {
   for (const listener of entry.listeners) listener(entry.snapshot);
 }
 
-async function fetchEntry(hostId: string, entry: SystemdEntry) {
-  if (entry.pending) return;
+function schedulePoll(hostId: string, entry: SystemdEntry) {
+  if (entry.timer) clearInterval(entry.timer);
+  entry.timer = setInterval(() => {
+    if (systemdStore.get(hostId) === entry) void fetchEntry(hostId, entry);
+  }, 10_000);
+}
+
+async function fetchEntry(hostId: string, entry: SystemdEntry, { force = false } = {}) {
+  if (entry.pending && !force) return;
+  if (force) entry.abort?.abort();
+  const seq = ++entry.requestSeq;
+  const controller = new AbortController();
+  entry.abort = controller;
   entry.pending = true;
   try {
-    const next: HostSystemdStatus = await api(`/hosts/${hostId}/services`);
-    if (systemdStore.get(hostId) !== entry) return;
+    const next: HostSystemdStatus = await api(`/hosts/${hostId}/services`, "GET", undefined, controller.signal);
+    if (systemdStore.get(hostId) !== entry || seq !== entry.requestSeq) return;
     entry.snapshot = { result: next, failed: false, receivedAt: Date.now() };
     notifyEntry(entry);
   } catch (cause) {
-    if (systemdStore.get(hostId) !== entry) return;
+    if (systemdStore.get(hostId) !== entry || seq !== entry.requestSeq) return;
     if (!(cause instanceof ApiError && cause.status === 401)) {
       entry.snapshot = { ...entry.snapshot, failed: true };
       notifyEntry(entry);
     }
   } finally {
-    entry.pending = false;
+    if (entry.requestSeq === seq) {
+      entry.pending = false;
+      if (entry.abort === controller) entry.abort = null;
+    }
   }
 }
 
@@ -82,6 +98,8 @@ function subscribeSystemd(
       snapshot: { result: null, failed: false, receivedAt: 0 },
       refreshKey,
       pending: false,
+      requestSeq: 0,
+      abort: null,
       refCount: 0,
       timer: null,
       listeners: new Set(),
@@ -92,15 +110,13 @@ function subscribeSystemd(
   entry.listeners.add(listener);
   listener(entry.snapshot);
 
-  if (isNew || entry.refreshKey !== refreshKey) {
-    entry.refreshKey = refreshKey;
+  if (isNew) {
+    schedulePoll(hostId, entry);
     void fetchEntry(hostId, entry);
-  }
-
-  if (!entry.timer) {
-    entry.timer = setInterval(() => {
-      if (systemdStore.get(hostId) === entry) void fetchEntry(hostId, entry);
-    }, 10_000);
+  } else if (entry.refreshKey !== refreshKey) {
+    entry.refreshKey = refreshKey;
+    schedulePoll(hostId, entry);
+    void fetchEntry(hostId, entry, { force: true });
   }
 
   return () => {
@@ -110,9 +126,18 @@ function subscribeSystemd(
     entry.refCount -= 1;
     if (entry.refCount <= 0) {
       if (entry.timer) clearInterval(entry.timer);
+      entry.abort?.abort();
       systemdStore.delete(hostId);
     }
   };
+}
+
+function refreshSystemd(hostId: string, refreshKey: number) {
+  const entry = systemdStore.get(hostId);
+  if (!entry || entry.refreshKey === refreshKey) return;
+  entry.refreshKey = refreshKey;
+  schedulePoll(hostId, entry);
+  void fetchEntry(hostId, entry, { force: true });
 }
 
 export function HostSystemd({ hostId, refreshKey, ascii = false, children }: {
@@ -127,12 +152,22 @@ export function HostSystemd({ hostId, refreshKey, ascii = false, children }: {
     return existing ?? { result: null, failed: false, receivedAt: 0 };
   });
   const [now, setNow] = useState(() => Date.now());
+  const refreshKeyRef = useRef(refreshKey);
+  refreshKeyRef.current = refreshKey;
+  const lastSyncRef = useRef({ hostId, refreshKey });
 
   useEffect(() => {
-    return subscribeSystemd(hostId, refreshKey, (next) => {
+    return subscribeSystemd(hostId, refreshKeyRef.current, (next) => {
       setSnapshot(next);
       if (next.receivedAt) setNow(next.receivedAt);
     });
+  }, [hostId]);
+
+  useEffect(() => {
+    const prev = lastSyncRef.current;
+    lastSyncRef.current = { hostId, refreshKey };
+    if (prev.hostId !== hostId || prev.refreshKey === refreshKey) return;
+    refreshSystemd(hostId, refreshKey);
   }, [hostId, refreshKey]);
 
   const { result, failed } = snapshot;

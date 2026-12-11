@@ -288,6 +288,17 @@ export function AsciiPressureTrack({ value, limit }: { value: number; limit: num
 
     track.setAttribute("data-pressure-anim", "pending");
 
+    return () => {
+      track.removeAttribute("data-pressure-anim");
+    };
+  }, [canAnimate]);
+
+  useEffect(() => {
+    if (!canAnimate) return;
+    const canvas = canvasRef.current;
+    const track = canvas?.parentElement;
+    if (!canvas || !track) return;
+
     let raf = 0;
     let observer: MutationObserver | null = null;
     let started = false;
@@ -418,7 +429,6 @@ export function AsciiPressureTrack({ value, limit }: { value: number; limit: num
     return () => {
       observer?.disconnect();
       if (raf) window.cancelAnimationFrame(raf);
-      track.removeAttribute("data-pressure-anim");
     };
   }, [canAnimate]);
 

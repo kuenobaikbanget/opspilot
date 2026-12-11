@@ -340,3 +340,45 @@ test("HostSignals transitions from live to stale when its client-side stale time
   expect(afterTimer).toContain("Stale measured signal. Not live.");
   expect(afterTimer).not.toContain("Live measured signal.");
 });
+
+test("HostSystemd preserves last observation on refresh, deduplicates subscribers, and ignores stale in-flight responses", async () => {
+  const {
+    initialRequests,
+    whilePending,
+    afterSecondClickRequests,
+    afterNewerResolved,
+    afterStaleResolved,
+    afterFailedRefresh,
+  } = await scenario("overview-services-refresh");
+
+  expect(initialRequests).toBe(1);
+  expect(whilePending.requests).toBe(2);
+  expect(whilePending.riskSkeletons).toBe(0);
+  expect(whilePending.inspectorSkeletons).toBe(0);
+  expect(whilePending.riskServices).toContain("mock-edge-proxy.service");
+  expect(whilePending.inspectorSystemd).toContain("mock-edge-proxy.service");
+
+  expect(afterSecondClickRequests).toBe(3);
+  expect(afterNewerResolved.riskServices).toContain("refreshed-edge-proxy.service");
+  expect(afterNewerResolved.inspectorSystemd).toContain("refreshed-edge-proxy.service");
+  expect(afterStaleResolved.riskServices).toContain("refreshed-edge-proxy.service");
+  expect(afterStaleResolved.inspectorSystemd).toContain("refreshed-edge-proxy.service");
+
+  expect(afterFailedRefresh.inspectorSystemd).toContain("Service refresh failed.");
+  expect(afterFailedRefresh.inspectorSystemd).toContain("Showing the last received observation.");
+  expect(afterFailedRefresh.inspectorSystemd).toContain("refreshed-edge-proxy.service");
+});
+
+test("AsciiPressureTrack waits in pending state until ancestor AsciiCardReveal surface becomes visible", async () => {
+  const { beforeReveal, afterSurfaceVisible } = await scenario("pressure-track-offscreen-reveal");
+
+  expect(beforeReveal.riskCardHidden).toBe(true);
+  expect(beforeReveal.riskCardOpacity).toBe("0");
+  expect(beforeReveal.riskTrackAnim).toBe("pending");
+  expect(beforeReveal.inspectorHidden).toBe(true);
+  expect(beforeReveal.inspectorOpacity).toBe("0");
+  expect(beforeReveal.inspectorTrackAnim).toBe("pending");
+
+  expect(afterSurfaceVisible.riskTrackAnim).toBe("play");
+  expect(afterSurfaceVisible.inspectorTrackAnim).toBe("play");
+});
