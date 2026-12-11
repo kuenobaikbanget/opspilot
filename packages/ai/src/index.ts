@@ -129,6 +129,11 @@ function parseDiagnosis(raw: string, evidenceIds: Set<string>): Diagnosis {
   };
 }
 
+/** Maximum evidence items forwarded to a single diagnosis prompt (covers all planned probes + initial evidence). */
+export const MAX_DIAGNOSIS_EVIDENCE_ITEMS = 20;
+/** Maximum serialized JSON payload characters for the untrusted diagnosis INPUT block. */
+export const MAX_DIAGNOSIS_PAYLOAD_CHARS = 48_000;
+
 /** Optional egress redaction controls; PII layers stay off unless explicitly enabled. */
 export type DiagnosisRedactionOptions = {
   /** Also redact email addresses and IP addresses (opt-in PII redaction). */
@@ -157,24 +162,41 @@ export async function generateDiagnosisWithUsage(
   redaction: DiagnosisRedactionOptions = {},
 ): Promise<DiagnosisWithUsage> {
   const baseUrl = normalizeProviderBaseUrl(connection.baseUrl);
-  const ids = new Set(evidence.map((item) => item.id));
   // Defense in depth: every string headed for the provider first has terminal control
   // characters / ANSI escapes / NUL bytes stripped (a compromised agent must not be
   // able to smuggle escape sequences into the prompt), then passes the multi-layer
   // redaction pipeline (with optional PII layers) before serialization.
   const pii = { redactEmail: redaction.redactPii === true, redactIp: redaction.redactPii === true };
   const clean = (value: string) => sanitizeText(value).text;
-  const payload = JSON.stringify({
-    incident: { title: clean(incident.title), category: clean(incident.category) },
-    evidence: evidence
-      .map((item) => ({ ...item, content: redactText(clean(item.content), pii).text.slice(0, 2500) }))
-      .slice(0, 12),
-    prior_resolutions: memory.slice(0, 5).map((item) => ({
-      ...item,
-      summary: redactText(clean(item.summary), pii).text.slice(0, 400),
-      resolution: redactText(clean(item.resolution), pii).text.slice(0, 600),
-    })),
-  }).slice(0, 18000);
+  const incidentInput = { title: clean(incident.title), category: clean(incident.category) };
+  const boundedEvidence = evidence
+    .slice(0, MAX_DIAGNOSIS_EVIDENCE_ITEMS)
+    .map((item) => ({ ...item, content: redactText(clean(item.content), pii).text.slice(0, 2500) }));
+  const boundedMemory = memory.slice(0, 5).map((item) => ({
+    ...item,
+    summary: redactText(clean(item.summary), pii).text.slice(0, 400),
+    resolution: redactText(clean(item.resolution), pii).text.slice(0, 600),
+  }));
+
+  // Drop lowest-priority trailing evidence items if needed so the serialized JSON
+  // stays within MAX_DIAGNOSIS_PAYLOAD_CHARS without corrupting JSON syntax.
+  let payload = JSON.stringify({
+    incident: incidentInput,
+    evidence: boundedEvidence,
+    prior_resolutions: boundedMemory,
+  });
+  while (payload.length > MAX_DIAGNOSIS_PAYLOAD_CHARS && boundedEvidence.length > 1) {
+    boundedEvidence.pop();
+    payload = JSON.stringify({
+      incident: incidentInput,
+      evidence: boundedEvidence,
+      prior_resolutions: boundedMemory,
+    });
+  }
+  if (payload.length > MAX_DIAGNOSIS_PAYLOAD_CHARS) {
+    payload = payload.slice(0, MAX_DIAGNOSIS_PAYLOAD_CHARS);
+  }
+  const ids = new Set(boundedEvidence.map((item) => item.id));
 
   const framed = `${UNTRUSTED_PREAMBLE}\n\nINPUT: ${payload}\n\n${UNTRUSTED_EPILOGUE}`;
   const prompt = `${system}\n\n${framed}`;

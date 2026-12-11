@@ -73,6 +73,12 @@ const WEIGHTS = {
   errorSignalMax: 24,
 } as const;
 
+/** Normalizes a stored evidence source name by stripping any `tool:` prefix. */
+function normalizeSourceName(source: string): string {
+  const lower = source.trim().toLowerCase();
+  return lower.startsWith("tool:") ? lower.slice("tool:".length) : lower;
+}
+
 /** Lowercased alphanumeric tokens with stopwords and single characters removed. */
 function tokenize(text: string): string[] {
   return text.toLowerCase().match(/[a-z0-9]+/g)?.filter((token) => token.length > 1 && !STOPWORDS.has(token)) ?? [];
@@ -126,14 +132,16 @@ export function scoreEvidenceRelevance(
       score += Math.min(WEIGHTS.errorSignalMax, indicators.length * WEIGHTS.errorSignalPerIndicator);
     }
 
+    const normalizedSource = normalizeSourceName(item.source);
+
     // Source relevance to the incident category.
-    if (categorySources.some((source) => item.source.toLowerCase().includes(source))) {
+    if (categorySources.some((source) => normalizedSource.includes(source))) {
       signals.push("category_match");
       score += WEIGHTS.categoryMatch;
     }
 
     // Generally diagnostic sources, ranked first regardless of category.
-    if (PRIORITY_SOURCES.has(item.source.toLowerCase())) {
+    if (PRIORITY_SOURCES.has(normalizedSource)) {
       signals.push("source_priority");
       score += WEIGHTS.sourcePriority;
     }

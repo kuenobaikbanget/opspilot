@@ -306,3 +306,104 @@ func TestReadConfigRejectsInvalidSystemdUnitOptIn(t *testing.T) {
 		}
 	}
 }
+
+func utf16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		if r > 0xFFFF {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
+}
+
+func TestInspectTopProcessesCapsLinesAndDrainsBusyHost(t *testing.T) {
+	bin := t.TempDir()
+	// Generate 1,500 lines (~75 KiB > workloadOutputCap 32 KiB) so ps would trip
+	// runBoundedCommand's 32 KiB cap if top_processes didn't cap & drain safely.
+	script := `#!/bin/sh
+printf '  PID  PPID COMMAND         %%CPU %%MEM\n'
+i=1
+while [ "$i" -le 1500 ]; do
+  printf '%5d     1 worker-%04d     12.3  1.2\n' "$i" "$i"
+  i=$((i + 1))
+done
+`
+	psPath := filepath.Join(bin, "ps")
+	if err := os.WriteFile(psPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+
+	ok, out := inspect(config{}, diagnosticRequest{Tool: "top_processes"})
+	if !ok {
+		t.Fatalf("top_processes on busy host failed: %q", out)
+	}
+	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	if len(lines) != topProcessesMaxLines {
+		t.Fatalf("line count = %d, want %d", len(lines), topProcessesMaxLines)
+	}
+	if !strings.Contains(lines[0], "PID") || !strings.Contains(lines[1], "worker-0001") {
+		t.Fatalf("expected header and top line preserved, got %q / %q", lines[0], lines[1])
+	}
+	if utf16Len(out) > maxDiagnosticResultContentChars {
+		t.Fatalf("utf16Len = %d > %d", utf16Len(out), maxDiagnosticResultContentChars)
+	}
+}
+
+func TestInspectTopProcessesPreservesFailure(t *testing.T) {
+	bin := t.TempDir()
+	psPath := filepath.Join(bin, "ps")
+	if err := os.WriteFile(psPath, []byte("#!/bin/sh\necho 'ps failed' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+
+	ok, out := inspect(config{}, diagnosticRequest{Tool: "top_processes"})
+	if ok || !strings.Contains(out, "ps failed") {
+		t.Fatalf("expected failure with stderr, got ok=%v out=%q", ok, out)
+	}
+}
+
+func TestBoundDiagnosticContentRespectsKeepSemanticsAndUTF16Limit(t *testing.T) {
+	short := "short output\n"
+	if got := boundDiagnosticContent("docker_logs", short, maxDiagnosticResultContentChars); got != short {
+		t.Fatalf("short content modified: %q", got)
+	}
+
+	// Head-kept tool: keep leading lines up to maxDiagnosticResultContentChars UTF-16 units.
+	headInput := "HEAD_START:" + strings.Repeat("a", 16050) + ":HEAD_END"
+	headGot := boundDiagnosticContent("top_processes", headInput, maxDiagnosticResultContentChars)
+	if !strings.HasPrefix(headGot, "HEAD_START:") || strings.Contains(headGot, ":HEAD_END") {
+		t.Fatalf("head-kept tool did not keep head: prefix=%q", headGot[:30])
+	}
+	if utf16Len(headGot) != maxDiagnosticResultContentChars {
+		t.Fatalf("head utf16Len = %d, want %d", utf16Len(headGot), maxDiagnosticResultContentChars)
+	}
+
+	// Tail-kept tools: keep newest trailing lines up to maxDiagnosticResultContentChars UTF-16 units.
+	for _, tool := range []string{"docker_logs", "recent_logs", "oom_events"} {
+		tailInput := "OLD_LINE:" + strings.Repeat("b", 16050) + ":NEW_LINE"
+		tailGot := boundDiagnosticContent(tool, tailInput, maxDiagnosticResultContentChars)
+		if !strings.HasSuffix(tailGot, ":NEW_LINE") || strings.Contains(tailGot, "OLD_LINE:") {
+			t.Fatalf("%s did not keep tail", tool)
+		}
+		if utf16Len(tailGot) != maxDiagnosticResultContentChars {
+			t.Fatalf("%s tail utf16Len = %d, want %d", tool, utf16Len(tailGot), maxDiagnosticResultContentChars)
+		}
+	}
+
+	// Non-BMP UTF-8 (4-byte emoji = 2 UTF-16 units) never splits a rune or exceeds UTF-16 cap.
+	emojis := strings.Repeat("🔥", 9000) // 18,000 UTF-16 code units
+	for _, tool := range []string{"top_processes", "docker_logs"} {
+		bounded := boundDiagnosticContent(tool, emojis, maxDiagnosticResultContentChars)
+		if utf16Len(bounded) > maxDiagnosticResultContentChars {
+			t.Fatalf("%s emoji utf16Len = %d > %d", tool, utf16Len(bounded), maxDiagnosticResultContentChars)
+		}
+		if !strings.HasPrefix(bounded, "🔥") || !strings.HasSuffix(bounded, "🔥") {
+			t.Fatalf("%s split a multi-byte UTF-8 rune", tool)
+		}
+	}
+}

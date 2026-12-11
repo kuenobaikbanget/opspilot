@@ -116,6 +116,34 @@ describe("scoreEvidenceRelevance", () => {
       expect(item.relevance.matchedSignals).not.toContain("category_match");
     }
   });
+
+  test("Hub tool:-prefixed priority sources match PRIORITY_SOURCES identically to raw names", () => {
+    const serviceIncident = { title: "nginx degraded", category: "service" };
+    for (const rawTool of ["recent_logs", "service_status", "docker_logs"] as const) {
+      const [unprefixed] = scoreEvidenceRelevance(serviceIncident, [
+        { id: "raw", source: rawTool, content: "ok", created_at: "2025-01-01T10:05:00.000Z" },
+      ]);
+      const [prefixed] = scoreEvidenceRelevance(serviceIncident, [
+        { id: "prefixed", source: `tool:${rawTool}`, content: "ok", created_at: "2025-01-01T10:05:00.000Z" },
+      ]);
+      expect(prefixed!.relevance.matchedSignals).toContain("source_priority");
+      expect(prefixed!.relevance.matchedSignals).toContain("category_match");
+      expect(prefixed!.relevance.matchedSignals).toEqual(unprefixed!.relevance.matchedSignals);
+      expect(prefixed!.relevance.score).toBe(unprefixed!.relevance.score);
+    }
+
+    // Case-insensitive tool: prefix also normalizes cleanly, while non-priority tools do not gain source_priority.
+    const [upperDockerLogs] = scoreEvidenceRelevance(serviceIncident, [
+      { id: "upper", source: "TOOL:Docker_Logs", content: "ok", created_at: "2025-01-01T10:05:00.000Z" },
+    ]);
+    expect(upperDockerLogs!.relevance.matchedSignals).toContain("source_priority");
+
+    const [topProcesses] = scoreEvidenceRelevance({ title: "High load", category: "cpu" }, [
+      { id: "tp", source: "tool:top_processes", content: "pid 1", created_at: "2025-01-01T10:05:00.000Z" },
+    ]);
+    expect(topProcesses!.relevance.matchedSignals).toContain("category_match");
+    expect(topProcesses!.relevance.matchedSignals).not.toContain("source_priority");
+  });
 });
 
 describe("sortScoredEvidence", () => {

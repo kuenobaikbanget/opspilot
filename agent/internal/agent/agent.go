@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -21,6 +22,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 )
@@ -947,7 +949,8 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 			request := diagnosticRequest{Type: envelope.Type, RequestID: envelope.RequestID, Tool: envelope.Tool, Service: envelope.Service}
 			go func(r diagnosticRequest) {
 				ok, out := inspect(cfg, r)
-				res := diagnosticResult{Type: "diagnostic_result", RequestID: r.RequestID, Tool: r.Tool, Ok: ok, Content: redact(out)}
+				content := boundDiagnosticContent(r.Tool, redact(out), maxDiagnosticResultContentChars)
+				res := diagnosticResult{Type: "diagnostic_result", RequestID: r.RequestID, Tool: r.Tool, Ok: ok, Content: content}
 				if err := conn.send(res); err != nil {
 					log.Printf("result send failed: %v", err)
 				}
@@ -972,6 +975,161 @@ func sample(cfg config, cpu *cpuSampler) (telemetry, bool) {
 		return telemetry{}, false
 	}
 	return telemetry{Type: "telemetry", Timestamp: time.Now().UTC().Format(time.RFC3339), CPUPercent: cpuPct, MemoryPercent: mem, DiskPercent: disk, NetworkRxBytes: rx, NetworkTxBytes: tx, UptimeSeconds: up, ConfigHashes: configHashes(cfg.ConfigFiles)}, true
+}
+
+const (
+	// maxDiagnosticResultContentChars matches MAX_DIAGNOSTIC_RESULT_CONTENT_CHARS in @opspilot/contracts (UTF-16 code units).
+	maxDiagnosticResultContentChars = 16000
+	// topProcessesMaxLines matches DIAGNOSTIC_MINIMIZATION_RULES.top_processes.maxLines.
+	topProcessesMaxLines = 64
+	// topProcessesDrainCap bounds total stdout drained from ps before aborting.
+	topProcessesDrainCap = 4 * 1024 * 1024
+)
+
+// headLineCapture writes at most maxLines newline-terminated lines and maxBytes
+// into buf, then discards remaining writes up to drainCap so commands like ps on
+// busy hosts exit cleanly instead of failing with an output-cap error.
+type headLineCapture struct {
+	buf      bytes.Buffer
+	lines    int
+	maxLines int
+	maxBytes int
+	drained  int
+	drainCap int
+	full     bool
+}
+
+func (h *headLineCapture) Write(p []byte) (int, error) {
+	origLen := len(p)
+	if h.drained+origLen > h.drainCap {
+		return 0, errors.New("output cap exceeded")
+	}
+	h.drained += origLen
+	if h.full {
+		return origLen, nil
+	}
+	for len(p) > 0 {
+		remaining := h.maxBytes - h.buf.Len()
+		if remaining <= 0 || h.lines >= h.maxLines {
+			h.full = true
+			return origLen, nil
+		}
+		idx := bytes.IndexByte(p, '\n')
+		if idx == -1 {
+			chunk := p
+			if len(chunk) > remaining {
+				chunk = chunk[:remaining]
+				h.full = true
+			}
+			h.buf.Write(chunk)
+			break
+		}
+		line := p[:idx+1]
+		if len(line) > remaining {
+			h.buf.Write(line[:remaining])
+			h.full = true
+			break
+		}
+		h.buf.Write(line)
+		h.lines++
+		p = p[idx+1:]
+		if h.lines >= h.maxLines {
+			h.full = true
+			break
+		}
+	}
+	return origLen, nil
+}
+
+// runHeadBoundedCommand executes a fixed non-shell command with a 5s deadline,
+// capturing at most maxLines lines / maxBytes of stdout while safely draining
+// remaining stdout up to topProcessesDrainCap so unbounded commands like ps
+// succeed on busy hosts.
+func runHeadBoundedCommand(maxLines, maxBytes int, args ...string) (bool, string) {
+	if len(args) == 0 {
+		return false, "no command"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), workloadCmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	cmd.Env = []string{"LC_ALL=C"}
+	cmd.WaitDelay = 100 * time.Millisecond
+	stdout := headLineCapture{maxLines: maxLines, maxBytes: maxBytes, drainCap: topProcessesDrainCap}
+	var stderr boundedOutput
+	stderr.cap = workloadStderrCap
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if ctx.Err() == context.DeadlineExceeded {
+		err = context.DeadlineExceeded
+	}
+	text := stdout.buf.String()
+	if stderrText := stderr.buf.String(); stderrText != "" {
+		if text != "" && !strings.HasSuffix(text, "\n") {
+			text += "\n"
+		}
+		text += stderrText
+	}
+	if err != nil {
+		return false, fmt.Sprintf("%v: %s", err, text)
+	}
+	return true, text
+}
+
+func topProcesses() (bool, string) {
+	return runHeadBoundedCommand(topProcessesMaxLines, maxDiagnosticResultContentChars, "ps", "-eo", "pid,ppid,comm,%cpu,%mem", "--sort=-%cpu")
+}
+
+func utf16UnitsForRune(r rune) int {
+	if r > 0xFFFF {
+		return 2
+	}
+	return 1
+}
+
+// boundDiagnosticContent caps diagnostic content to maxUTF16 UTF-16 code units
+// (matching JS string.length checked by Hub parseDiagnosticResult) on valid UTF-8
+// rune boundaries, keeping the tail for log tools and the head for table/status tools.
+func boundDiagnosticContent(tool, content string, maxUTF16 int) string {
+	if maxUTF16 <= 0 {
+		return ""
+	}
+	totalUnits := 0
+	for i := 0; i < len(content); {
+		r, size := utf8.DecodeRuneInString(content[i:])
+		totalUnits += utf16UnitsForRune(r)
+		i += size
+	}
+	if totalUnits <= maxUTF16 {
+		return content
+	}
+	keepTail := tool == "recent_logs" || tool == "oom_events" || tool == "docker_logs"
+	if keepTail {
+		units := 0
+		start := len(content)
+		for start > 0 {
+			r, size := utf8.DecodeLastRuneInString(content[:start])
+			u := utf16UnitsForRune(r)
+			if units+u > maxUTF16 {
+				break
+			}
+			units += u
+			start -= size
+		}
+		return content[start:]
+	}
+	units := 0
+	end := 0
+	for end < len(content) {
+		r, size := utf8.DecodeRuneInString(content[end:])
+		u := utf16UnitsForRune(r)
+		if units+u > maxUTF16 {
+			break
+		}
+		units += u
+		end += size
+	}
+	return content[:end]
 }
 
 // commandResult runs one diagnostic or unit query through the bounded executor.
@@ -1004,7 +1162,7 @@ func inspect(cfg config, r diagnosticRequest) (bool, string) {
 		return commandResult("docker", "ps", "--format", "{{.Names}} {{.Status}} {{.Ports}}")
 	}
 	if r.Tool == "top_processes" {
-		return commandResult("ps", "-eo", "pid,ppid,comm,%cpu,%mem", "--sort=-%cpu")
+		return topProcesses()
 	}
 	if r.Tool == "oom_events" {
 		return commandResult("journalctl", "-k", "--since", "-30min", "-n", "40", "--no-pager", "--output", "short-iso")

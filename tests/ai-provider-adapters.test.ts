@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { ProviderProtocol } from "../packages/contracts/src/index";
-import { generateDiagnosis, type ProviderConnection } from "../packages/ai/src/index";
+import { generateDiagnosis, MAX_DIAGNOSIS_EVIDENCE_ITEMS, MAX_DIAGNOSIS_PAYLOAD_CHARS, type ProviderConnection } from "../packages/ai/src/index";
 import { ProviderError } from "../packages/ai/src/provider-http";
 import { FIXTURE_DUMMY_KEY, fixtureInput, startProviderFixture, type FixtureMode } from "./helpers/provider-https-fixture";
 
@@ -180,7 +180,7 @@ for (const [model, supportsThinking] of [
 
 test("native adapter prompt preserves redaction and bounded evidence/memory context", async () => {
   const fixture = await startProviderFixture();
-  const sensitiveEvidence = Array.from({ length: 14 }, (_, index) => ({
+  const sensitiveEvidence = Array.from({ length: MAX_DIAGNOSIS_EVIDENCE_ITEMS + 2 }, (_, index) => ({
     id: `evidence-${index}`, source: "measured-log",
     content: index === 0 ? `Authorization: Bearer dummy-bearer-secret password=dummy-password api_key=dummy-api-key token=dummy-token ${"x".repeat(3000)}` : "Measured fact ".repeat(20),
   }));
@@ -197,7 +197,7 @@ test("native adapter prompt preserves redaction and bounded evidence/memory cont
     const input = fixtureInput(sent.body);
     const sentEvidence = input.evidence as typeof sensitiveEvidence;
     const sentMemory = input.prior_resolutions as typeof sensitiveMemory;
-    expect(sentEvidence).toHaveLength(12);
+    expect(sentEvidence).toHaveLength(MAX_DIAGNOSIS_EVIDENCE_ITEMS);
     expect(sentMemory).toHaveLength(5);
     expect(sentEvidence[0]!.content.length).toBe(2500);
     for (const item of sentMemory) {
@@ -206,6 +206,46 @@ test("native adapter prompt preserves redaction and bounded evidence/memory cont
     }
     for (const secret of ["dummy-bearer-secret", "dummy-password", "dummy-api-key", "dummy-token", "dummy-memory-secret", "dummy-memory-token"]) expect(sent.rawBody).not.toContain(secret);
     expect(sent.rawBody).toContain("[REDACTED]");
+  } finally { await fixture.close(); }
+});
+
+test("prompt carries all 14+ planned-probe evidence items and valid JSON beyond 18,000 chars", async () => {
+  const fixture = await startProviderFixture();
+  const fullPlanEvidence = Array.from({ length: 14 }, (_, index) => ({
+    id: `probe-${index}`,
+    source: index === 0 ? "metrics" : `tool:probe_${index}`,
+    content: `line-${index} `.padEnd(1600, "a"),
+  }));
+  try {
+    await generateDiagnosis({
+      id: "d0000000-0000-4000-8000-000000000011", protocol: "openai-compatible",
+      baseUrl: fixture.baseUrl, apiKey: FIXTURE_DUMMY_KEY, model: "fixture-model",
+    }, incident, fullPlanEvidence, memory, fixture.post);
+    const input = fixtureInput(fixture.requests[0]!.body);
+    const sentEvidence = input.evidence as typeof fullPlanEvidence;
+    expect(sentEvidence).toHaveLength(14);
+    expect((input.prior_resolutions as unknown[]).length).toBe(1);
+  } finally { await fixture.close(); }
+});
+
+test("prompt drops trailing evidence items cleanly rather than truncating JSON when exceeding MAX_DIAGNOSIS_PAYLOAD_CHARS", async () => {
+  const fixture = await startProviderFixture();
+  const hugeEvidence = Array.from({ length: MAX_DIAGNOSIS_EVIDENCE_ITEMS }, (_, index) => ({
+    id: `huge-${index}`,
+    source: "tool:docker_logs",
+    content: `${index}: `.padEnd(2500, "z"),
+  }));
+  try {
+    await generateDiagnosis({
+      id: "d0000000-0000-4000-8000-000000000011", protocol: "openai-compatible",
+      baseUrl: fixture.baseUrl, apiKey: FIXTURE_DUMMY_KEY, model: "fixture-model",
+    }, incident, hugeEvidence, memory, fixture.post);
+    const input = fixtureInput(fixture.requests[0]!.body);
+    const sentEvidence = input.evidence as typeof hugeEvidence;
+    expect(sentEvidence.length).toBeGreaterThan(0);
+    expect(sentEvidence.length).toBeLessThan(MAX_DIAGNOSIS_EVIDENCE_ITEMS);
+    expect(JSON.stringify(input).length).toBeLessThanOrEqual(MAX_DIAGNOSIS_PAYLOAD_CHARS);
+    expect((input.prior_resolutions as unknown[]).length).toBe(1);
   } finally { await fixture.close(); }
 });
 
