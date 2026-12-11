@@ -98,6 +98,7 @@ test("overview risk card and pressure inspector display the host systemd service
   expect(ok.riskServices).toContain("Running");
   expect(ok.inspectorSystemd).toContain("mock-edge-proxy.service");
   expect(ok.inspectorSystemd).toContain("Fresh");
+  expect(ok.serviceRequests).toBe(1);
 
   const failed = await scenario("overview-services-error");
   expect(failed.riskServices).toContain("Unavailable");
@@ -165,7 +166,13 @@ test("overview dashboard cards show ASCII skeletons while loading and clear clea
   expect(midState.asciiMarks.inspectorSurfaces).toBe(1);
   expect(midState.asciiMarks.inspectorInReveal).toBe(1);
   expect(midState.asciiMarks.inspectorGauges).toBe(1);
-  expect(midState.asciiMarks.aiCardSurface).toBe(1);
+  expect(midState.asciiMarks.aiCardSurface).toBe(0);
+  expect(midState.asciiMarks.aiCardInReveal).toBe(0);
+  expect(midState.asciiMarks.headerInReveal).toBe(1);
+  expect(midState.asciiMarks.headerFades).toBe(2);
+  expect(midState.asciiMarks.watchlistHeadInReveal).toBe(1);
+  expect(midState.asciiMarks.inventoryColumnsInReveal).toBe(1);
+  expect(midState.asciiMarks.pressureAsciiCanvases).toBe(0);
 
   expect(loadedState.remainingSkeletons).toBe(0);
   expect(loadedState.riskServices).toContain("mock-edge-proxy.service");
@@ -173,7 +180,7 @@ test("overview dashboard cards show ASCII skeletons while loading and clear clea
   expect(loadedState.advisory).toContain("Sustained worker load saturated CPU.");
   const marks = loadedState.asciiMarks;
   expect(marks.revealSurfaceRoots).toBe(0);
-  expect(marks.surfacesInReveals).toBe(6);
+  expect(marks.surfacesInReveals).toBe(7);
   expect(marks.summarySurface).toBe(1);
   expect(marks.summaryInReveal).toBe(1);
   expect(marks.riskSurfaces).toBe(1);
@@ -185,8 +192,14 @@ test("overview dashboard cards show ASCII skeletons while loading and clear clea
   expect(marks.inspectorSurfaces).toBe(1);
   expect(marks.inspectorInReveal).toBe(1);
   expect(marks.inspectorGauges).toBe(1);
-  expect(marks.inspectorFades).toBeGreaterThanOrEqual(3);
+  expect(marks.inspectorFades).toBeGreaterThanOrEqual(4);
   expect(marks.aiCardSurface).toBe(1);
+  expect(marks.aiCardInReveal).toBe(1);
+  expect(marks.headerInReveal).toBe(1);
+  expect(marks.headerFades).toBe(2);
+  expect(marks.watchlistHeadInReveal).toBe(1);
+  expect(marks.inventoryColumnsInReveal).toBe(1);
+  expect(marks.pressureAsciiCanvases).toBe(0);
   expect(marks.inventoryHeadInReveal).toBe(1);
   expect(marks.inventoryRowSurfaces).toBe(1);
   expect(marks.inventoryRowInReveal).toBe(1);
@@ -326,4 +339,46 @@ test("HostSignals transitions from live to stale when its client-side stale time
   expect(initialSignals).not.toContain("Stale measured signal. Not live.");
   expect(afterTimer).toContain("Stale measured signal. Not live.");
   expect(afterTimer).not.toContain("Live measured signal.");
+});
+
+test("HostSystemd preserves last observation on refresh, deduplicates subscribers, and ignores stale in-flight responses", async () => {
+  const {
+    initialRequests,
+    whilePending,
+    afterSecondClickRequests,
+    afterNewerResolved,
+    afterStaleResolved,
+    afterFailedRefresh,
+  } = await scenario("overview-services-refresh");
+
+  expect(initialRequests).toBe(1);
+  expect(whilePending.requests).toBe(2);
+  expect(whilePending.riskSkeletons).toBe(0);
+  expect(whilePending.inspectorSkeletons).toBe(0);
+  expect(whilePending.riskServices).toContain("mock-edge-proxy.service");
+  expect(whilePending.inspectorSystemd).toContain("mock-edge-proxy.service");
+
+  expect(afterSecondClickRequests).toBe(3);
+  expect(afterNewerResolved.riskServices).toContain("refreshed-edge-proxy.service");
+  expect(afterNewerResolved.inspectorSystemd).toContain("refreshed-edge-proxy.service");
+  expect(afterStaleResolved.riskServices).toContain("refreshed-edge-proxy.service");
+  expect(afterStaleResolved.inspectorSystemd).toContain("refreshed-edge-proxy.service");
+
+  expect(afterFailedRefresh.inspectorSystemd).toContain("Service refresh failed.");
+  expect(afterFailedRefresh.inspectorSystemd).toContain("Showing the last received observation.");
+  expect(afterFailedRefresh.inspectorSystemd).toContain("refreshed-edge-proxy.service");
+});
+
+test("AsciiPressureTrack waits in pending state until ancestor AsciiCardReveal surface becomes visible", async () => {
+  const { beforeReveal, afterSurfaceVisible } = await scenario("pressure-track-offscreen-reveal");
+
+  expect(beforeReveal.riskCardHidden).toBe(true);
+  expect(beforeReveal.riskCardOpacity).toBe("0");
+  expect(beforeReveal.riskTrackAnim).toBe("pending");
+  expect(beforeReveal.inspectorHidden).toBe(true);
+  expect(beforeReveal.inspectorOpacity).toBe("0");
+  expect(beforeReveal.inspectorTrackAnim).toBe("pending");
+
+  expect(afterSurfaceVisible.riskTrackAnim).toBe("play");
+  expect(afterSurfaceVisible.inspectorTrackAnim).toBe("play");
 });

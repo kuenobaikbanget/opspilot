@@ -11,9 +11,9 @@ export default function OverviewPage() {
   const { fleet, fleetError, openIncidents, incidentsError, incidents, endpoints, servicesError, hostRefresh, openIncident, inspectHost } = useWorkspace();
   const { checkingEndpointId, checkEndpoint, actionError } = useEndpointCheck();
   return <>
-    <WorkspaceHeader title="Know what’s close to the edge." description="See which resources have reached their configured limits and how much headroom is left." summary="fleet" actionError={actionError} actions={<>
-      <ButtonLink href="/connect"><WorkspaceIcon name="terminal" />Connect server</ButtonLink>
-      <ButtonLink href="/new-monitor" variant="primary"><WorkspaceIcon name="add" />New monitor</ButtonLink>
+    <WorkspaceHeader ascii title="Know what’s close to the edge." description="See which resources have reached their configured limits and how much headroom is left." summary="fleet" actionError={actionError} actions={<>
+      <ButtonLink href="/connect" data-ascii="fade"><WorkspaceIcon name="terminal" />Connect server</ButtonLink>
+      <ButtonLink href="/new-monitor" variant="primary" data-ascii="fade"><WorkspaceIcon name="add" />New monitor</ButtonLink>
     </>} />
     <ThresholdOverview
       fleet={fleet}

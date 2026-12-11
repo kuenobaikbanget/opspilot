@@ -13,11 +13,13 @@ const scenario = process.argv[2];
 let sessionStatus = scenario === "unauthorized" || scenario === "deep-link-login" ? 401 : scenario === "session-recovery" ? 503 : 200;
 let incidentStatus = scenario === "cold-failure" || scenario === "recovery" ? 503 : 200;
 const requests: string[] = [];
-const hostOnline = scenario === "overview-services" || scenario === "overview-services-error" || scenario === "overview-services-stale-timer" || scenario === "ascii-loading-transition" || scenario === "host-signals-refresh-failure" || scenario === "host-signals-stale-timer";
+const hostOnline = scenario === "overview-services" || scenario === "overview-services-error" || scenario === "overview-services-stale-timer" || scenario === "overview-services-refresh" || scenario === "pressure-track-offscreen-reveal" || scenario === "ascii-loading-transition" || scenario === "host-signals-refresh-failure" || scenario === "host-signals-stale-timer";
 const currentSample = scenario === "host-network-history" || scenario === "host-network-dense" || scenario === "host-resource-history" || scenario === "host-resource-autofollow" || hostOnline || scenario === "investigation-unavailable" || scenario === "unrelated-investigation";
 const deferredHosts = scenario === "ascii-loading-transition" ? Promise.withResolvers<Response>() : null;
 const deferredServices = scenario === "ascii-loading-transition" ? Promise.withResolvers<Response>() : null;
 const deferredHostServices = scenario === "ascii-loading-transition" ? Promise.withResolvers<Response>() : null;
+const deferredServiceReads: Array<PromiseWithResolvers<Response>> = [];
+let deferHostServicesQueue = false;
 const deferredInvestigation = scenario === "ascii-loading-transition" ? Promise.withResolvers<Response>() : null;
 const deferredMemory = scenario === "ascii-memory" ? [
   Promise.withResolvers<Response>(), Promise.withResolvers<Response>(), Promise.withResolvers<Response>(),
@@ -144,6 +146,11 @@ const fixtureFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     case `/api/hosts/${secondHostId}/services`: value = { agent_id: secondHostId, online: true, checked_at: sampleTime, report: null, service: null }; break;
     case `/api/hosts/${hostId}/services`:
       if (deferredHostServices) return deferredHostServices.promise.then(response => response.clone());
+      if (deferHostServicesQueue) {
+        const resolver = Promise.withResolvers<Response>();
+        deferredServiceReads.push(resolver);
+        return resolver.promise;
+      }
       if (scenario === "overview-services-error") {
         status = 503;
         value = { error: "Fixture systemd outage" };
@@ -237,6 +244,74 @@ const fixtureFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
 };
 Object.assign(globalThis, { fetch: fixtureFetch });
 Object.assign(window, { fetch: fixtureFetch });
+
+const observerCallbacks: Array<{ observer: IntersectionObserver; callback: IntersectionObserverCallback; elements: Set<Element> }> = [];
+if (scenario === "pressure-track-offscreen-reveal") {
+  const noop = () => {};
+  const fakeCtx = {
+    measureText: () => ({ width: 7 }),
+    fillText: noop,
+    clearRect: noop,
+    setTransform: noop,
+    save: noop,
+    restore: noop,
+    rect: noop,
+    clip: noop,
+    beginPath: noop,
+    roundRect: noop,
+    fillRect: noop,
+    fillStyle: "",
+    font: "",
+    textAlign: "center",
+    textBaseline: "middle",
+    globalAlpha: 1,
+  };
+  const origGetContext = window.HTMLCanvasElement.prototype.getContext;
+  window.HTMLCanvasElement.prototype.getContext = ((type: string) => (type === "2d" ? fakeCtx : origGetContext)) as unknown as typeof window.HTMLCanvasElement.prototype.getContext;
+  let rafId = 1;
+  const raf = (() => ++rafId) as unknown as typeof window.requestAnimationFrame;
+  const cancelRaf = noop as unknown as typeof window.cancelAnimationFrame;
+  window.requestAnimationFrame = raf;
+  window.cancelAnimationFrame = cancelRaf;
+  const FakeIntersectionObserver = class {
+    callback: IntersectionObserverCallback;
+    elements = new Set<Element>();
+    constructor(callback: IntersectionObserverCallback) {
+      this.callback = callback;
+      observerCallbacks.push({ observer: this as unknown as IntersectionObserver, callback, elements: this.elements });
+    }
+    observe(el: Element) { this.elements.add(el); }
+    unobserve(el: Element) { this.elements.delete(el); }
+    disconnect() { this.elements.clear(); }
+    takeRecords() { return []; }
+    root = null;
+    rootMargin = "";
+    thresholds = [];
+  } as unknown as typeof window.IntersectionObserver;
+  window.IntersectionObserver = FakeIntersectionObserver;
+  Object.assign(globalThis, {
+    requestAnimationFrame: raf,
+    cancelAnimationFrame: cancelRaf,
+    IntersectionObserver: FakeIntersectionObserver,
+    MutationObserver: window.MutationObserver,
+    NodeFilter: window.NodeFilter,
+    CustomEvent: window.CustomEvent,
+    getComputedStyle: window.getComputedStyle.bind(window),
+  });
+  const origGetRect = window.HTMLElement.prototype.getBoundingClientRect;
+  window.HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+    if (this.classList.contains("overview-risk-item") || this.classList.contains("overview-risk-card")) {
+      return { x: 0, y: 2000, top: 2000, bottom: 2180, left: 0, right: 320, width: 320, height: 180, toJSON: noop } as DOMRect;
+    }
+    if (this.classList.contains("overview-pressure-track")) {
+      return { x: 0, y: 2050, top: 2050, bottom: 2060, left: 0, right: 240, width: 240, height: 10, toJSON: noop } as DOMRect;
+    }
+    if (this.hasAttribute("data-ascii") || this.classList.contains("overview-ascii-reveal")) {
+      return { x: 0, y: 0, top: 0, bottom: 100, left: 0, right: 320, width: 320, height: 100, toJSON: noop } as DOMRect;
+    }
+    return origGetRect.call(this);
+  };
+}
 
 const container = window.document.createElement("div");
 window.document.body.append(container);
@@ -357,6 +432,7 @@ try {
       console.log(JSON.stringify({
         riskServices: document.querySelector(".overview-risk-services")?.textContent,
         inspectorSystemd: document.querySelector(".overview-inspector .host-systemd")?.textContent,
+        serviceRequests: requests.filter(r => r === `/api/hosts/${hostId}/services`).length,
       }));
       break;
     case "overview-services-stale-timer": {
@@ -369,6 +445,101 @@ try {
         afterRisk: document.querySelector(".overview-risk-services")?.textContent,
         afterInspector: document.querySelector(".overview-inspector .host-systemd")?.textContent,
       }));
+      break;
+    }
+    case "overview-services-refresh": {
+      const servicePayload = (name: string) => Response.json({
+        agent_id: hostId,
+        online: true,
+        checked_at: sampleTime,
+        report: { status: "observed", observed_at: sampleTime, current: true },
+        service: {
+          id: "d0000000-0000-4000-8000-000000000003",
+          agent_id: hostId,
+          name,
+          runtime: "systemd",
+          source: "agent_systemd",
+          state: "running",
+          observed_at: sampleTime,
+          freshness: "fresh",
+        },
+      });
+      const countServiceRequests = () => requests.filter(r => r === `/api/hosts/${hostId}/services`).length;
+      const initialRequests = countServiceRequests();
+      deferHostServicesQueue = true;
+      await click("Refresh");
+      const whilePending = {
+        requests: countServiceRequests(),
+        riskServices: document.querySelector(".overview-risk-services")?.textContent,
+        riskSkeletons: document.querySelectorAll(".overview-risk-services [data-ascii-skeleton]").length,
+        inspectorSystemd: document.querySelector(".overview-inspector .host-systemd")?.textContent,
+        inspectorSkeletons: document.querySelectorAll(".overview-inspector .host-systemd [data-ascii-skeleton]").length,
+      };
+      // Trigger a second refresh while the first refresh is still in-flight.
+      await click("Refresh");
+      const afterSecondClickRequests = countServiceRequests();
+      // Newer refresh completes first, then older in-flight request resolves with stale name.
+      await act(async () => {
+        deferredServiceReads[1].resolve(servicePayload("refreshed-edge-proxy.service"));
+      });
+      const afterNewerResolved = {
+        riskServices: document.querySelector(".overview-risk-services")?.textContent,
+        inspectorSystemd: document.querySelector(".overview-inspector .host-systemd")?.textContent,
+      };
+      await act(async () => {
+        deferredServiceReads[0].resolve(servicePayload("stale-edge-proxy.service"));
+      });
+      const afterStaleResolved = {
+        riskServices: document.querySelector(".overview-risk-services")?.textContent,
+        inspectorSystemd: document.querySelector(".overview-inspector .host-systemd")?.textContent,
+      };
+      // Failed refresh keeps the last received observation visible.
+      await click("Refresh");
+      await act(async () => {
+        deferredServiceReads[2].resolve(Response.json({ error: "Fixture systemd outage" }, { status: 503 }));
+      });
+      const afterFailedRefresh = {
+        riskServices: document.querySelector(".overview-risk-services")?.textContent,
+        inspectorSystemd: document.querySelector(".overview-inspector .host-systemd")?.textContent,
+      };
+      console.log(JSON.stringify({
+        initialRequests,
+        whilePending,
+        afterSecondClickRequests,
+        afterNewerResolved,
+        afterStaleResolved,
+        afterFailedRefresh,
+      }));
+      break;
+    }
+    case "pressure-track-offscreen-reveal": {
+      const riskCard = document.querySelector<HTMLElement>(".overview-risk-card");
+      const riskTrack = document.querySelector<HTMLElement>(".overview-risk-card .overview-pressure-track");
+      const inspectorSurface = document.querySelector<HTMLElement>(".overview-inspector-surface");
+      const inspectorTrack = document.querySelector<HTMLElement>(".overview-inspector-surface .overview-pressure-track");
+      const beforeReveal = {
+        riskCardHidden: riskCard?.hasAttribute("data-ar-s") ?? false,
+        riskCardOpacity: riskCard?.style.getPropertyValue("--ar-o") ?? "",
+        riskTrackAnim: riskTrack?.getAttribute("data-pressure-anim"),
+        inspectorHidden: inspectorSurface?.hasAttribute("data-ar-s") ?? false,
+        inspectorOpacity: inspectorSurface?.style.getPropertyValue("--ar-o") ?? "",
+        inspectorTrackAnim: inspectorTrack?.getAttribute("data-pressure-anim"),
+      };
+      // Simulate surface reveal progressing past the 0.05 --ar-o threshold for both cards.
+      await act(async () => {
+        if (riskCard) {
+          riskCard.style.setProperty("--ar-o", "0.2");
+        }
+        if (inspectorSurface) {
+          inspectorSurface.style.setProperty("--ar-o", "0.2");
+        }
+        await new Promise(resolve => setTimeout(resolve, 0));
+      });
+      const afterSurfaceVisible = {
+        riskTrackAnim: riskTrack?.getAttribute("data-pressure-anim"),
+        inspectorTrackAnim: inspectorTrack?.getAttribute("data-pressure-anim"),
+      };
+      console.log(JSON.stringify({ beforeReveal, afterSurfaceVisible }));
       break;
     }
     case "host-signals-refresh-failure": {
@@ -450,16 +621,22 @@ try {
         summaryInReveal: document.querySelectorAll('.overview-ascii-reveal > .overview-summary[data-ascii="surface"]').length,
         riskSurfaces: document.querySelectorAll('.overview-risk-card[data-ascii="surface"]').length,
         riskInReveal: document.querySelectorAll('.overview-ascii-reveal > .overview-risk-card[data-ascii="surface"]').length,
-        riskGauges: document.querySelectorAll('.overview-risk-card .overview-pressure-gauge[data-ascii="media"]').length,
+        riskGauges: document.querySelectorAll('.overview-risk-card .overview-pressure-gauge[data-ascii="fade"]').length,
         riskFades: document.querySelectorAll('.overview-risk-card [data-ascii="fade"]').length,
         endpointSurface: document.querySelectorAll('.overview-endpoint-scope[data-ascii="surface"]').length,
         endpointInReveal: document.querySelectorAll('.overview-ascii-reveal > .overview-endpoint-scope[data-ascii="surface"]').length,
         endpointFades: document.querySelectorAll('.overview-endpoint-scope [data-ascii="fade"]').length,
         inspectorSurfaces: document.querySelectorAll('.overview-inspector .overview-inspector-surface[data-ascii="surface"]').length,
         inspectorInReveal: document.querySelectorAll('.overview-ascii-reveal > .overview-inspector-surface[data-ascii="surface"]').length,
-        inspectorGauges: document.querySelectorAll('.overview-inspector .overview-pressure-gauge[data-ascii="media"]').length,
+        inspectorGauges: document.querySelectorAll('.overview-inspector .overview-pressure-gauge[data-ascii="fade"]').length,
         inspectorFades: document.querySelectorAll('.overview-inspector [data-ascii="fade"]').length,
         aiCardSurface: document.querySelectorAll('.overview-ai-card[data-ascii="surface"]').length,
+        aiCardInReveal: document.querySelectorAll('.overview-ascii-reveal > .overview-ai-card[data-ascii="surface"]').length,
+        headerInReveal: document.querySelectorAll('.overview-ascii-reveal .topbar').length,
+        headerFades: document.querySelectorAll('.overview-ascii-reveal .header-actions [data-ascii="fade"]').length,
+        watchlistHeadInReveal: document.querySelectorAll('.overview-watchlist .overview-ascii-reveal > .overview-section-head').length,
+        inventoryColumnsInReveal: document.querySelectorAll('.overview-inventory .overview-ascii-reveal > .overview-inventory-columns').length,
+        pressureAsciiCanvases: document.querySelectorAll(".overview-pressure-ascii").length,
         inventoryHeadInReveal: document.querySelectorAll('.overview-inventory .overview-ascii-reveal > .overview-section-head[data-ascii="surface"]').length,
         inventoryRowSurfaces: document.querySelectorAll('.overview-inventory-row[data-ascii="surface"]').length,
         inventoryRowInReveal: document.querySelectorAll('.overview-inventory-item.overview-ascii-reveal > .overview-inventory-row[data-ascii="surface"]').length,

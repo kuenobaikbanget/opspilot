@@ -5,7 +5,7 @@ import { ENDPOINT_STALE_AFTER_MS, endpointBadgeText, endpointBadgeTone, endpoint
 import { categoryForResource, hasFreshSample, nearLimitHeadroom, percent, pressure, resourcePressure, resources, type Pressure, type Resource } from "../lib/host-pressure";
 import { EndpointMonitorRow, EndpointProbeDetails } from "./endpoint-monitors";
 import { HostSystemd, systemdCollection, systemdStates } from "./host-systemd";
-import { AsciiCardReveal, AsciiCardSkeleton, AsciiLoading } from "./ascii-card-reveal";
+import { AsciiCardReveal, AsciiCardSkeleton, AsciiLoading, AsciiPressureTrack, OVERVIEW_CARD_REVEAL, OVERVIEW_FAST_REVEAL } from "./ascii-card-reveal";
 import { Badge, Button, ButtonLink } from "./ui";
 
 type OverviewIncidentSummary = {
@@ -53,7 +53,8 @@ type DetailSelection = { kind: "host" | "endpoint"; id: string };
 
 // Every Overview card reveals as one full-card dither wave. useCanAnimateAscii() inside
 // AsciiCardReveal still falls back to plain rendering under reduced motion or without Canvas 2D.
-const cardReveal = { preset: "dither", duration: "cinematic", speed: 1 } as const;
+const cardReveal = OVERVIEW_CARD_REVEAL;
+const fastReveal = OVERVIEW_FAST_REVEAL;
 
 const icons = {
   server: <><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01"/></>,
@@ -64,9 +65,9 @@ const icons = {
   offline: <><circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m0-6-6 6"/></>,
 };
 
-function OverviewIcon({ name }: { name: keyof typeof icons }) {
+function OverviewIcon({ name, fade = false }: { name: keyof typeof icons; fade?: boolean }) {
   return (
-    <svg className="overview-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <svg className="overview-icon" data-ascii={fade ? "fade" : undefined} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       {icons[name]}
     </svg>
   );
@@ -89,7 +90,7 @@ function PressureReading({ reading }: { reading: Pressure }) {
         <strong>{percent(reading.value)}</strong>
         <span className="overview-pressure-limit-label">Limit <span className="overview-pressure-limit">{percent(reading.limit)}</span></span>
       </p>
-      <div className="overview-pressure-gauge" data-ascii="media" aria-hidden="true">
+      <div className="overview-pressure-gauge" data-ascii="fade" aria-hidden="true">
         <div className="overview-pressure-track" style={{
           "--usage": `${reading.value}%`,
           "--limit": `${reading.limit}%`,
@@ -97,6 +98,7 @@ function PressureReading({ reading }: { reading: Pressure }) {
           {reading.value > 0 && <span className="overview-pressure-fill" />}
           {reading.value > reading.limit && <span className="overview-pressure-overrun" />}
           <span className="overview-pressure-marker" />
+          <AsciiPressureTrack value={reading.value} limit={reading.limit} />
         </div>
         <div className="overview-pressure-ticks" />
         <div className="overview-pressure-scale"><span>0%</span><span>100%</span></div>
@@ -201,9 +203,8 @@ function AdvisoryAnalysis({ incident, incidentsStale, incidentsLoading }: {
     : incidentsStale
       ? "stale"
       : "empty";
-
-  return (
-    <section className="overview-ai-card" data-ascii="surface" aria-label="Advisory AI analysis">
+  const advisorySection = (
+    <section className="overview-ai-card" data-ascii={advisoryLoading ? undefined : "surface"} aria-label="Advisory AI analysis">
       <div className="overview-ai-head">
         <span className="overview-meta">AI hypothesis (advisory)</span>
         {incident && (investigation ? (
@@ -228,39 +229,41 @@ function AdvisoryAnalysis({ incident, incidentsStale, incidentsLoading }: {
         ) : (
           <AsciiLoading className="overview-ai-skeleton" label="Loading incident records…" />
         )
-      ) : (
-        <AsciiCardReveal key={advisoryKey} revealOnMount={true} {...cardReveal}>
-          {!incident ? (
-            <p className="overview-meta" role="status">
-              {incidentsStale ? "Cannot confirm a matching incident: incident records are unavailable or cached."
-                : "No incident for this resource on this device in the loaded records."}
-            </p>
-          ) : read.state === "unavailable" ? (
-            <p className="overview-meta" role="status">Could not load the incident’s investigation record.</p>
-          ) : investigation?.result_json?.probable_cause ? (
-            <>
-              <p className="overview-ai-cause">{investigation.result_json.probable_cause}</p>
-              <p className="overview-meta">
-                Confidence: {investigation.result_json.confidence ?? "unknown"} · {investigation.provider.name}
-                {investigation.provider.model ? ` · ${investigation.provider.model}` : ""}
-              </p>
-              {!!investigation.result_json.recommended_checks?.length && (
-                <ul className="overview-ai-checks">
-                  {investigation.result_json.recommended_checks.slice(0, 2).map((check, i) => (
-                    <li key={i}>{check}</li>
-                  ))}
-                </ul>
-              )}
-            </>
-          ) : (
-            <p className="overview-meta">
-              {investigation ? investigation.error ?? "Open the incident to see the investigation record."
-                : "No AI investigation recorded for this incident."}
-            </p>
+      ) : !incident ? (
+        <p className="overview-meta" role="status">
+          {incidentsStale ? "Cannot confirm a matching incident: incident records are unavailable or cached."
+            : "No incident for this resource on this device in the loaded records."}
+        </p>
+      ) : read.state === "unavailable" ? (
+        <p className="overview-meta" role="status">Could not load the incident’s investigation record.</p>
+      ) : investigation?.result_json?.probable_cause ? (
+        <>
+          <p className="overview-ai-cause">{investigation.result_json.probable_cause}</p>
+          <p className="overview-meta">
+            Confidence: {investigation.result_json.confidence ?? "unknown"} · {investigation.provider.name}
+            {investigation.provider.model ? ` · ${investigation.provider.model}` : ""}
+          </p>
+          {!!investigation.result_json.recommended_checks?.length && (
+            <ul className="overview-ai-checks">
+              {investigation.result_json.recommended_checks.slice(0, 2).map((check, i) => (
+                <li key={i}>{check}</li>
+              ))}
+            </ul>
           )}
-        </AsciiCardReveal>
+        </>
+      ) : (
+        <p className="overview-meta">
+          {investigation ? investigation.error ?? "Open the incident to see the investigation record."
+            : "No AI investigation recorded for this incident."}
+        </p>
       )}
     </section>
+  );
+
+  return advisoryLoading ? advisorySection : (
+    <AsciiCardReveal key={advisoryKey} revealOnMount={true} {...cardReveal}>
+      {advisorySection}
+    </AsciiCardReveal>
   );
 }
 
@@ -302,7 +305,7 @@ function PressureInspector({
       </AsciiCardReveal>
       {/* Async evidence can resize without interrupting the reveal above. */}
       <div className="overview-inspector-body overview-inspector-support">
-        <HostSystemd key={host.id} hostId={host.id} refreshKey={refreshKey} />
+        <HostSystemd key={host.id} hostId={host.id} refreshKey={refreshKey} ascii />
         <AdvisoryAnalysis key={incident?.id} incident={incident} incidentsStale={incidentsStale} incidentsLoading={incidentsLoading} />
         <AsciiCardReveal className="overview-inspector-actions" revealOnMount={true} {...cardReveal}>
           <Button variant="primary" size="sm" data-ascii="fade" onClick={() => onInspectHost(host.id, reading.key)}>
@@ -320,11 +323,21 @@ function PressureInspector({
 }
 
 function SummaryReading({ label, value, state, loading }: { label: string; value: number | null; state?: "near" | "exceeded"; loading?: boolean }) {
+  const wasLoading = useRef(Boolean(loading));
+  if (loading) wasLoading.current = true;
+  const content = loading ? <AsciiLoading label={`Loading ${label.toLowerCase()}…`} lines={1} widths={["2ch"]} />
+    : value === null ? <><span aria-hidden="true">—</span><span className="sr-only">Unavailable</span></> : value;
+  const shouldRevealOnLoad = !loading && wasLoading.current;
   return (
     <div className="overview-summary-reading" data-pressure={value ? state : undefined}>
       <dt>{label}</dt>
-      <dd>{loading ? <AsciiLoading label={`Loading ${label.toLowerCase()}…`} lines={1} widths={["2ch"]} />
-        : value === null ? <><span aria-hidden="true">—</span><span className="sr-only">Unavailable</span></> : value}</dd>
+      <dd>
+        {shouldRevealOnLoad ? (
+          <AsciiCardReveal as="span" revealOnMount={true} {...cardReveal}>
+            {content}
+          </AsciiCardReveal>
+        ) : content}
+      </dd>
     </div>
   );
 }
@@ -470,7 +483,7 @@ function EndpointReachability({ rows, servicesError, checkingEndpointId, onCheck
   );
 
   return loading ? content : (
-    <AsciiCardReveal revealOnMount={true} {...cardReveal}>
+    <AsciiCardReveal lazy={true} revealOnMount={true} {...cardReveal}>
       {content}
     </AsciiCardReveal>
   );
@@ -639,10 +652,12 @@ export function ThresholdOverview({
       <div className="overview-pressure-workspace">
         <div className="overview-pressure-sources">
           <section className="overview-watchlist" aria-labelledby="overview-watchlist-heading">
-            <div className="overview-section-head">
-              <h2 id="overview-watchlist-heading">Devices at risk</h2>
-              <span className="overview-meta overview-sort"><OverviewIcon name="sort" /> Risk first</span>
-            </div>
+            <AsciiCardReveal revealOnMount={true} {...fastReveal}>
+              <div className="overview-section-head">
+                <h2 id="overview-watchlist-heading">Devices at risk</h2>
+                <span className="overview-meta overview-sort"><OverviewIcon name="sort" fade /> Risk first</span>
+              </div>
+            </AsciiCardReveal>
             {risks.length ? (
               <ul className="overview-risk-list" role="list">
                 {risks.map((risk) => (
@@ -675,7 +690,9 @@ export function ThresholdOverview({
                 ))}
               </div>
             ) : <p className="overview-empty">{emptyWatchlist}</p>}
-            <p className="overview-rule">Devices are ranked by smallest limit margin. Near limit means no more than {nearLimitHeadroom} percentage points below the configured limit. Readings at or above it count toward the exceeded total.</p>
+            <AsciiCardReveal lazy={true} revealOnMount={true} {...fastReveal}>
+              <p className="overview-rule">Devices are ranked by smallest limit margin. Near limit means no more than {nearLimitHeadroom} percentage points below the configured limit. Readings at or above it count toward the exceeded total.</p>
+            </AsciiCardReveal>
           </section>
           <EndpointReachability
             rows={endpointRows}
@@ -736,16 +753,18 @@ export function ThresholdOverview({
         )}
         {visibleDevices?.length ? (
           <>
-            <div className="overview-inventory-columns" aria-hidden="true">
-              <span>Device</span>
-              <span>Status</span>
-              <div className="overview-inventory-columns-metrics">
-                {resources.map(({ key, label }) => (
-                  <span key={key}>{label}</span>
-                ))}
+            <AsciiCardReveal lazy={true} revealOnMount={true} {...fastReveal}>
+              <div className="overview-inventory-columns" aria-hidden="true">
+                <span>Device</span>
+                <span>Status</span>
+                <div className="overview-inventory-columns-metrics">
+                  {resources.map(({ key, label }) => (
+                    <span key={key}>{label}</span>
+                  ))}
+                </div>
+                <span className="overview-inventory-columns-action">Action</span>
               </div>
-              <span className="overview-inventory-columns-action">Action</span>
-            </div>
+            </AsciiCardReveal>
             <ul className="overview-inventory-list" role="list">
               {visibleDevices.map(({ host, fresh }) => (
                 <InventoryRow

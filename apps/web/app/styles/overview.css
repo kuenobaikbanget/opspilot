@@ -104,8 +104,15 @@
 }
 
 .overview-summary-reading dd {
+  display: flex;
+  align-items: baseline;
+  min-block-size: calc(1.75rem * 1.2);
   font-size: 1.75rem;
   font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.overview-summary-reading dd .ars-line {
   line-height: 1.2;
 }
 
@@ -300,6 +307,7 @@
   width: var(--usage);
   background: var(--color-border-strong);
   box-shadow: inset -2px 0 var(--overview-pressure-ink, var(--color-text));
+  transition: width 260ms steps(8, end);
 }
 
 .overview-pressure-overrun {
@@ -307,9 +315,11 @@
   width: calc(var(--usage) - var(--limit));
   background: var(--color-danger) repeating-linear-gradient(135deg, transparent 0 2px, var(--color-danger-subtle) 2px 4px);
   box-shadow: inset -1px 0 var(--color-danger);
+  transition: left 260ms steps(8, end), width 260ms steps(8, end);
 }
 
 .overview-pressure-track > .overview-pressure-marker {
+  z-index: 2;
   inset-block: -3px -2px;
   left: var(--limit);
   inline-size: 1px;
@@ -317,33 +327,42 @@
   transform: translateX(-50%);
 }
 
-.overview-pressure-gauge:not([data-ar-m]) .overview-pressure-fill {
-  animation: overview-pressure-fill-in 520ms cubic-bezier(0.22, 1, 0.36, 1) both;
+.overview-pressure-ascii {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
 }
 
-.overview-pressure-gauge:not([data-ar-m]) .overview-pressure-overrun {
-  animation: overview-pressure-overrun-in 380ms cubic-bezier(0.22, 1, 0.36, 1) 180ms both;
+.overview-pressure-track[data-pressure-anim="pending"] > .overview-pressure-fill,
+.overview-pressure-track[data-pressure-anim="pending"] > .overview-pressure-overrun {
+  clip-path: inset(0 100% 0 0);
 }
 
-.overview-pressure-gauge:not([data-ar-m]) .overview-pressure-marker {
-  animation: overview-pressure-marker-in 260ms ease-out 80ms both;
+.overview-pressure-track[data-pressure-anim="pending"] > .overview-pressure-marker {
+  opacity: 0;
 }
 
-@keyframes overview-pressure-fill-in {
+.overview-pressure-track[data-pressure-anim="play"] > .overview-pressure-fill {
+  animation: overview-pressure-clip-in 640ms steps(18, end) both;
+}
+
+.overview-pressure-track[data-pressure-anim="play"] > .overview-pressure-overrun {
+  animation: overview-pressure-clip-in 340ms steps(8, end) 260ms both;
+}
+
+.overview-pressure-track[data-pressure-anim="play"] > .overview-pressure-marker {
+  animation: overview-pressure-marker-in 180ms steps(2, end) 80ms both;
+}
+
+@keyframes overview-pressure-clip-in {
   from {
-    width: 0;
+    clip-path: inset(0 100% 0 0);
   }
   to {
-    width: var(--usage);
-  }
-}
-
-@keyframes overview-pressure-overrun-in {
-  from {
-    width: 0;
-  }
-  to {
-    width: calc(var(--usage) - var(--limit));
+    clip-path: inset(0 0 0 0);
   }
 }
 
@@ -357,9 +376,15 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .overview-pressure-gauge:not([data-ar-m]) .overview-pressure-fill,
-  .overview-pressure-gauge:not([data-ar-m]) .overview-pressure-overrun,
-  .overview-pressure-gauge:not([data-ar-m]) .overview-pressure-marker {
+  .overview-pressure-fill,
+  .overview-pressure-overrun {
+    transition: none;
+  }
+
+  .overview-pressure-track[data-pressure-anim="play"] > .overview-pressure-fill,
+  .overview-pressure-track[data-pressure-anim="play"] > .overview-pressure-overrun,
+  .overview-pressure-track[data-pressure-anim="play"] > .overview-pressure-marker,
+  .overview-inventory-row:not([data-ar-s]) .overview-inventory-meter-fill {
     animation: none;
   }
 }
@@ -443,10 +468,15 @@
   background: var(--overview-pressure-ink, var(--color-border-strong));
 }
 
+.overview-inventory-row:not([data-ar-s]) .overview-inventory-meter-fill {
+  animation: overview-pressure-clip-in 480ms steps(10, end) both;
+}
+
 .overview-risk-services {
   margin: 0 var(--space-4) var(--space-4);
   padding-top: var(--space-2);
   border-top: 1px dashed var(--color-border);
+  min-block-size: calc(var(--space-2) + 1.625rem);
 }
 
 .overview-risk-service {
@@ -776,7 +806,9 @@
 }
 
 .overview-service-skeleton {
-  padding-block: 0.125rem;
+  display: flex;
+  align-items: center;
+  min-block-size: 1.625rem;
 }
 
 .overview-ai-skeleton {

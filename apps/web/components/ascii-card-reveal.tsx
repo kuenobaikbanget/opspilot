@@ -252,4 +252,188 @@ export function AsciiLoading({
   );
 }
 
+// Every Overview card reveals as one full-card dither wave. useCanAnimateAscii() inside
+// AsciiCardReveal still falls back to plain rendering under reduced motion or without Canvas 2D.
+export const OVERVIEW_CARD_REVEAL = { preset: "dither", duration: "cinematic", speed: 1 } as const;
+
+// Non-card headers, labels, and inline async blocks use the fast dither wave so LCP stays
+// snappy and simultaneous reveal bursts avoid saturating the main thread.
+export const OVERVIEW_FAST_REVEAL = { preset: "dither", duration: "fast", speed: 1 } as const;
+
+const PRESSURE_RAMP = " ░▒▓█";
+
+function hashCell(a: number, b: number, c = 1): number {
+  let h = Math.imul(a | 0, 668265261) ^ Math.imul((b | 0) + 2654435769 | 0, 2246822507) ^ Math.imul((c | 0) + 1663821227 | 0, 3266489909);
+  h ^= h >>> 15;
+  h = Math.imul(h, 739982445);
+  h ^= h >>> 12;
+  return (h >>> 0) / 4294967296;
+}
+
+/**
+ * Synchronizes the pressure track's stepped CSS fill and a crisp `░▒▓█` dither
+ * decode wave with the enclosing `[data-ascii="surface"]` reveal wave.
+ */
+export function AsciiPressureTrack({ value, limit }: { value: number; limit: number }) {
+  const canAnimate = useCanAnimateAscii();
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const readingRef = useRef({ value, limit });
+  readingRef.current = { value, limit };
+
+  useIsomorphicLayoutEffect(() => {
+    if (!canAnimate) return;
+    const canvas = canvasRef.current;
+    const track = canvas?.parentElement;
+    if (!canvas || !track) return;
+
+    track.setAttribute("data-pressure-anim", "pending");
+
+    return () => {
+      track.removeAttribute("data-pressure-anim");
+    };
+  }, [canAnimate]);
+
+  useEffect(() => {
+    if (!canAnimate) return;
+    const canvas = canvasRef.current;
+    const track = canvas?.parentElement;
+    if (!canvas || !track) return;
+
+    let raf = 0;
+    let observer: MutationObserver | null = null;
+    let started = false;
+
+    const startWave = () => {
+      if (started) return;
+      started = true;
+      observer?.disconnect();
+      observer = null;
+      track.setAttribute("data-pressure-anim", "play");
+
+      const rect = track.getBoundingClientRect();
+      if (rect.width < 4 || rect.height < 4) return;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.max(1, Math.round(rect.width * dpr));
+      canvas.height = Math.max(1, Math.round(rect.height * dpr));
+
+      const style = getComputedStyle(track);
+      const fontFamily = style.getPropertyValue("--ascii-font").trim() || "ui-monospace, monospace";
+      const flashColor = style.getPropertyValue("--ascii-flash").trim() || "#ffffff";
+      const glyphColor = style.getPropertyValue("--ascii-glyph").trim() || "#a6a6a6";
+      const fillColor = style.getPropertyValue("--color-border-strong").trim() || "#737373";
+      const inkColor = style.getPropertyValue("--overview-pressure-ink").trim() || style.getPropertyValue("--color-text").trim() || "#f3f3f3";
+      const dangerColor = style.getPropertyValue("--color-danger").trim() || "#ff858c";
+
+      const cellH = Math.max(9, rect.height);
+      const cellW = Math.max(6, cellH * 0.62);
+      const cols = Math.max(1, Math.floor(rect.width / cellW));
+      const actualCellW = rect.width / cols;
+      const duration = 660;
+      const tickMs = 55;
+      const startTime = performance.now();
+      let lastPaint = -Infinity;
+
+      const frame = (now: number) => {
+        const elapsed = now - startTime;
+        const p = Math.min(1, elapsed / duration);
+        if (p >= 1) {
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          raf = 0;
+          return;
+        }
+        raf = window.requestAnimationFrame(frame);
+        if (elapsed - lastPaint < 28) return;
+        lastPaint = elapsed;
+
+        const { value: currentValue, limit: currentLimit } = readingRef.current;
+        const u = Math.max(0, Math.min(100, currentValue)) / 100;
+        const l = Math.max(0, Math.min(100, currentLimit)) / 100;
+        const eased = 1 - Math.pow(1 - p, 3);
+        const front = eased * Math.max(u, l, 0.08);
+        const tick = Math.floor(elapsed / tickMs);
+        const settleAlpha = p < 0.7 ? 1 : 1 - (p - 0.7) / 0.3;
+
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, rect.width, rect.height);
+        ctx.font = `400 ${Math.round(cellH * 0.92)}px ${fontFamily}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+
+        const cy = rect.height / 2 + 0.5;
+        for (let col = 0; col < cols; col++) {
+          const x = (col + 0.5) / cols;
+          const cx = (col + 0.5) * actualCellW;
+
+          if (x <= u) {
+            if (x <= front) {
+              const dist = front - x;
+              if (dist < 0.05 && p < 0.9) {
+                ctx.fillStyle = flashColor;
+                ctx.globalAlpha = settleAlpha;
+                ctx.fillText("█", cx, cy);
+              } else if (dist < 0.18) {
+                const idx = 1 + Math.floor(hashCell(col, tick, 3) * 4);
+                ctx.fillStyle = x > l ? dangerColor : dist < 0.1 ? inkColor : fillColor;
+                ctx.globalAlpha = settleAlpha * 0.95;
+                ctx.fillText(PRESSURE_RAMP[idx] ?? "▓", cx, cy);
+              } else {
+                ctx.fillStyle = x > l ? dangerColor : x > u - 0.05 ? inkColor : fillColor;
+                ctx.globalAlpha = settleAlpha * 0.72;
+                ctx.fillText(hashCell(col, tick, 5) > 0.25 ? "▓" : "█", cx, cy);
+              }
+            } else if (p < 0.75) {
+              ctx.fillStyle = glyphColor;
+              ctx.globalAlpha = 0.28 * (1 - p / 0.75);
+              ctx.fillText(hashCell(col, tick, 7) > 0.5 ? "░" : "·", cx, cy);
+            }
+          } else if (p < 0.52) {
+            ctx.fillStyle = glyphColor;
+            ctx.globalAlpha = 0.2 * (1 - p / 0.52);
+            ctx.fillText(hashCell(col, tick, 11) > 0.35 ? "·" : "░", cx, cy);
+          }
+
+          if (Math.abs(x - l) <= 0.5 / cols && Math.abs(front - l) < 0.12 && p < 0.88) {
+            ctx.fillStyle = flashColor;
+            ctx.globalAlpha = 0.9 * (1 - Math.abs(front - l) / 0.12);
+            ctx.fillText("│", cx, cy);
+          }
+        }
+        ctx.globalAlpha = 1;
+      };
+
+      raf = window.requestAnimationFrame(frame);
+    };
+
+    const surface = track.closest('[data-ascii="surface"]') as HTMLElement | null;
+    const isSurfaceVisible = () => {
+      if (!surface || !surface.hasAttribute("data-ar-s")) return true;
+      const arOpacity = parseFloat(surface.style.getPropertyValue("--ar-o"));
+      return Number.isFinite(arOpacity) && arOpacity > 0.05;
+    };
+
+    if (isSurfaceVisible()) {
+      startWave();
+    } else if (surface && typeof MutationObserver === "function") {
+      observer = new MutationObserver(() => {
+        if (isSurfaceVisible()) startWave();
+      });
+      observer.observe(surface, { attributes: true, attributeFilter: ["style", "data-ar-s"] });
+    } else {
+      startWave();
+    }
+
+    return () => {
+      observer?.disconnect();
+      if (raf) window.cancelAnimationFrame(raf);
+    };
+  }, [canAnimate]);
+
+  if (!canAnimate) return null;
+  return <canvas ref={canvasRef} className="overview-pressure-ascii" data-ascii="skip" aria-hidden="true" />;
+}
+
 export type { AsciiRevealHandle };
