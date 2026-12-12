@@ -234,7 +234,32 @@ try {
     await act(async () => { account.open = true; });
     const menuLinks = [...document.querySelectorAll<HTMLAnchorElement>(".workspace-account-menu a")].map(a => ({ href: a.getAttribute("href"), text: a.textContent }));
     const sessionsLink = menuLinks.find(link => link.href === "/sessions") ?? null;
-    console.log(JSON.stringify({ sessionsLink, menuLinks }));
+    const menuButtons = [...document.querySelectorAll(".workspace-account-menu button")].map(b => b.textContent?.trim());
+    // Split island dock: left island core routes, right island utility popovers.
+    const navLinks = [...document.querySelectorAll<HTMLAnchorElement>("nav.workspace-dock a")].map(a => ({ href: a.getAttribute("href"), text: a.textContent?.trim(), current: a.getAttribute("aria-current") }));
+    const popovers = [...document.querySelectorAll<HTMLDetailsElement>(".workspace-dock-utils details")].map(details => ({
+      trigger: details.querySelector("summary")?.getAttribute("aria-label") ?? null,
+      triggerCurrent: details.querySelector("summary")?.getAttribute("aria-current") ?? null,
+      links: [...details.querySelectorAll<HTMLAnchorElement>("a")].map(a => ({ href: a.getAttribute("href"), text: a.textContent?.trim() })),
+    }));
+    const paletteTrigger = document.querySelector<HTMLButtonElement>(".workspace-dock-utils .dock-search");
+    console.log(JSON.stringify({
+      sessionsLink,
+      menuLinks,
+      menuButtons,
+      cluster: !!document.querySelector(".workspace-dock-cluster"),
+      navLabel: document.querySelector("nav.workspace-dock")?.getAttribute("aria-label") ?? null,
+      navLinks,
+      utilsIsland: !!document.querySelector(".workspace-dock-utils.workspace-island"),
+      paletteTrigger: paletteTrigger ? {
+        haspopup: paletteTrigger.getAttribute("aria-haspopup"),
+        controls: paletteTrigger.getAttribute("aria-controls"),
+        keyshortcuts: paletteTrigger.getAttribute("aria-keyshortcuts"),
+      } : null,
+      popovers,
+      headerSettings: !!document.querySelector(".workspace-settings"),
+      headerJump: !!document.querySelector(".workspace-jump"),
+    }));
   } else {
     throw new Error(`Unknown scenario: ${scenario}`);
   }

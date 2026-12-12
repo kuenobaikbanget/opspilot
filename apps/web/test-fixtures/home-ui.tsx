@@ -320,7 +320,8 @@ const document = window.document;
 
 // Supply route segments to the real layout and pages without a Next server in happy-dom.
 // Actual Link clicks, App Router history, and focus are verified in the browser.
-const routes = { "/": OverviewPage, "/hosts": HostsPage, "/incidents": IncidentsPage, "/memory": MemoryPage };
+const FixturePage = () => <main>fixture page</main>;
+const routes = { "/": OverviewPage, "/hosts": HostsPage, "/incidents": IncidentsPage, "/memory": MemoryPage, "/drift": FixturePage, "/connect": FixturePage, "/new-monitor": FixturePage };
 const router: AppRouterInstance = {
   push: renderRoute,
   replace() { throw new Error("Unexpected fixture replace"); },
@@ -366,6 +367,41 @@ async function click(label: string) {
   if (!button) throw new Error(`Missing button: ${label}`);
   await act(async () => { button.click(); });
 }
+const linkInfo = (root: ParentNode | null) => [...(root?.querySelectorAll("a") ?? [])].map(a => ({ href: a.getAttribute("href"), text: (a.textContent ?? "").trim(), current: a.getAttribute("aria-current") }));
+const navSnapshot = () => {
+  const nav = document.querySelector("nav.workspace-dock");
+  const paletteTrigger = document.querySelector<HTMLButtonElement>(".workspace-dock-utils .dock-search");
+  const popovers = [...document.querySelectorAll<HTMLDetailsElement>(".workspace-dock-utils details")].map(details => ({
+    trigger: details.querySelector("summary")?.getAttribute("aria-label") ?? null,
+    triggerCurrent: details.querySelector("summary")?.getAttribute("aria-current") ?? null,
+    links: linkInfo(details),
+  }));
+  return {
+    headerPresent: !!document.querySelector(".workspace-header"),
+    headerSettings: !!document.querySelector(".workspace-settings"),
+    headerJump: !!document.querySelector(".workspace-jump"),
+    scopePill: document.querySelector(".workspace-scope")?.textContent?.trim() ?? null,
+    accountPresent: !!document.querySelector(".workspace-account"),
+    accountLinks: linkInfo(document.querySelector(".workspace-account")),
+    accountButtons: [...document.querySelectorAll(".workspace-account-menu button")].map(b => b.textContent?.trim()),
+    cluster: !!document.querySelector(".workspace-dock-cluster"),
+    navLabel: nav?.getAttribute("aria-label") ?? null,
+    navIsland: nav?.classList.contains("workspace-island") ?? false,
+    coreLinks: linkInfo(nav),
+    activeHref: nav?.querySelector('a[aria-current="page"]')?.getAttribute("href") ?? null,
+    incidentsRisk: !!document.querySelector("nav.workspace-dock .dock-item.dock-risk"),
+    incidentsCount: document.querySelector("nav.workspace-dock .dock-count")?.textContent ?? null,
+    utilsIsland: !!document.querySelector(".workspace-dock-utils.workspace-island"),
+    paletteTrigger: paletteTrigger ? {
+      haspopup: paletteTrigger.getAttribute("aria-haspopup"),
+      controls: paletteTrigger.getAttribute("aria-controls"),
+      keyshortcuts: paletteTrigger.getAttribute("aria-keyshortcuts"),
+      label: paletteTrigger.getAttribute("aria-label"),
+    } : null,
+    paletteDialogId: document.querySelector("dialog.command-palette")?.id ?? null,
+    popovers,
+  };
+};
 
 try {
   await act(async () => renderRoute(scenario === "deep-link-login" ? "/incidents" : "/"));
@@ -830,6 +866,100 @@ try {
       const pendingAgain = memory();
       await act(async () => { deferredMemory[2].resolve(Response.json([])); });
       console.log(JSON.stringify({ pending, failed, afterStaleResponse, pendingAgain, empty: memory() }));
+      break;
+    }
+    case "nav-islands": {
+      const before = navSnapshot();
+      // Quick-add popover opens, then closes on Escape.
+      const [addPop, opsPop] = [...document.querySelectorAll<HTMLDetailsElement>(".workspace-dock-utils details")];
+      const accountPop = document.querySelector<HTMLDetailsElement>(".workspace-account")!;
+      await act(async () => { addPop.open = true; });
+      const addOpen = addPop.open;
+      await act(async () => { document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+      const afterEscape = addPop.open;
+      // Operations popover closes on an outside pointer press.
+      await act(async () => { opsPop.open = true; });
+      await act(async () => { document.body.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true })); });
+      const afterOutside = opsPop.open;
+      // Opening a second popover via toggle closes the first one and keeps aria-expanded in sync.
+      await act(async () => { addPop.open = true; });
+      await act(async () => { opsPop.open = true; });
+      const afterToggleSecond = {
+        addOpen: addPop.open,
+        addExpanded: addPop.querySelector("summary")?.getAttribute("aria-expanded"),
+        opsOpen: opsPop.open,
+        opsExpanded: opsPop.querySelector("summary")?.getAttribute("aria-expanded"),
+      };
+      // Cross-island toggle: opening account menu closes open dock popover.
+      await act(async () => { accountPop.open = true; });
+      const afterToggleAccount = {
+        opsOpen: opsPop.open,
+        opsExpanded: opsPop.querySelector("summary")?.getAttribute("aria-expanded"),
+        accountOpen: accountPop.open,
+      };
+      // Pointerdown inside another popover closes the currently open popover.
+      await act(async () => {
+        opsPop.querySelector("summary")!.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true }));
+      });
+      const afterPointerSecond = {
+        accountOpen: accountPop.open,
+      };
+      // Pressing Escape while focus is inside an open popover closes it and restores focus to its <summary>.
+      await act(async () => { opsPop.open = true; });
+      const opsLink = opsPop.querySelector<HTMLAnchorElement>(".dock-pop-menu a")!;
+      const opsSummary = opsPop.querySelector("summary")!;
+      await act(async () => { opsLink.focus(); });
+      const focusInsideBeforeEscape = document.activeElement === opsLink;
+      await act(async () => { document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+      const focusRestoredOnEscape = {
+        opsOpen: opsPop.open,
+        focusedSummary: document.activeElement === opsSummary,
+      };
+      // Pressing Escape when focus is outside popovers closes open popovers without hijacking focus.
+      const searchButton = document.querySelector<HTMLButtonElement>(".workspace-dock-utils .dock-search")!;
+      await act(async () => {
+        addPop.open = true;
+        searchButton.focus();
+      });
+      await act(async () => { document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+      const escapeOutsideFocus = {
+        addOpen: addPop.open,
+        keptOutsideFocus: document.activeElement === searchButton,
+      };
+      // Operations popover closes on route navigation via a core dock link.
+      await act(async () => { opsPop.open = true; });
+      await follow("/hosts");
+      const afterNavigate = {
+        opsOpen: opsPop.open,
+        activeHref: document.querySelector('nav.workspace-dock a[aria-current="page"]')?.getAttribute("href") ?? null,
+      };
+      console.log(JSON.stringify({
+        before,
+        addOpen,
+        afterEscape,
+        afterOutside,
+        afterToggleSecond,
+        afterToggleAccount,
+        afterPointerSecond,
+        focusInsideBeforeEscape,
+        focusRestoredOnEscape,
+        escapeOutsideFocus,
+        afterNavigate,
+        after: navSnapshot(),
+      }));
+      break;
+    }
+    case "nav-islands-ops": {
+      await follow("/drift");
+      console.log(JSON.stringify(navSnapshot()));
+      break;
+    }
+    case "nav-setup": {
+      await act(async () => renderRoute("/connect"));
+      const connect = navSnapshot();
+      await act(async () => renderRoute("/new-monitor"));
+      const newMonitor = navSnapshot();
+      console.log(JSON.stringify({ connect, newMonitor }));
       break;
     }
     default:

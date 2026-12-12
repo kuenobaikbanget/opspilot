@@ -73,20 +73,20 @@ Hosts and Services show one explicitly configured systemd unit on the selected h
 ```mermaid
 flowchart TD
   A[Login] --> O[Overview]
-  O --> H[Host inventory and resource history]
-  O --> I[Incidents and evidence timeline]
+  O --> H[Hosts: inventory and resource history]
   O --> S[Services and monitor availability]
+  O --> I[Incidents and evidence timeline]
   H --> T[Connect server and verify telemetry]
   I --> R[Investigation and resolution]
-  O --> M[Drift, memory and provider settings via command search]
+  O --> U[Operations island: drift, memory, notifications, provider settings]
   A --> C[Public design system]
 ```
 
-The workspace header shows the local scope, command search and admin controls. A fixed bottom dock shows Overview, Services, Hosts and Incidents; its plus action opens Add service. Setup pages keep the global header and use back links rather than the dock.
+The slim workspace header shows only the brand link, the local workspace scope pill and the `AD` account menu (Sessions, Sign out). A centered bottom **split island cluster** holds two floating translucent islands: the left island (`nav.workspace-dock`, "Main navigation") shows the four core routes Overview, Hosts, Services and Incidents (the Incidents tab carries the open-incident count and risk state; the active tab is an inverted high-contrast monochrome pill), and the right utility island (`.workspace-dock-utils`) holds command search (`Ctrl+K` / `⌘K`), Quick add (Connect server, New monitor) and Operations & settings (Configuration drift, Incident memory, Notification channels, Provider settings) as upward popovers. The settings trigger is highlighted while one of those four secondary routes is active. Popovers and the account menu close on route navigation, `Escape` or an outside click. Setup pages (`/connect`, `/new-monitor`) keep the slim header and hide the island cluster, using back links instead. On narrow screens (390–700px) both islands stay inside the viewport: the left island uses compact icon+label tabs and the right island compact icon buttons, all with 44px touch targets.
 
 ### Command palette
 
-Open **Jump to…** in the header, use the desktop dock search, or press `Ctrl+K` / `Cmd+K` from any signed-in dashboard view. The mobile header keeps an icon-only search button. Search loaded hosts by name or ID, loaded incidents by title, and every workspace destination by name or keyword. Use the filters to narrow results. Up to three recently opened host or incident results replace suggestions for the current dashboard session.
+Open the command search button in the right dock island, or press `Ctrl+K` / `Cmd+K` from any signed-in dashboard view. On narrow screens the search button stays in the right island as an icon-only control. Search loaded hosts by name or ID, loaded incidents by title, and every workspace destination by name or keyword. Use the filters to narrow results. Up to three recently opened host or incident results replace suggestions for the current dashboard session.
 
 Use `↑` / `↓` to select, `Enter` to open, and `Esc` to dismiss and return focus. Host and incident results focus the existing inspector or detail. Quick actions open Connect server, Provider settings, and Incident memory without submitting forms or generating an enrollment token. The **Services** filter links to the Services page, which shows the selected host's configured systemd unit and endpoint checks. It does not search individual units or endpoints.
 
