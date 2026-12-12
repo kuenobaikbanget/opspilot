@@ -1,6 +1,6 @@
 "use client";
 
-import { useId, useRef, type ComponentRef, type MouseEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, type ComponentRef, type MouseEvent, type ReactNode } from "react";
 import type { Host } from "@opspilot/contracts";
 import { BrandMark } from "./brand-mark";
 import { CommandPalette, type PaletteIncident } from "./command-palette";
@@ -21,6 +21,8 @@ const icons = {
   clock: "M12 6v6l4 2 M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0z",
   drift: "M14 2H5v20h14V7z M14 2v5h5 M8 12h8 M8 16h5",
   memory: "M12 5v16 M3 3h5l4 2 4-2h5v16h-5l-4 2-4-2H3z",
+  bell: "M6 8a6 6 0 0 1 12 0c0 7 3 7 3 9H3c0-2 3-2 3-9 M10.3 21a1.94 1.94 0 0 0 3.4 0",
+  providers: "M3 7h4m4 0h10M3 17h10m4 0h4M7 4v6m10 4v6",
 } as const;
 
 export function WorkspaceIcon({ name }: { name: keyof typeof icons }) {
@@ -28,8 +30,20 @@ export function WorkspaceIcon({ name }: { name: keyof typeof icons }) {
 }
 
 const dock = [
-  { href: "/", icon: "overview", label: "Overview" }, { href: "/services", icon: "services", label: "Services" },
-  { href: "/hosts", icon: "hosts", label: "Hosts" }, { href: "/incidents", icon: "incidents", label: "Incidents" },
+  { href: "/", icon: "overview", label: "Overview" }, { href: "/hosts", icon: "hosts", label: "Hosts" },
+  { href: "/services", icon: "services", label: "Services" }, { href: "/incidents", icon: "incidents", label: "Incidents" },
+] as const;
+
+const quickAdd = [
+  { href: "/connect", label: "Connect server" },
+  { href: "/new-monitor", label: "New monitor" },
+] as const;
+
+const opsRoutes = [
+  { href: "/drift", icon: "drift", label: "Configuration drift" },
+  { href: "/memory", icon: "memory", label: "Incident memory" },
+  { href: "/notifications", icon: "bell", label: "Notification channels" },
+  { href: "/providers", icon: "providers", label: "Provider settings" },
 ] as const;
 
 type Props = {
@@ -49,7 +63,15 @@ type Props = {
 export function WorkspaceShell({ pathname, onNavigate, onInspectHost, onOpenIncident, hosts, incidents, openIncidents, incidentsStale, busy, onSignOut, children }: Props) {
   const paletteId = useId();
   const palette = useRef<ComponentRef<typeof CommandPalette>>(null);
-  const account = useRef<HTMLDetailsElement>(null);
+  // Native <details> popovers: account menu (header) plus quick-add and operations islands (dock).
+  const popovers = useRef<Array<HTMLDetailsElement | null>>([]);
+  const registerPopover = (index: number) => (element: HTMLDetailsElement | null) => {
+    popovers.current[index] = element;
+  };
+  const closePopovers = useCallback(() => {
+    for (const element of popovers.current) if (element) element.open = false;
+  }, []);
+
   const searchTrigger = {
     "aria-haspopup": "dialog",
     "aria-controls": paletteId,
@@ -61,8 +83,31 @@ export function WorkspaceShell({ pathname, onNavigate, onInspectHost, onOpenInci
   } as const;
 
   const isSetup = pathname === "/connect" || pathname === "/new-monitor";
-  function closeAccount() {
-    if (account.current) account.current.open = false;
+  const isOpsRoute = (opsRoutes as readonly { href: string }[]).some(route => route.href === pathname);
+
+  // Popovers close on route navigation.
+  useEffect(() => { closePopovers(); }, [pathname, closePopovers]);
+  // Popovers close on Escape and on outside pointer presses.
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") closePopovers();
+    }
+    function onPointerDown(event: PointerEvent) {
+      const target = event.target as Node | null;
+      if (target && popovers.current.some(element => element?.contains(target))) return;
+      closePopovers();
+    }
+    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("pointerdown", onPointerDown);
+    };
+  }, [closePopovers]);
+
+  function syncExpanded(event: { currentTarget: HTMLDetailsElement }) {
+    const details = event.currentTarget;
+    details.querySelector("summary")?.setAttribute("aria-expanded", String(details.open));
   }
 
   return (
@@ -70,36 +115,45 @@ export function WorkspaceShell({ pathname, onNavigate, onInspectHost, onOpenInci
       <a className="skip-link" href="#main-content">Skip to content</a>
       <header className="workspace-header">
         <div className="workspace-header-inner">
-          <ButtonLink href="/" variant="ghost" className="workspace-brand" onNavigate={closeAccount}><BrandMark size={25} />opspilot</ButtonLink>
+          <ButtonLink href="/" variant="ghost" className="workspace-brand" onNavigate={closePopovers}><BrandMark size={25} />opspilot</ButtonLink>
           <span className="workspace-scope"><span aria-hidden="true">/</span> Local workspace</span>
           <div className="workspace-tools">
-            <Button variant="ghost" className="workspace-jump" aria-label="Jump to…" {...searchTrigger}>
-              <WorkspaceIcon name="search" /><span>Jump to…</span><kbd aria-hidden="true">Ctrl K</kbd>
-            </Button>
-            <ButtonLink href="/providers" variant="ghost" className="workspace-settings" aria-label="Provider settings" title="Provider settings" aria-current={pathname === "/providers" ? "page" : undefined} onNavigate={closeAccount}><WorkspaceIcon name="settings" /></ButtonLink>
-            <details className="workspace-account" ref={account}>
-              <summary title="Admin menu" aria-label="Admin menu">AD</summary>
+            <details className="workspace-account" ref={registerPopover(0)} onToggle={syncExpanded}>
+              <summary title="Account menu" aria-label="Account menu" aria-expanded="false">AD</summary>
               <div className="workspace-account-menu">
-                <ButtonLink href="/drift" variant="ghost" aria-current={pathname === "/drift" ? "page" : undefined} onNavigate={closeAccount}>Configuration drift</ButtonLink>
-                <ButtonLink href="/memory" variant="ghost" aria-current={pathname === "/memory" ? "page" : undefined} onNavigate={closeAccount}>Incident memory</ButtonLink>
-                <ButtonLink href="/notifications" variant="ghost" aria-current={pathname === "/notifications" ? "page" : undefined} onNavigate={closeAccount}>Notification channels</ButtonLink>
-                <ButtonLink href="/sessions" variant="ghost" aria-current={pathname === "/sessions" ? "page" : undefined} onNavigate={closeAccount}>Sessions</ButtonLink>
-                {onSignOut && <Button variant="ghost" disabled={busy} onClick={() => { closeAccount(); onSignOut(); }}>Sign out</Button>}
+                <ButtonLink href="/sessions" variant="ghost" aria-current={pathname === "/sessions" ? "page" : undefined} onNavigate={closePopovers}>Sessions</ButtonLink>
+                {onSignOut && <Button variant="ghost" disabled={busy} onClick={() => { closePopovers(); onSignOut(); }}>Sign out</Button>}
               </div>
             </details>
           </div>
         </div>
       </header>
       {children}
-      {!isSetup && <nav className="workspace-dock" aria-label="Main navigation">
-        {dock.map(({ href, icon, label }) => <ButtonLink key={href} href={href} variant="ghost" className={`dock-item${href === "/incidents" && !!openIncidents && !incidentsStale ? " dock-risk" : ""}`} aria-current={pathname === href ? "page" : undefined} onNavigate={closeAccount}>
-          <WorkspaceIcon name={icon} /><span>{label}{href === "/incidents" && !!openIncidents && <small className="dock-count" data-cached={incidentsStale}><span aria-hidden="true">{openIncidents}</span><span className="sr-only">{`, ${openIncidents} open${incidentsStale ? " (cached)" : ""}`}</span></small>}</span>
-        </ButtonLink>)}
-        <span className="dock-divider" aria-hidden="true" />
-        <Button variant="ghost" className="dock-item dock-search" aria-label="Open command search" {...searchTrigger}><WorkspaceIcon name="search" /><kbd aria-hidden="true">Ctrl K</kbd></Button>
-        <ButtonLink href="/new-monitor" variant="primary" className="dock-add" aria-label="New monitor" title="New monitor" onNavigate={closeAccount}><WorkspaceIcon name="add" /></ButtonLink>
-      </nav>}
-      <CommandPalette id={paletteId} ref={palette} hosts={hosts} incidents={incidents} onInspectHost={onInspectHost} onOpenIncident={onOpenIncident} onNavigate={href => { closeAccount(); onNavigate(href); }} />
+      {!isSetup && <div className="workspace-dock-cluster">
+        <nav className="workspace-dock workspace-island" aria-label="Main navigation">
+          {dock.map(({ href, icon, label }) => <ButtonLink key={href} href={href} variant="ghost" className={`dock-item${href === "/incidents" && !!openIncidents && !incidentsStale ? " dock-risk" : ""}`} aria-current={pathname === href ? "page" : undefined} onNavigate={closePopovers}>
+            <WorkspaceIcon name={icon} /><span>{label}{href === "/incidents" && !!openIncidents && <small className="dock-count" data-cached={incidentsStale}><span aria-hidden="true">{openIncidents}</span><span className="sr-only">{`, ${openIncidents} open${incidentsStale ? " (cached)" : ""}`}</span></small>}</span>
+          </ButtonLink>)}
+        </nav>
+        <div className="workspace-dock-utils workspace-island">
+          <Button variant="ghost" className="dock-item dock-search" aria-label="Open command search" {...searchTrigger}>
+            <WorkspaceIcon name="search" /><kbd aria-hidden="true">Ctrl K</kbd>
+          </Button>
+          <details className="workspace-dock-pop" ref={registerPopover(1)} onToggle={syncExpanded}>
+            <summary className="dock-item dock-util" aria-label="Quick add" aria-expanded="false" title="Quick add"><WorkspaceIcon name="add" /></summary>
+            <div className="dock-pop-menu">
+              {quickAdd.map(({ href, label }) => <ButtonLink key={href} href={href} variant="ghost" onNavigate={closePopovers}>{label}</ButtonLink>)}
+            </div>
+          </details>
+          <details className="workspace-dock-pop" ref={registerPopover(2)} onToggle={syncExpanded}>
+            <summary className="dock-item dock-util" aria-label="Operations and settings" aria-expanded="false" title="Operations and settings" aria-current={isOpsRoute ? "page" : undefined}><WorkspaceIcon name="settings" /></summary>
+            <div className="dock-pop-menu">
+              {opsRoutes.map(({ href, icon, label }) => <ButtonLink key={href} href={href} variant="ghost" aria-current={pathname === href ? "page" : undefined} onNavigate={closePopovers}><WorkspaceIcon name={icon} />{label}</ButtonLink>)}
+            </div>
+          </details>
+        </div>
+      </div>}
+      <CommandPalette id={paletteId} ref={palette} hosts={hosts} incidents={incidents} onInspectHost={onInspectHost} onOpenIncident={onOpenIncident} onNavigate={href => { closePopovers(); onNavigate(href); }} />
     </div>
   );
 }

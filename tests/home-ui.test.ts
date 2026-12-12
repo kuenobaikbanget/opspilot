@@ -382,3 +382,76 @@ test("AsciiPressureTrack waits in pending state until ancestor AsciiCardReveal s
   expect(afterSurfaceVisible.riskTrackAnim).toBe("play");
   expect(afterSurfaceVisible.inspectorTrackAnim).toBe("play");
 });
+
+test("split island dock renders the four core routes in the left island with the active page marked", async () => {
+  const { before, afterNavigate, after } = await scenario("nav-islands");
+  expect(before.cluster).toBe(true);
+  expect(before.navLabel).toBe("Main navigation");
+  expect(before.navIsland).toBe(true);
+  expect(before.coreLinks.map((link: { href: string }) => link.href)).toEqual(["/", "/hosts", "/services", "/incidents"]);
+  const labels = before.coreLinks.map((link: { text: string }) => link.text);
+  expect(labels[0]).toContain("Overview");
+  expect(labels[1]).toContain("Hosts");
+  expect(labels[2]).toContain("Services");
+  expect(labels[3]).toContain("Incidents");
+  expect(before.activeHref).toBe("/");
+  expect(before.coreLinks.filter((link: { current: string | null }) => link.current === "page").map((link: { href: string }) => link.href)).toEqual(["/"]);
+  // Open incidents surface as a risk badge with a count on the Incidents tab.
+  expect(before.incidentsRisk).toBe(true);
+  expect(before.incidentsCount).toContain("1");
+  // Navigating through the island moves aria-current="page".
+  expect(afterNavigate.activeHref).toBe("/hosts");
+  expect(after.activeHref).toBe("/hosts");
+});
+
+test("slim header keeps brand, scope pill and only the account menu; the right island carries search, quick add and operations", async () => {
+  const { before } = await scenario("nav-islands");
+  expect(before.headerPresent).toBe(true);
+  expect(before.headerSettings).toBe(false);
+  expect(before.headerJump).toBe(false);
+  expect(before.scopePill).toContain("Local workspace");
+  expect(before.accountPresent).toBe(true);
+  expect(before.accountLinks.map((link: { href: string }) => link.href)).toEqual(["/sessions"]);
+  expect(before.accountLinks[0].text).toContain("Sessions");
+  expect(before.accountButtons).toContain("Sign out");
+  // Right utility island.
+  expect(before.utilsIsland).toBe(true);
+  expect(before.paletteTrigger).toEqual({ haspopup: "dialog", controls: before.paletteDialogId, keyshortcuts: "Control+K Meta+K", label: "Open command search" });
+  const [addPop, opsPop] = before.popovers;
+  expect(addPop.trigger).toBe("Quick add");
+  expect(addPop.links.map((link: { href: string }) => link.href)).toEqual(["/connect", "/new-monitor"]);
+  expect(opsPop.trigger).toBe("Operations and settings");
+  expect(opsPop.links.map((link: { href: string }) => link.href)).toEqual(["/drift", "/memory", "/notifications", "/providers"]);
+});
+
+test("dock popovers close on Escape, outside click and route navigation", async () => {
+  const { addOpen, afterEscape, afterOutside, afterNavigate } = await scenario("nav-islands");
+  expect(addOpen).toBe(true);
+  expect(afterEscape).toBe(false);
+  expect(afterOutside).toBe(false);
+  expect(afterNavigate.opsOpen).toBe(false);
+  expect(afterNavigate.activeHref).toBe("/hosts");
+});
+
+test("the operations island highlights the settings trigger on secondary routes", async () => {
+  const nav = await scenario("nav-islands-ops");
+  expect(nav.activeHref).toBeNull();
+  expect(nav.coreLinks.filter((link: { current: string | null }) => link.current === "page")).toEqual([]);
+  expect(nav.popovers[1].triggerCurrent).toBe("page");
+  expect(nav.popovers[1].links.map((link: { href: string }) => link.href)).toEqual(["/drift", "/memory", "/notifications", "/providers"]);
+  expect(nav.popovers[1].links[0].current).toBe("page");
+});
+
+test("setup routes hide the bottom island cluster but keep the slim header and account menu", async () => {
+  const { connect, newMonitor } = await scenario("nav-setup");
+  for (const view of [connect, newMonitor]) {
+    expect(view.cluster).toBe(false);
+    expect(view.navLabel).toBeNull();
+    expect(view.coreLinks).toEqual([]);
+    expect(view.utilsIsland).toBe(false);
+    expect(view.paletteTrigger).toBeNull();
+    expect(view.headerPresent).toBe(true);
+    expect(view.accountPresent).toBe(true);
+    expect(view.accountLinks.map((link: { href: string }) => link.href)).toEqual(["/sessions"]);
+  }
+});
