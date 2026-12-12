@@ -872,6 +872,7 @@ try {
       const before = navSnapshot();
       // Quick-add popover opens, then closes on Escape.
       const [addPop, opsPop] = [...document.querySelectorAll<HTMLDetailsElement>(".workspace-dock-utils details")];
+      const accountPop = document.querySelector<HTMLDetailsElement>(".workspace-account")!;
       await act(async () => { addPop.open = true; });
       const addOpen = addPop.open;
       await act(async () => { document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
@@ -880,6 +881,51 @@ try {
       await act(async () => { opsPop.open = true; });
       await act(async () => { document.body.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true })); });
       const afterOutside = opsPop.open;
+      // Opening a second popover via toggle closes the first one and keeps aria-expanded in sync.
+      await act(async () => { addPop.open = true; });
+      await act(async () => { opsPop.open = true; });
+      const afterToggleSecond = {
+        addOpen: addPop.open,
+        addExpanded: addPop.querySelector("summary")?.getAttribute("aria-expanded"),
+        opsOpen: opsPop.open,
+        opsExpanded: opsPop.querySelector("summary")?.getAttribute("aria-expanded"),
+      };
+      // Cross-island toggle: opening account menu closes open dock popover.
+      await act(async () => { accountPop.open = true; });
+      const afterToggleAccount = {
+        opsOpen: opsPop.open,
+        opsExpanded: opsPop.querySelector("summary")?.getAttribute("aria-expanded"),
+        accountOpen: accountPop.open,
+      };
+      // Pointerdown inside another popover closes the currently open popover.
+      await act(async () => {
+        opsPop.querySelector("summary")!.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true }));
+      });
+      const afterPointerSecond = {
+        accountOpen: accountPop.open,
+      };
+      // Pressing Escape while focus is inside an open popover closes it and restores focus to its <summary>.
+      await act(async () => { opsPop.open = true; });
+      const opsLink = opsPop.querySelector<HTMLAnchorElement>(".dock-pop-menu a")!;
+      const opsSummary = opsPop.querySelector("summary")!;
+      await act(async () => { opsLink.focus(); });
+      const focusInsideBeforeEscape = document.activeElement === opsLink;
+      await act(async () => { document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+      const focusRestoredOnEscape = {
+        opsOpen: opsPop.open,
+        focusedSummary: document.activeElement === opsSummary,
+      };
+      // Pressing Escape when focus is outside popovers closes open popovers without hijacking focus.
+      const searchButton = document.querySelector<HTMLButtonElement>(".workspace-dock-utils .dock-search")!;
+      await act(async () => {
+        addPop.open = true;
+        searchButton.focus();
+      });
+      await act(async () => { document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+      const escapeOutsideFocus = {
+        addOpen: addPop.open,
+        keptOutsideFocus: document.activeElement === searchButton,
+      };
       // Operations popover closes on route navigation via a core dock link.
       await act(async () => { opsPop.open = true; });
       await follow("/hosts");
@@ -887,7 +933,20 @@ try {
         opsOpen: opsPop.open,
         activeHref: document.querySelector('nav.workspace-dock a[aria-current="page"]')?.getAttribute("href") ?? null,
       };
-      console.log(JSON.stringify({ before, addOpen, afterEscape, afterOutside, afterNavigate, after: navSnapshot() }));
+      console.log(JSON.stringify({
+        before,
+        addOpen,
+        afterEscape,
+        afterOutside,
+        afterToggleSecond,
+        afterToggleAccount,
+        afterPointerSecond,
+        focusInsideBeforeEscape,
+        focusRestoredOnEscape,
+        escapeOutsideFocus,
+        afterNavigate,
+        after: navSnapshot(),
+      }));
       break;
     }
     case "nav-islands-ops": {

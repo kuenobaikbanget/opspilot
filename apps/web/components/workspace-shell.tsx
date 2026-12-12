@@ -68,9 +68,14 @@ export function WorkspaceShell({ pathname, onNavigate, onInspectHost, onOpenInci
   const registerPopover = (index: number) => (element: HTMLDetailsElement | null) => {
     popovers.current[index] = element;
   };
-  const closePopovers = useCallback(() => {
-    for (const element of popovers.current) if (element) element.open = false;
+  const closePopoversExcept = useCallback((except: HTMLDetailsElement | null = null) => {
+    for (const element of popovers.current) {
+      if (element && element !== except) element.open = false;
+    }
   }, []);
+  const closePopovers = useCallback(() => {
+    closePopoversExcept(null);
+  }, [closePopoversExcept]);
 
   const searchTrigger = {
     "aria-haspopup": "dialog",
@@ -87,15 +92,21 @@ export function WorkspaceShell({ pathname, onNavigate, onInspectHost, onOpenInci
 
   // Popovers close on route navigation.
   useEffect(() => { closePopovers(); }, [pathname, closePopovers]);
-  // Popovers close on Escape and on outside pointer presses.
+  // Popovers close on Escape (restoring focus to <summary> if focus was inside) and on outside pointer presses.
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") closePopovers();
+      if (event.key !== "Escape") return;
+      const active = document.activeElement;
+      const focusedPopover = active ? popovers.current.find(element => element?.open && element.contains(active)) : undefined;
+      const summary = focusedPopover?.querySelector("summary");
+      if (summary && active !== summary) summary.focus({ preventScroll: true });
+      closePopovers();
     }
     function onPointerDown(event: PointerEvent) {
       const target = event.target as Node | null;
-      if (target && popovers.current.some(element => element?.contains(target))) return;
-      closePopovers();
+      for (const element of popovers.current) {
+        if (element && (!target || !element.contains(target))) element.open = false;
+      }
     }
     document.addEventListener("keydown", onKeyDown);
     document.addEventListener("pointerdown", onPointerDown);
@@ -108,6 +119,7 @@ export function WorkspaceShell({ pathname, onNavigate, onInspectHost, onOpenInci
   function syncExpanded(event: { currentTarget: HTMLDetailsElement }) {
     const details = event.currentTarget;
     details.querySelector("summary")?.setAttribute("aria-expanded", String(details.open));
+    if (details.open) closePopoversExcept(details);
   }
 
   return (

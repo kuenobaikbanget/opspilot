@@ -425,10 +425,27 @@ test("slim header keeps brand, scope pill and only the account menu; the right i
 });
 
 test("dock popovers close on Escape, outside click and route navigation", async () => {
-  const { addOpen, afterEscape, afterOutside, afterNavigate } = await scenario("nav-islands");
+  const {
+    addOpen,
+    afterEscape,
+    afterOutside,
+    afterToggleSecond,
+    afterToggleAccount,
+    afterPointerSecond,
+    focusInsideBeforeEscape,
+    focusRestoredOnEscape,
+    escapeOutsideFocus,
+    afterNavigate,
+  } = await scenario("nav-islands");
   expect(addOpen).toBe(true);
   expect(afterEscape).toBe(false);
   expect(afterOutside).toBe(false);
+  expect(afterToggleSecond).toEqual({ addOpen: false, addExpanded: "false", opsOpen: true, opsExpanded: "true" });
+  expect(afterToggleAccount).toEqual({ opsOpen: false, opsExpanded: "false", accountOpen: true });
+  expect(afterPointerSecond).toEqual({ accountOpen: false });
+  expect(focusInsideBeforeEscape).toBe(true);
+  expect(focusRestoredOnEscape).toEqual({ opsOpen: false, focusedSummary: true });
+  expect(escapeOutsideFocus).toEqual({ addOpen: false, keptOutsideFocus: true });
   expect(afterNavigate.opsOpen).toBe(false);
   expect(afterNavigate.activeHref).toBe("/hosts");
 });
