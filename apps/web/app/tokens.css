@@ -42,7 +42,7 @@
   --radius-sm: 3px;
   --radius-md: 4px;
   --radius-lg: 4px;
-  --radius-dock: 14px;
+  --radius-dock: var(--radius-md);
   --duration-fast: 150ms;
   --duration-normal: 220ms;
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
