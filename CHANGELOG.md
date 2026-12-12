@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.4.0](https://github.com/kuenobaikbanget/opspilot/compare/v0.3.0...v0.4.0) (2026-12-12)
+
+
+### Features
+
+* **agent:** add top_processes, oom_events and docker_logs read-only diagnostics ([e39e900](https://github.com/kuenobaikbanget/opspilot/commit/e39e9006b407c150e80bc96cdf2a9bc87517570a))
+* **agent:** add top_processes, oom_events and docker_logs read-only diagnostics ([f10556f](https://github.com/kuenobaikbanget/opspilot/commit/f10556f02488eb9235a9ec0401874e75ac7e41ad))
+
+
+### Bug Fixes
+
+* **diagnostics:** bound agent output, raise LLM evidence limit, and normalize tool: priority sources ([1f2a571](https://github.com/kuenobaikbanget/opspilot/commit/1f2a571c9b83e8ff85c2c1eae2a48adcc111bd31))
+* **diagnostics:** use shared tail capture for docker_logs, recent_logs, and oom_events ([f77382b](https://github.com/kuenobaikbanget/opspilot/commit/f77382bd8704d8e0cc7426a71887e10b3a6aa9e0))
+* **web:** align workspace dock with monochrome console theme ([6284726](https://github.com/kuenobaikbanget/opspilot/commit/628472656e01a0231ec4221b409db52a6b114fd8))
+* **web:** align workspace dock with monochrome console theme ([a6e967b](https://github.com/kuenobaikbanget/opspilot/commit/a6e967b4ed452fef8c88d41c3b8d3223b8b42b32))
+* **web:** deduplicate host systemd polling and lighten overview reveals ([1705ba0](https://github.com/kuenobaikbanget/opspilot/commit/1705ba0ffb3744b78af15bb227a460fc783bcc47))
+* **web:** preserve systemd snapshot on refresh and defer pressure wave until reveal ([0fffe88](https://github.com/kuenobaikbanget/opspilot/commit/0fffe88db25655363003b0992b7a1823137ac900))
+* **web:** unify overview ascii reveal and match pressure track animation ([15189b6](https://github.com/kuenobaikbanget/opspilot/commit/15189b6cae263a936d92b337cbc47c6322d6b28c))
+* **web:** unify overview ascii reveal, pressure track animation, and systemd polling ([303ae17](https://github.com/kuenobaikbanget/opspilot/commit/303ae176eb4464f4c01300471cdfe22a8e018883))
+
 ## [0.3.0](https://github.com/kuenobaikbanget/opspilot/compare/v0.2.0...v0.3.0) (2026-12-11)
 
 
