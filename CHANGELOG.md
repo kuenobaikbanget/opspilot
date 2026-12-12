@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.5.0](https://github.com/kuenobaikbanget/opspilot/compare/v0.4.0...v0.5.0) (2026-12-12)
+
+
+### Features
+
+* **web:** split island dock navbar ([422025c](https://github.com/kuenobaikbanget/opspilot/commit/422025c05a70927155bfaa374ac4107d6e674f75))
+* **web:** split island dock navbar (variation C) ([1c80007](https://github.com/kuenobaikbanget/opspilot/commit/1c80007f9f1dec7bb13550382a8e68adce7a839b))
+
+
+### Bug Fixes
+
+* **web:** close sibling dock popovers and restore focus on Escape ([cd21273](https://github.com/kuenobaikbanget/opspilot/commit/cd21273aed9755f97041111b3703cc5b9f635667))
+
 ## [0.4.0](https://github.com/kuenobaikbanget/opspilot/compare/v0.3.0...v0.4.0) (2026-12-12)
 
 
