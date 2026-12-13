@@ -30,9 +30,12 @@ body:has(.command-palette[open]) { overflow: hidden; }
   margin: var(--command-top) auto auto;
   padding: 0;
   overflow: hidden;
-  border: 1px solid var(--command-border);
+  border: 1px solid color-mix(in srgb, var(--color-text) 14%, transparent);
   border-radius: var(--radius-md);
-  background: #181818;
+  background: color-mix(in srgb, var(--color-canvas) 64%, transparent);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 9%), 0 18px 48px rgb(0 0 0 / 72%);
+  -webkit-backdrop-filter: blur(18px) saturate(125%);
+  backdrop-filter: blur(18px) saturate(125%);
   color: var(--command-text);
 }
 
@@ -41,7 +44,24 @@ body:has(.command-palette[open]) { overflow: hidden; }
   flex-direction: column;
 }
 
-.command-palette::backdrop { background: rgb(0 0 0 / 72%); }
+.command-palette::backdrop {
+  background: rgb(0 0 0 / 56%);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .command-palette {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background: #181818;
+  }
+  .command-palette::backdrop {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background: rgb(0 0 0 / 72%);
+  }
+}
 
 .command-search {
   display: flex;
@@ -96,7 +116,9 @@ body:has(.command-palette[open]) { overflow: hidden; }
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  scrollbar-color: var(--command-border-strong) transparent;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+  scrollbar-width: thin;
+  scrollbar-gutter: stable;
 }
 
 .command-results:not(:empty) { padding: var(--space-1) var(--space-2) var(--space-3); }
