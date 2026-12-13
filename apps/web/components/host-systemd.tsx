@@ -206,17 +206,31 @@ export function HostSystemd({ hostId, refreshKey, ascii = false, children }: {
       )}
     </>
   );
+  if (view.loading) {
+    return (
+      <section className="host-systemd" aria-labelledby={titleId}>
+        <h3 id={titleId} className={ascii ? "sr-only" : undefined}>systemd status</h3>
+        {ascii && <AsciiLoading label="Loading systemd status heading…" lines={1} widths={["36%"]} />}
+        <AsciiLoading label="Loading service status…" lines={1} widths={["76%"]} />
+        {!ascii && <p className="tiny">Agent-reported unit state, not endpoint reachability.</p>}
+      </section>
+    );
+  }
   return (
     <section className="host-systemd" aria-labelledby={titleId}>
-      <h3 id={titleId}>systemd status</h3>
-      {view.loading ? (
-        <AsciiLoading label="Loading service status…" lines={1} widths={["76%"]} />
-      ) : ascii ? (
+      {ascii ? (
         <AsciiCardReveal revealOnMount={true} {...OVERVIEW_FAST_REVEAL}>
+          <h3 id={titleId}>systemd status</h3>
           {observation}
+          <p className="tiny">Agent-reported unit state, not endpoint reachability.</p>
         </AsciiCardReveal>
-      ) : observation}
-      <p className="tiny">Agent-reported unit state, not endpoint reachability.</p>
+      ) : (
+        <>
+          <h3 id={titleId}>systemd status</h3>
+          {observation}
+          <p className="tiny">Agent-reported unit state, not endpoint reachability.</p>
+        </>
+      )}
     </section>
   );
 }

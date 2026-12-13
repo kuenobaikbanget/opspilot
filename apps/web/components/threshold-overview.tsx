@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type CSSProperties } from "react";
-import { finitePercent, type EndpointMonitor, type Host, type HostList } from "@opspilot/contracts";
+import { finitePercent, type EndpointMonitor, type Host, type HostList, type HostSystemdStatus } from "@opspilot/contracts";
 import { api } from "../lib/api";
 import { ENDPOINT_STALE_AFTER_MS, endpointBadgeText, endpointBadgeTone, endpointCounts, endpointExpiry, endpointRows as buildEndpointRows, type EndpointRow } from "../lib/endpoint-status";
 import { categoryForResource, hasFreshSample, nearLimitHeadroom, percent, pressure, resourcePressure, resources, type Pressure, type Resource } from "../lib/host-pressure";
@@ -114,6 +114,54 @@ function RiskBadge({ reading }: { reading: Pressure }) {
   return <Badge tone="warning" data-ascii="fade">Near limit</Badge>;
 }
 
+function RiskServiceStatus({ result, failed, loading, current }: {
+  result: HostSystemdStatus | null;
+  failed: boolean;
+  loading: boolean;
+  current: boolean;
+}) {
+  const wasLoading = useRef(loading);
+  if (loading) wasLoading.current = true;
+
+  if (loading) {
+    return (
+      <div className="overview-risk-services">
+        <AsciiLoading className="overview-service-skeleton" label="Service · Loading…" lines={1} widths={["72%"]} seed={11} />
+      </div>
+    );
+  }
+
+  const service = result?.service;
+  const fresh = service?.freshness === "fresh" && current;
+  const content = failed && !service ? (
+    <span className="overview-meta">Service · Unavailable</span>
+  ) : service ? (
+    <div className="overview-risk-service">
+      <span className="overview-meta">Service</span>
+      <strong>{service.name}</strong>
+      <Badge tone={fresh ? systemdStates[service.state].tone : "neutral"} dot data-ascii="fade">
+        {systemdStates[service.state].label}{fresh ? "" : " · Stale"}
+      </Badge>
+    </div>
+  ) : result?.report && result.report.status !== "observed" ? (
+    <span className="overview-meta">{systemdCollection[result.report.status]}</span>
+  ) : (
+    <span className="overview-meta">Service · Not reported</span>
+  );
+
+  // Only decode separately when service data arrived after the card mounted; cached snapshots
+  // ride along inside RiskCard's own reveal without racing a pending parent visibility mask.
+  return wasLoading.current ? (
+    <AsciiCardReveal className="overview-risk-services" revealOnMount={true} {...cardReveal}>
+      {content}
+    </AsciiCardReveal>
+  ) : (
+    <div className="overview-risk-services">
+      {content}
+    </div>
+  );
+}
+
 function RiskCard({ risk, refreshKey, selected, inspectorId, onSelect }: {
   risk: Risk;
   refreshKey: number;
@@ -124,7 +172,7 @@ function RiskCard({ risk, refreshKey, selected, inspectorId, onSelect }: {
   const { host, reading } = risk;
 
   return (
-    <AsciiCardReveal as="li" className="overview-risk-item" lazy={true} {...cardReveal}>
+    <AsciiCardReveal as="li" className="overview-risk-item" lazy={true} fallback={false} {...cardReveal}>
       <div className="overview-risk-card" data-ascii="surface" data-pressure={reading.state} data-selected={selected}>
         <Button variant="ghost" className="overview-risk-select" data-ascii="fade" aria-controls={inspectorId} aria-pressed={selected} onClick={onSelect}>
           <OverviewIcon name="server" />
@@ -139,36 +187,7 @@ function RiskCard({ risk, refreshKey, selected, inspectorId, onSelect }: {
         </div>
         {/* Async service arrival decodes in its own reveal so it never resizes the card reveal above. */}
         <HostSystemd hostId={host.id} refreshKey={refreshKey}>
-          {({ result, failed, loading, current }) => {
-            const service = result?.service;
-            const fresh = service?.freshness === "fresh" && current;
-            if (loading) {
-              return (
-                <div className="overview-risk-services">
-                  <AsciiLoading className="overview-service-skeleton" label="Service · Loading…" lines={1} widths={["72%"]} seed={11} />
-                </div>
-              );
-            }
-            return (
-              <AsciiCardReveal className="overview-risk-services" revealOnMount={true} {...cardReveal}>
-                {failed && !service ? (
-                  <span className="overview-meta">Service · Unavailable</span>
-                ) : service ? (
-                  <div className="overview-risk-service">
-                    <span className="overview-meta">Service</span>
-                    <strong>{service.name}</strong>
-                    <Badge tone={fresh ? systemdStates[service.state].tone : "neutral"} dot data-ascii="fade">
-                      {systemdStates[service.state].label}{fresh ? "" : " · Stale"}
-                    </Badge>
-                  </div>
-                ) : result?.report && result.report.status !== "observed" ? (
-                  <span className="overview-meta">{systemdCollection[result.report.status]}</span>
-                ) : (
-                  <span className="overview-meta">Service · Not reported</span>
-                )}
-              </AsciiCardReveal>
-            );
-          }}
+          {(view) => <RiskServiceStatus {...view} />}
         </HostSystemd>
       </div>
     </AsciiCardReveal>
@@ -203,8 +222,20 @@ function AdvisoryAnalysis({ incident, incidentsStale, incidentsLoading }: {
     : incidentsStale
       ? "stale"
       : "empty";
-  const advisorySection = (
-    <section className="overview-ai-card" data-ascii={advisoryLoading ? undefined : "surface"} aria-label="Advisory AI analysis">
+  const advisorySection = advisoryLoading ? (
+    <section className="overview-ai-card" aria-label="Advisory AI analysis">
+      <div className="overview-ai-head">
+        <span className="sr-only">AI hypothesis (advisory)</span>
+        <AsciiCardSkeleton variant="scan" lines={1} widths={["46%"]} seed={35} />
+      </div>
+      {incident ? (
+        <AsciiLoading className="overview-ai-skeleton" label="Loading recorded AI analysis…" variant="braille" lines={3} widths={["92%", "78%", "56%"]} seed={37} />
+      ) : (
+        <AsciiLoading className="overview-ai-skeleton" label="Loading incident records…" />
+      )}
+    </section>
+  ) : (
+    <section className="overview-ai-card" data-ascii="surface" aria-label="Advisory AI analysis">
       <div className="overview-ai-head">
         <span className="overview-meta">AI hypothesis (advisory)</span>
         {incident && (investigation ? (
@@ -213,7 +244,7 @@ function AdvisoryAnalysis({ incident, incidentsStale, incidentsLoading }: {
           </Badge>
         ) : (
           <Badge tone={read.state === "unavailable" ? "warning" : "neutral"} data-ascii="fade">
-            {read.state === "loading" ? "Loading" : read.state === "unavailable" ? "Unavailable" : "Not run"}
+            {read.state === "unavailable" ? "Unavailable" : "Not run"}
           </Badge>
         ))}
       </div>
@@ -223,13 +254,7 @@ function AdvisoryAnalysis({ incident, incidentsStale, incidentsLoading }: {
           {investigation && " This investigation does not assess the current sample."}
         </p>
       )}
-      {advisoryLoading ? (
-        incident ? (
-          <AsciiLoading className="overview-ai-skeleton" label="Loading recorded AI analysis…" variant="braille" lines={3} widths={["92%", "78%", "56%"]} seed={37} />
-        ) : (
-          <AsciiLoading className="overview-ai-skeleton" label="Loading incident records…" />
-        )
-      ) : !incident ? (
+      {!incident ? (
         <p className="overview-meta" role="status">
           {incidentsStale ? "Cannot confirm a matching incident: incident records are unavailable or cached."
             : "No incident for this resource on this device in the loaded records."}
@@ -354,7 +379,7 @@ function InventoryRow({ host, fresh, cached, fleet, now, onInspectHost }: {
   const statusLabel = cached ? "Cached" : host.status === "online" ? (fresh ? "Online" : "Stale") : "Offline";
 
   return (
-    <AsciiCardReveal as="li" className="overview-inventory-item" lazy={true} {...cardReveal}>
+    <AsciiCardReveal as="li" className="overview-inventory-item" lazy={true} {...fastReveal}>
       <div className="overview-inventory-row" data-ascii="surface">
         <div className="overview-inventory-device">
           <OverviewIcon name="server" />
@@ -447,17 +472,27 @@ function EndpointReachability({ rows, servicesError, checkingEndpointId, onCheck
   const loading = !rows && !servicesError;
   const staleSeconds = ENDPOINT_STALE_AFTER_MS / 1000;
 
+  if (loading) {
+    return (
+      <section className="overview-endpoint-scope" aria-labelledby="overview-endpoint-heading">
+        <div className="overview-endpoint-heading">
+          <h2 id="overview-endpoint-heading" className="sr-only">Endpoint reachability</h2>
+          <AsciiCardSkeleton variant="scan" lines={1} widths={["38%"]} seed={21} />
+        </div>
+        <AsciiLoading className="overview-ascii-loading" label="Loading endpoint monitors…" lines={3} widths={["46%", "94%", "82%"]} seed={23} />
+      </section>
+    );
+  }
+
   const content = (
-    <section className="overview-endpoint-scope" data-ascii={loading ? undefined : "surface"} aria-labelledby="overview-endpoint-heading">
+    <section className="overview-endpoint-scope" data-ascii="surface" aria-labelledby="overview-endpoint-heading">
       <div className="overview-endpoint-heading">
         <OverviewIcon name="globe" />
         <h2 id="overview-endpoint-heading">Endpoint reachability</h2>
       </div>
       {servicesError ? (
         <p role="status">Endpoint reachability unavailable. {servicesError}</p>
-      ) : !rows ? (
-        <AsciiLoading className="overview-ascii-loading" label="Loading endpoint monitors…" lines={3} widths={["46%", "94%", "82%"]} seed={23} />
-      ) : !rows.length ? (
+      ) : !rows?.length ? (
         <p role="status">No endpoint monitors configured.</p>
       ) : (
         <>
@@ -482,7 +517,7 @@ function EndpointReachability({ rows, servicesError, checkingEndpointId, onCheck
     </section>
   );
 
-  return loading ? content : (
+  return (
     <AsciiCardReveal lazy={true} revealOnMount={true} {...cardReveal}>
       {content}
     </AsciiCardReveal>
@@ -585,52 +620,56 @@ export function ThresholdOverview({
               ? "No fresh readings are available for resources with a configured threshold."
               : "No assessed devices are at or near a configured limit.";
 
-  const summarySection = (
-    <section className="overview-summary" data-ascii={fleetLoading ? undefined : "surface"} aria-labelledby="overview-pressure-heading">
+  const summarySection = fleetLoading ? (
+    <section className="overview-summary" aria-labelledby="overview-pressure-heading">
+      <div className="overview-summary-statement">
+        <h2 id="overview-pressure-heading" className="sr-only">Device threshold pressure</h2>
+        <AsciiCardSkeleton variant="scan" lines={1} widths={["48%"]} seed={2} />
+        <AsciiLoading className="overview-ascii-loading" label="Loading fleet scope and agent connectivity counts…" widths={["62%", "48%"]} seed={3} />
+      </div>
+      <AsciiLoading className="overview-summary-skeleton" label="Loading threshold readings…" variant="dither" widths={["100%", "78%"]} seed={7} />
+    </section>
+  ) : (
+    <section className="overview-summary" data-ascii="surface" aria-labelledby="overview-pressure-heading">
       <div className="overview-summary-statement">
         <h2 id="overview-pressure-heading">
           {assessed ? `${risks.length} ${risks.length === 1 ? "device" : "devices"} at risk` : "Device threshold pressure"}
         </h2>
-        {fleetLoading ? (
-          <AsciiLoading className="overview-ascii-loading" label="Loading fleet scope and agent connectivity counts…" widths={["62%", "48%"]} seed={3} />
-        ) : (
-          <>
-            <p>{fleet ? `${scope} · ${assessed} assessed against a configured limit` : "Could not load fleet scope"}</p>
-            {fleetError && (
-              <p role="status">{cached && <>Cached inventory from <SampleTime value={fleet?.observed_at ?? null} />. </>}{fleetError}</p>
-            )}
-            <div className="overview-fleet-connectivity">
-              {fleet ? (
-                <dl aria-label={cached ? "Fleet agent connectivity, cached" : "Fleet agent connectivity"}>
-                  <div><dt>Agent online</dt><dd>{fleet.online}</dd></div>
-                  <div><dt>Agent offline</dt><dd>{offline}</dd></div>
-                </dl>
-              ) : <p role="status">Agent connectivity counts unavailable.</p>}
-              {cached && <p>Agent counts are cached.</p>}
-              {offline !== null && offline > 0 && (
-                <Button size="sm" data-ascii="fade" onClick={() => {
-                  setOfflineOnly(true);
-                  inventoryHeading.current?.focus();
-                }}>Show offline devices <OverviewIcon name="arrow" /></Button>
-              )}
-            </div>
-          </>
+        <p>{fleet ? `${scope} · ${assessed} assessed against a configured limit` : "Could not load fleet scope"}</p>
+        {fleetError && (
+          <p role="status">{cached && <>Cached inventory from <SampleTime value={fleet?.observed_at ?? null} />. </>}{fleetError}</p>
         )}
+        <div className="overview-fleet-connectivity">
+          {fleet ? (
+            <dl aria-label={cached ? "Fleet agent connectivity, cached" : "Fleet agent connectivity"}>
+              <div><dt>Agent online</dt><dd>{fleet.online}</dd></div>
+              <div><dt>Agent offline</dt><dd>{offline}</dd></div>
+            </dl>
+          ) : <p role="status">Agent connectivity counts unavailable.</p>}
+          {cached && <p>Agent counts are cached.</p>}
+          {offline !== null && offline > 0 && (
+            <Button size="sm" data-ascii="fade" onClick={() => {
+              setOfflineOnly(true);
+              inventoryHeading.current?.focus();
+            }}>Show offline devices <OverviewIcon name="arrow" /></Button>
+          )}
+        </div>
       </div>
-      {fleetLoading ? (
-        <AsciiLoading className="overview-summary-skeleton" label="Loading threshold readings…" variant="dither" widths={["100%", "78%"]} seed={7} />
-      ) : (
-        <dl className="overview-summary-readings">
-          <SummaryReading label="At or above limit" value={assessed ? exceeded : null} state="exceeded" />
-          <SummaryReading label="Near limit" value={assessed ? near : null} state="near" />
-          <SummaryReading label={incidentsStale && openIncidents !== null ? "Open incidents · cached" : "Open incidents"} value={openIncidents} loading={openIncidents === null && !incidentsStale} />
-        </dl>
-      )}
+      <dl className="overview-summary-readings">
+        <SummaryReading label="At or above limit" value={assessed ? exceeded : null} state="exceeded" />
+        <SummaryReading label="Near limit" value={assessed ? near : null} state="near" />
+        <SummaryReading label={incidentsStale && openIncidents !== null ? "Open incidents · cached" : "Open incidents"} value={openIncidents} loading={openIncidents === null && !incidentsStale} />
+      </dl>
     </section>
   );
 
-  const inventoryHead = (
-    <div className="overview-section-head" data-ascii={fleetLoading ? undefined : "surface"}>
+  const inventoryHead = fleetLoading ? (
+    <div className="overview-section-head">
+      <h2 id="overview-inventory-heading" className="sr-only" ref={inventoryHeading} tabIndex={-1}>All devices</h2>
+      <AsciiCardSkeleton variant="scan" lines={1} widths={["22%"]} seed={39} />
+    </div>
+  ) : (
+    <div className="overview-section-head" data-ascii="surface">
       <div>
         <h2 id="overview-inventory-heading" ref={inventoryHeading} tabIndex={-1}>{offlineOnly ? "Offline devices" : "All devices"}</h2>
         {fleet && <p className="overview-meta">{scope} · {offlineOnly ? "Offline filter applies to loaded devices only" : "Reading / configured threshold"}{cached ? " · Cached" : ""}</p>}

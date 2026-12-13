@@ -472,3 +472,27 @@ test("setup routes hide the bottom island cluster but keep the slim header and a
     expect(view.accountLinks.map((link: { href: string }) => link.href)).toEqual(["/sessions"]);
   }
 });
+
+test("hydrated AsciiCardReveal does not re-hide and replay ASCII over already-painted SSR content unless revealOnHydrate is enabled", async () => {
+  const { defaultHydrate, lazyHydrate, explicitRevealOnHydrate } = await scenario("ascii-hydrate-no-flash");
+  expect(defaultHydrate.hadSsrOverlay).toBe(false);
+  expect(defaultHydrate.hasOverlayAfterHydrate).toBe(true);
+  expect(defaultHydrate.surfaceHiddenAttr).toBe(false);
+  expect(defaultHydrate.surfaceOpacity).toBe("");
+  expect(defaultHydrate.lazyPending).toBe(false);
+
+  expect(lazyHydrate.surfaceHiddenAttr).toBe(false);
+  expect(lazyHydrate.surfaceOpacity).toBe("");
+  expect(lazyHydrate.lazyPending).toBe(false);
+
+  expect(explicitRevealOnHydrate.surfaceHiddenAttr).toBe(true);
+  expect(explicitRevealOnHydrate.surfaceOpacity).toBe("0");
+});
+
+test("RiskCard rides cached HostSystemd data inside its own reveal instead of nesting a second AsciiCardReveal", async () => {
+  const result = await scenario("overview-cached-systemd-no-nested-reveal");
+  expect(result.riskItemHasReveal).toBe(true);
+  expect(result.nestedServiceHasReveal).toBe(false);
+  expect(result.nestedServiceHasOverlay).toBe(false);
+  expect(result.riskServicesText).toContain("mock-edge-proxy.service");
+});
