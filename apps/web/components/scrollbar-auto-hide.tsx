@@ -207,6 +207,16 @@ export function attachAutoHideScrollbar(options: AutoHideScrollbarOptions = {}):
 
   const isNearEdge = (clientX: number) => clientX >= win.innerWidth - edgeThresholdPx;
 
+  const syncPointerOnEdge = (pointer: PointerEvent) => {
+    if (pointer.pointerType === "touch") {
+      isPointerOnEdge = false;
+      return;
+    }
+    if (typeof pointer.clientX === "number") {
+      isPointerOnEdge = isNearEdge(pointer.clientX);
+    }
+  };
+
   const onScroll = () => {
     show(true);
   };
@@ -218,6 +228,7 @@ export function attachAutoHideScrollbar(options: AutoHideScrollbarOptions = {}):
   const onPointerMove = (event: Event) => {
     const pointer = event as PointerEvent;
     if (isDragging) {
+      syncPointerOnEdge(pointer);
       const scrollableTrack = Math.max(1, lastMetrics.trackHeight - lastMetrics.thumbHeight);
       const deltaY = pointer.clientY - dragStartY;
       const nextTop = dragStartScrollTop + (deltaY / scrollableTrack) * lastMetrics.maxScroll;
@@ -225,7 +236,7 @@ export function attachAutoHideScrollbar(options: AutoHideScrollbarOptions = {}):
       scheduleGeometrySync();
       return;
     }
-    if (typeof pointer.clientX !== "number") return;
+    if (pointer.pointerType === "touch" || typeof pointer.clientX !== "number") return;
     if (isNearEdge(pointer.clientX)) {
       isPointerOnEdge = true;
       show(false);
@@ -256,22 +267,30 @@ export function attachAutoHideScrollbar(options: AutoHideScrollbarOptions = {}):
 
     isDragging = true;
     dragStartY = pointer.clientY;
+    syncPointerOnEdge(pointer);
     track.setAttribute("data-dragging", "true");
     track.setPointerCapture?.(pointer.pointerId);
     show(false);
   };
 
   const onPointerDown = (event: Event) => {
+    if (isDragging) return;
     const pointer = event as PointerEvent;
-    if (typeof pointer.clientX === "number" && isNearEdge(pointer.clientX)) {
-      show(false);
+    if (typeof pointer.clientX !== "number" || !isNearEdge(pointer.clientX)) return;
+    if (pointer.pointerType === "touch") {
+      isPointerOnEdge = false;
     }
+    show(true);
   };
 
-  const onPointerUp = (event: Event) => {
+  const finishDrag = (pointer: PointerEvent, isCancel: boolean) => {
     if (!isDragging) return;
-    const pointer = event as PointerEvent;
     isDragging = false;
+    if (isCancel) {
+      isPointerOnEdge = false;
+    } else {
+      syncPointerOnEdge(pointer);
+    }
     track?.removeAttribute("data-dragging");
     if (track && typeof pointer.pointerId === "number") {
       try {
@@ -281,6 +300,14 @@ export function attachAutoHideScrollbar(options: AutoHideScrollbarOptions = {}):
       }
     }
     scheduleHide();
+  };
+
+  const onPointerUp = (event: Event) => {
+    finishDrag(event as PointerEvent, false);
+  };
+
+  const onPointerCancel = (event: Event) => {
+    finishDrag(event as PointerEvent, true);
   };
 
   const onWindowBlur = () => {
@@ -304,7 +331,7 @@ export function attachAutoHideScrollbar(options: AutoHideScrollbarOptions = {}):
   win.addEventListener("pointermove", onPointerMove, { passive: true });
   win.addEventListener("pointerdown", onPointerDown, { passive: true });
   win.addEventListener("pointerup", onPointerUp, { passive: true });
-  win.addEventListener("pointercancel", onPointerUp, { passive: true });
+  win.addEventListener("pointercancel", onPointerCancel, { passive: true });
   win.addEventListener("blur", onWindowBlur);
   track?.addEventListener("pointerdown", onTrackPointerDown);
 
@@ -328,7 +355,7 @@ export function attachAutoHideScrollbar(options: AutoHideScrollbarOptions = {}):
     win.removeEventListener("pointermove", onPointerMove);
     win.removeEventListener("pointerdown", onPointerDown);
     win.removeEventListener("pointerup", onPointerUp);
-    win.removeEventListener("pointercancel", onPointerUp);
+    win.removeEventListener("pointercancel", onPointerCancel);
     win.removeEventListener("blur", onWindowBlur);
     track?.removeEventListener("pointerdown", onTrackPointerDown);
   };

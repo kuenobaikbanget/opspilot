@@ -55,7 +55,7 @@ html::-webkit-scrollbar {
   background: var(--color-text-muted);
 }
 
-@media (any-pointer: coarse) {
+@media (pointer: coarse) {
   .app-scrollbar,
   .app-scrollbar[data-visible="true"] {
     pointer-events: none;

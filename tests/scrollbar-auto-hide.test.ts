@@ -258,6 +258,146 @@ test("dragging overlay thumb scrolls proportionally and fades only after release
   detach();
 });
 
+test("dragging from right edge away from edge and releasing schedules hide", () => {
+  const dom = createFakeDom();
+  const detach = attachAutoHideScrollbar({
+    idleMs: 1500,
+    edgeThresholdPx: 24,
+    trackEl: dom.track as unknown as HTMLElement,
+    thumbEl: dom.thumb as unknown as HTMLElement,
+    windowRef: dom.windowRef,
+    documentRef: dom.documentRef,
+  });
+
+  // Hover near right edge first so isPointerOnEdge starts true.
+  dom.emitWin("pointermove", { clientX: 1270, pointerType: "mouse" });
+  expect(dom.track.getAttribute("data-visible")).toBe("true");
+  expect(dom.pendingTimerCount()).toBe(0);
+
+  // Start dragging thumb near the edge, then drag away horizontally and release.
+  dom.track.emit("pointerdown", {
+    button: 0,
+    clientX: 1270,
+    clientY: 40,
+    pointerId: 1,
+    pointerType: "mouse",
+    target: dom.thumb as unknown as EventTarget,
+  });
+  dom.emitWin("pointermove", { clientX: 600, clientY: 200, pointerType: "mouse" });
+  dom.emitWin("pointerup", { clientX: 600, pointerId: 1, pointerType: "mouse" });
+
+  expect(dom.track.getAttribute("data-dragging")).toBeNull();
+  expect(dom.pendingTimerCount()).toBe(1);
+
+  dom.flushTimers();
+  expect(dom.track.getAttribute("data-visible")).toBeNull();
+
+  detach();
+});
+
+test("releasing drag still on edge keeps scrollbar visible, while pointercancel or away release hides after idle", () => {
+  const dom = createFakeDom();
+  const detach = attachAutoHideScrollbar({
+    idleMs: 1500,
+    edgeThresholdPx: 24,
+    trackEl: dom.track as unknown as HTMLElement,
+    thumbEl: dom.thumb as unknown as HTMLElement,
+    windowRef: dom.windowRef,
+    documentRef: dom.documentRef,
+  });
+
+  dom.emitWin("pointermove", { clientX: 1270, pointerType: "mouse" });
+  dom.track.emit("pointerdown", {
+    button: 0,
+    clientX: 1270,
+    clientY: 40,
+    pointerId: 1,
+    pointerType: "mouse",
+    target: dom.thumb as unknown as EventTarget,
+  });
+
+  // Release without an intervening move away, still at edge -> stays visible until move away.
+  dom.emitWin("pointerup", { clientX: 1270, pointerId: 1, pointerType: "mouse" });
+  expect(dom.pendingTimerCount()).toBe(0);
+  expect(dom.track.getAttribute("data-visible")).toBe("true");
+
+  // Drag again and end with pointerup away from edge without prior move away.
+  dom.track.emit("pointerdown", {
+    button: 0,
+    clientX: 1270,
+    clientY: 40,
+    pointerId: 2,
+    pointerType: "mouse",
+    target: dom.thumb as unknown as EventTarget,
+  });
+  dom.emitWin("pointerup", { clientX: 700, pointerId: 2, pointerType: "mouse" });
+  expect(dom.pendingTimerCount()).toBe(1);
+  dom.flushTimers();
+  expect(dom.track.getAttribute("data-visible")).toBeNull();
+
+  // Drag from edge and cancel -> clears edge state and schedules hide.
+  dom.emitWin("pointermove", { clientX: 1270, pointerType: "mouse" });
+  dom.track.emit("pointerdown", {
+    button: 0,
+    clientX: 1270,
+    clientY: 40,
+    pointerId: 3,
+    pointerType: "mouse",
+    target: dom.thumb as unknown as EventTarget,
+  });
+  dom.emitWin("pointercancel", { clientX: 1270, pointerId: 3, pointerType: "mouse" });
+  expect(dom.pendingTimerCount()).toBe(1);
+  dom.flushTimers();
+  expect(dom.track.getAttribute("data-visible")).toBeNull();
+
+  detach();
+});
+
+test("pointerdown near edge auto-hides on touch taps and non-hover clicks while keeping mouse edge-hover visible", () => {
+  const dom = createFakeDom();
+  const detach = attachAutoHideScrollbar({
+    idleMs: 1500,
+    edgeThresholdPx: 24,
+    trackEl: dom.track as unknown as HTMLElement,
+    thumbEl: dom.thumb as unknown as HTMLElement,
+    windowRef: dom.windowRef,
+    documentRef: dom.documentRef,
+  });
+
+  // Touch tap near edge shows scrollbar and schedules idle hide (even if mouse hovered earlier).
+  dom.emitWin("pointermove", { clientX: 1270, pointerType: "mouse" });
+  expect(dom.pendingTimerCount()).toBe(0);
+  dom.emitWin("pointerdown", { clientX: 1270, pointerType: "touch" });
+  expect(dom.track.getAttribute("data-visible")).toBe("true");
+  expect(dom.pendingTimerCount()).toBe(1);
+  dom.flushTimers();
+  expect(dom.track.getAttribute("data-visible")).toBeNull();
+
+  // Touch pointermove near edge does not lock edge hover.
+  dom.emitWin("pointermove", { clientX: 1270, pointerType: "touch" });
+  expect(dom.track.getAttribute("data-visible")).toBeNull();
+
+  // Mouse click near edge without prior hover also auto-hides after idle.
+  dom.emitWin("pointerdown", { clientX: 1270, pointerType: "mouse" });
+  expect(dom.track.getAttribute("data-visible")).toBe("true");
+  expect(dom.pendingTimerCount()).toBe(1);
+  dom.flushTimers();
+  expect(dom.track.getAttribute("data-visible")).toBeNull();
+
+  // Mouse hover near edge + click keeps scrollbar visible until pointer moves away.
+  dom.emitWin("pointermove", { clientX: 1270, pointerType: "mouse" });
+  dom.emitWin("pointerdown", { clientX: 1270, pointerType: "mouse" });
+  expect(dom.track.getAttribute("data-visible")).toBe("true");
+  expect(dom.pendingTimerCount()).toBe(0);
+
+  dom.emitWin("pointermove", { clientX: 600, pointerType: "mouse" });
+  expect(dom.pendingTimerCount()).toBe(1);
+  dom.flushTimers();
+  expect(dom.track.getAttribute("data-visible")).toBeNull();
+
+  detach();
+});
+
 test("detach cleans up active timers and attributes", () => {
   const dom = createFakeDom();
   const detach = attachAutoHideScrollbar({
@@ -278,7 +418,7 @@ test("detach cleans up active timers and attributes", () => {
   expect(dom.pendingTimerCount()).toBe(0);
 });
 
-test("base scrollbar CSS uses zero-width native scrollbar and simple delayed fade transitions", () => {
+test("base scrollbar CSS uses zero-width native scrollbar and primary coarse pointer guard", () => {
   const baseCss = readFileSync(new URL("../apps/web/app/styles/base.css", import.meta.url), "utf8");
   expect(baseCss).toContain("scrollbar-width: none;");
   expect(baseCss).toContain(".app-scrollbar");
@@ -286,5 +426,7 @@ test("base scrollbar CSS uses zero-width native scrollbar and simple delayed fad
   expect(baseCss).toContain("transition: opacity 600ms var(--ease-out) 150ms;");
   expect(baseCss).toContain("transition: opacity 240ms var(--ease-out) 0ms;");
   expect(baseCss).not.toContain("scaleX(");
+  expect(baseCss).toContain("@media (pointer: coarse)");
+  expect(baseCss).not.toContain("@media (any-pointer: coarse)");
   expect(baseCss).toContain("@media (prefers-reduced-motion: reduce)");
 });
