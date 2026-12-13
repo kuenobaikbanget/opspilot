@@ -46,7 +46,7 @@
 .host-search { display: flex; align-items: center; gap: var(--space-2); max-width: 100%; }
 .host-search .ui-input { width: 210px; max-width: 100%; font-size: var(--text-sm); }
 .fleet-coverage { margin-block: var(--space-3) 0; }
-.host-table-scroll { overflow-x: auto; border-bottom: 1px solid var(--color-border); scrollbar-color: var(--color-border-strong) var(--color-canvas); }
+.host-table-scroll { overflow-x: auto; border-bottom: 1px solid var(--color-border); scrollbar-color: var(--scrollbar-thumb) transparent; scrollbar-width: thin; }
 .host-table { width: 100%; min-width: 600px; border-collapse: collapse; font-family: var(--font-mono); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
 .host-table th, .host-table td { padding: var(--space-5) var(--space-3); text-align: left; border-bottom: 1px solid var(--color-border); vertical-align: middle; }
 .host-table thead th { padding-block: var(--space-3); color: var(--color-text-muted); font: 400 var(--text-xs)/1.5 var(--font-sans); text-transform: uppercase; white-space: nowrap; }
@@ -175,7 +175,7 @@
   min-width: 0;
   overflow-x: auto;
   overflow-y: hidden;
-  scrollbar-color: var(--color-border-strong) var(--color-canvas);
+  scrollbar-color: var(--scrollbar-thumb) transparent;
   scrollbar-width: thin;
 }
 .history-plot-scroll svg { display: block; flex: none; cursor: crosshair; }
@@ -246,7 +246,7 @@
 .provider-settings-head > div { flex: 1 1 32ch; max-width: 75ch; }
 .provider-settings > .ui-notice { margin-block: var(--space-4); }
 .provider-settings p { overflow-wrap: anywhere; }
-.provider-table-scroll { max-width: 100%; overflow-x: auto; scrollbar-color: var(--color-border-strong) var(--color-canvas); }
+.provider-table-scroll { max-width: 100%; overflow-x: auto; scrollbar-color: var(--scrollbar-thumb) transparent; scrollbar-width: thin; }
 .provider-table { width: 100%; min-width: 1040px; border-collapse: collapse; text-align: left; font-size: var(--text-sm); }
 .provider-table th, .provider-table td { padding: var(--space-4) var(--space-3); border-bottom: 1px solid var(--color-border); vertical-align: top; overflow-wrap: anywhere; }
 .provider-table thead th { color: var(--color-text-muted); font-weight: 600; }

@@ -7,6 +7,7 @@ import {
   useImperativeHandle,
   useLayoutEffect,
   useRef,
+  useState,
   useSyncExternalStore,
 } from "react";
 import {
@@ -122,20 +123,31 @@ export const AsciiCardReveal = forwardRef<AsciiRevealHandle, AsciiCardRevealProp
     },
     forwardedRef,
   ) {
+    const isClient = useIsClient();
+    const hydratedFromPlainRef = useRef(!isClient);
     const canAnimate = useCanAnimateAscii();
+    const effectiveRevealOnMount = revealOnMount && (!hydratedFromPlainRef.current || revealOnHydrate);
     const revealRef = useRef<AsciiRevealHandle | null>(null);
     const fallbackRef = useRef<HTMLElement | null>(null);
     const onRevealCompleteRef = useRef(onRevealComplete);
     onRevealCompleteRef.current = onRevealComplete;
     // Manage lazy + loading in one layout effect so AsciiReveal never runs an unguarded
     // loading-transition reveal or paints offscreen content before hide({ instant: true }).
-    const manageLazyLifecycle = canAnimate && lazy && revealOnMount;
+    const manageLazyLifecycle = canAnimate && lazy && effectiveRevealOnMount;
+    const [lazyPending, setLazyPending] = useState(manageLazyLifecycle);
 
     useIsomorphicLayoutEffect(() => {
-      if (!manageLazyLifecycle) return;
+      if (!manageLazyLifecycle) {
+        setLazyPending(false);
+        return;
+      }
       const handle = revealRef.current;
       const el = handle?.element;
       if (!handle || !el) return;
+
+      // Clear visibility:hidden synchronously before ascii-reveal collect() inspects getComputedStyle().
+      el.removeAttribute("data-lazy-pending");
+      setLazyPending(false);
 
       if (loading) {
         void handle.hide({ instant: true });
@@ -156,7 +168,7 @@ export const AsciiCardReveal = forwardRef<AsciiRevealHandle, AsciiCardRevealProp
           observer.disconnect();
           void handle.reveal().then(() => onRevealCompleteRef.current?.());
         },
-        { rootMargin: "0px 0px -6% 0px", threshold: 0.01 },
+        { rootMargin: "0px 0px 4% 0px", threshold: 0.01 },
       );
       observer.observe(el);
       return () => observer.disconnect();
@@ -198,7 +210,7 @@ export const AsciiCardReveal = forwardRef<AsciiRevealHandle, AsciiCardRevealProp
         duration={duration}
         origin={origin}
         selector={selector}
-        revealOnMount={manageLazyLifecycle ? false : revealOnMount}
+        revealOnMount={manageLazyLifecycle ? false : effectiveRevealOnMount}
         revealOnHydrate={revealOnHydrate}
         loading={manageLazyLifecycle ? undefined : loading}
         shimmer={shimmer}
@@ -207,6 +219,7 @@ export const AsciiCardReveal = forwardRef<AsciiRevealHandle, AsciiCardRevealProp
         fallback={fallback}
         onRevealComplete={onRevealComplete}
         className={classes}
+        data-lazy-pending={lazyPending ? "" : undefined}
         aria-busy={loading ? true : domProps["aria-busy"]}
         {...domProps}
       >
@@ -270,6 +283,19 @@ function hashCell(a: number, b: number, c = 1): number {
   return (h >>> 0) / 4294967296;
 }
 
+/** Determines whether an observed ASCII surface reveal transition should wait, start the bar wave, or settle immediately. */
+export function resolvePressureRevealTransition(
+  sawRevealSurface: boolean,
+  hasRevealAttr: boolean,
+  arOpacityRaw: string,
+): "wait" | "play" | "settle" {
+  if (!hasRevealAttr) {
+    return sawRevealSurface ? "settle" : "play";
+  }
+  const arOpacity = parseFloat(arOpacityRaw);
+  return Number.isFinite(arOpacity) && arOpacity > 0.05 ? "play" : "wait";
+}
+
 /**
  * Synchronizes the pressure track's stepped CSS fill and a crisp `░▒▓█` dither
  * decode wave with the enclosing `[data-ascii="surface"]` reveal wave.
@@ -331,8 +357,8 @@ export function AsciiPressureTrack({ value, limit }: { value: number; limit: num
       const cellW = Math.max(6, cellH * 0.62);
       const cols = Math.max(1, Math.floor(rect.width / cellW));
       const actualCellW = rect.width / cols;
-      const duration = 660;
-      const tickMs = 55;
+      const duration = 440;
+      const tickMs = 45;
       const startTime = performance.now();
       let lastPaint = -Infinity;
 
@@ -409,17 +435,37 @@ export function AsciiPressureTrack({ value, limit }: { value: number; limit: num
     };
 
     const surface = track.closest('[data-ascii="surface"]') as HTMLElement | null;
-    const isSurfaceVisible = () => {
-      if (!surface || !surface.hasAttribute("data-ar-s")) return true;
-      const arOpacity = parseFloat(surface.style.getPropertyValue("--ar-o"));
-      return Number.isFinite(arOpacity) && arOpacity > 0.05;
+    let sawRevealSurface = Boolean(surface && surface.hasAttribute("data-ar-s"));
+
+    const evaluateSurface = () => {
+      if (!surface) return "play";
+      const hasAttr = surface.hasAttribute("data-ar-s");
+      if (hasAttr) sawRevealSurface = true;
+      return resolvePressureRevealTransition(
+        sawRevealSurface,
+        hasAttr,
+        surface.style.getPropertyValue("--ar-o"),
+      );
     };
 
-    if (isSurfaceVisible()) {
+    const settleWithoutReplay = () => {
+      if (started) return;
+      started = true;
+      observer?.disconnect();
+      observer = null;
+      track.removeAttribute("data-pressure-anim");
+    };
+
+    const initialAction = evaluateSurface();
+    if (initialAction === "play") {
       startWave();
+    } else if (initialAction === "settle") {
+      settleWithoutReplay();
     } else if (surface && typeof MutationObserver === "function") {
       observer = new MutationObserver(() => {
-        if (isSurfaceVisible()) startWave();
+        const action = evaluateSurface();
+        if (action === "play") startWave();
+        else if (action === "settle") settleWithoutReplay();
       });
       observer.observe(surface, { attributes: true, attributeFilter: ["style", "data-ar-s"] });
     } else {

@@ -8,8 +8,67 @@ html {
   color: var(--color-text);
   font-family: var(--font-sans);
   font-size: 16px;
-  scrollbar-color: var(--color-border-strong) var(--color-canvas);
-  scrollbar-width: thin;
+  --scrollbar-thumb: rgb(115 115 115 / 0);
+  scrollbar-width: none;
+}
+
+html::-webkit-scrollbar {
+  display: none;
+}
+
+.app-scrollbar {
+  position: fixed;
+  inset: 8px 2px 8px auto;
+  width: 14px;
+  z-index: 40;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 600ms var(--ease-out) 150ms;
+}
+
+.app-scrollbar[data-has-overflow="false"] {
+  display: none;
+}
+
+.app-scrollbar[data-visible="true"],
+.app-scrollbar[data-dragging="true"] {
+  pointer-events: auto;
+  opacity: 1;
+  transition: opacity 240ms var(--ease-out) 0ms;
+}
+
+.app-scrollbar-thumb {
+  position: absolute;
+  top: 0;
+  right: 2px;
+  width: 4px;
+  min-height: 36px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-border-strong) 82%, transparent);
+  box-shadow: 0 0 0 1px rgb(11 11 11 / 35%);
+  will-change: transform, height;
+  transition: background-color var(--duration-fast) var(--ease-out);
+}
+
+.app-scrollbar:hover .app-scrollbar-thumb,
+.app-scrollbar[data-dragging="true"] .app-scrollbar-thumb {
+  background: var(--color-text-muted);
+}
+
+@media (pointer: coarse) {
+  .app-scrollbar,
+  .app-scrollbar[data-visible="true"] {
+    pointer-events: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-scrollbar,
+  .app-scrollbar[data-visible="true"],
+  .app-scrollbar[data-dragging="true"],
+  .app-scrollbar-thumb {
+    transition: none;
+  }
 }
 
 body {

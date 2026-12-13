@@ -1,6 +1,8 @@
 import { closeDom } from "../../../tests/fixtures/home-dom";
 import { act } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, hydrateRoot } from "react-dom/client";
+import { renderToString } from "react-dom/server";
+import { AsciiCardReveal, OVERVIEW_CARD_REVEAL } from "../components/ascii-card-reveal";
 import { AppRouterContext, type AppRouterInstance } from "next/dist/shared/lib/app-router-context.shared-runtime";
 import { PathnameContext } from "next/dist/shared/lib/hooks-client-context.shared-runtime";
 import WorkspaceLayout from "../app/(workspace)/layout";
@@ -13,7 +15,7 @@ const scenario = process.argv[2];
 let sessionStatus = scenario === "unauthorized" || scenario === "deep-link-login" ? 401 : scenario === "session-recovery" ? 503 : 200;
 let incidentStatus = scenario === "cold-failure" || scenario === "recovery" ? 503 : 200;
 const requests: string[] = [];
-const hostOnline = scenario === "overview-services" || scenario === "overview-services-error" || scenario === "overview-services-stale-timer" || scenario === "overview-services-refresh" || scenario === "pressure-track-offscreen-reveal" || scenario === "ascii-loading-transition" || scenario === "host-signals-refresh-failure" || scenario === "host-signals-stale-timer";
+const hostOnline = scenario === "overview-services" || scenario === "overview-services-error" || scenario === "overview-services-stale-timer" || scenario === "overview-services-refresh" || scenario === "pressure-track-offscreen-reveal" || scenario === "ascii-loading-transition" || scenario === "overview-cached-systemd-no-nested-reveal" || scenario === "host-signals-refresh-failure" || scenario === "host-signals-stale-timer";
 const currentSample = scenario === "host-network-history" || scenario === "host-network-dense" || scenario === "host-resource-history" || scenario === "host-resource-autofollow" || hostOnline || scenario === "investigation-unavailable" || scenario === "unrelated-investigation";
 const deferredHosts = scenario === "ascii-loading-transition" ? Promise.withResolvers<Response>() : null;
 const deferredServices = scenario === "ascii-loading-transition" ? Promise.withResolvers<Response>() : null;
@@ -246,10 +248,10 @@ Object.assign(globalThis, { fetch: fixtureFetch });
 Object.assign(window, { fetch: fixtureFetch });
 
 const observerCallbacks: Array<{ observer: IntersectionObserver; callback: IntersectionObserverCallback; elements: Set<Element> }> = [];
-if (scenario === "pressure-track-offscreen-reveal") {
+if (scenario === "pressure-track-offscreen-reveal" || scenario === "ascii-hydrate-no-flash" || scenario === "overview-cached-systemd-no-nested-reveal") {
   const noop = () => {};
   const fakeCtx = {
-    measureText: () => ({ width: 7 }),
+    measureText: () => ({ width: 7, fontBoundingBoxAscent: 10, fontBoundingBoxDescent: 3 }),
     fillText: noop,
     clearRect: noop,
     setTransform: noop,
@@ -260,6 +262,10 @@ if (scenario === "pressure-track-offscreen-reveal") {
     beginPath: noop,
     roundRect: noop,
     fillRect: noop,
+    moveTo: noop,
+    lineTo: noop,
+    arcTo: noop,
+    stroke: noop,
     fillStyle: "",
     font: "",
     textAlign: "center",
@@ -300,7 +306,7 @@ if (scenario === "pressure-track-offscreen-reveal") {
   });
   const origGetRect = window.HTMLElement.prototype.getBoundingClientRect;
   window.HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
-    if (this.classList.contains("overview-risk-item") || this.classList.contains("overview-risk-card")) {
+    if (scenario === "pressure-track-offscreen-reveal" && (this.classList.contains("overview-risk-item") || this.classList.contains("overview-risk-card"))) {
       return { x: 0, y: 2000, top: 2000, bottom: 2180, left: 0, right: 320, width: 320, height: 180, toJSON: noop } as DOMRect;
     }
     if (this.classList.contains("overview-pressure-track")) {
@@ -952,6 +958,71 @@ try {
     case "nav-islands-ops": {
       await follow("/drift");
       console.log(JSON.stringify(navSnapshot()));
+      break;
+    }
+    case "ascii-hydrate-no-flash": {
+      const renderHydrationCase = async (revealOnHydrate: boolean, lazy = false) => {
+        const element = (
+          <AsciiCardReveal revealOnMount={true} revealOnHydrate={revealOnHydrate} lazy={lazy} {...OVERVIEW_CARD_REVEAL}>
+            <div className="hydrated-surface" data-ascii="surface">
+              <span>Hydrated card</span>
+            </div>
+          </AsciiCardReveal>
+        );
+        const ssrHtml = renderToString(element);
+        const host = document.createElement("div");
+        host.innerHTML = ssrHtml;
+        document.body.append(host);
+        let hydratedRoot: ReturnType<typeof hydrateRoot> | null = null;
+        await act(async () => {
+          hydratedRoot = hydrateRoot(host, element);
+        });
+        const surface = host.querySelector<HTMLElement>(".hydrated-surface");
+        const wrapper = host.querySelector<HTMLElement>(".overview-ascii-reveal");
+        const result = {
+          hadSsrOverlay: ssrHtml.includes("ar-overlay"),
+          hasOverlayAfterHydrate: Boolean(host.querySelector(".ar-overlay")),
+          surfaceHiddenAttr: surface?.hasAttribute("data-ar-s") ?? false,
+          surfaceOpacity: surface?.style.getPropertyValue("--ar-o") ?? "",
+          lazyPending: wrapper?.hasAttribute("data-lazy-pending") ?? false,
+        };
+        await act(async () => { hydratedRoot?.unmount(); });
+        host.remove();
+        return result;
+      };
+      console.log(JSON.stringify({
+        defaultHydrate: await renderHydrationCase(false, false),
+        lazyHydrate: await renderHydrationCase(false, true),
+        explicitRevealOnHydrate: await renderHydrationCase(true, false),
+      }));
+      break;
+    }
+    case "overview-cached-systemd-no-nested-reveal": {
+      // The initial Overview render already populated systemdStore for hostId.
+      // Mount a second Overview tree while the first stays mounted so RiskCard initializes
+      // with cached HostSystemd data on mount.
+      const secondContainer = document.createElement("div");
+      document.body.append(secondContainer);
+      const secondRoot = createRoot(secondContainer);
+      await act(async () => {
+        secondRoot.render(
+          <AppRouterContext.Provider value={router}>
+            <PathnameContext.Provider value="/">
+              <WorkspaceLayout><OverviewPage /></WorkspaceLayout>
+            </PathnameContext.Provider>
+          </AppRouterContext.Provider>,
+        );
+      });
+      const riskItem = secondContainer.querySelector(".overview-risk-item");
+      const riskServices = secondContainer.querySelector(".overview-risk-item .overview-risk-services");
+      console.log(JSON.stringify({
+        riskItemHasReveal: Boolean(riskItem?.classList.contains("overview-ascii-reveal")),
+        nestedServiceHasReveal: Boolean(riskServices?.classList.contains("overview-ascii-reveal")),
+        nestedServiceHasOverlay: Boolean(riskServices?.querySelector(".ar-overlay")),
+        riskServicesText: riskServices?.textContent ?? "",
+      }));
+      await act(async () => { secondRoot.unmount(); });
+      secondContainer.remove();
       break;
     }
     case "nav-setup": {
