@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.6.0](https://github.com/kuenobaikbanget/opspilot/compare/v0.5.0...v0.6.0) (2026-12-13)
+
+
+### Features
+
+* **web:** add auto-hiding overlay scrollbar ([b10055d](https://github.com/kuenobaikbanget/opspilot/commit/b10055df728c39774f2191b33ee055d3094fc45e))
+* **web:** apply smoke glass blur to dock navbar, popovers, and command palette ([54f6814](https://github.com/kuenobaikbanget/opspilot/commit/54f6814cbb514c436b4b2732bc1f56e2bcaad461))
+
+
+### Bug Fixes
+
+* **web:** fix overlay scrollbar pointer-events media query and edge hide state ([14d7c7a](https://github.com/kuenobaikbanget/opspilot/commit/14d7c7a833837aa298caf9d2234962f5c089edf6))
+* **web:** prevent overview ASCII reveal flash and add smoke glass navbar ([ee207c2](https://github.com/kuenobaikbanget/opspilot/commit/ee207c2685a6dfc9da974764a693b5de99b5edeb))
+* **web:** prevent plain-to-ascii flash on overview load and sync pressure reveals ([d759261](https://github.com/kuenobaikbanget/opspilot/commit/d759261c5a7a7aba3bf48bf6d5b2611f9d5bea17))
+
 ## [0.5.0](https://github.com/kuenobaikbanget/opspilot/compare/v0.4.0...v0.5.0) (2026-12-12)
 
 
