@@ -75,9 +75,10 @@ const hubInstance = `${hostname()}:${process.pid}`;
 
 type PendingDiagnostic = {
   agentId: string;
-  incidentId: string;
+  /** Incident to attach the sanitized output to as evidence; null for chat turns. */
+  incidentId: string | null;
   tool: string;
-  resolve: (ok: boolean) => void;
+  resolve: (result: { ok: boolean; content: string }) => void;
   timer: ReturnType<typeof setTimeout>;
 };
 
@@ -553,14 +554,19 @@ export async function socketMessage(
     // minimize deterministically per tool before anything is stored or sent to an
     // LLM. Stats (non-secret counters only) travel with the evidence row.
     const { text, summary } = minimizeDiagnosticOutput(r.content, r.tool);
-    await addEvidence(
-      p.incidentId,
-      `tool:${r.tool}`,
-      `success=${Boolean(r.ok)}; output=${text}`,
-      db,
-      { sanitization: summary },
-    );
-    p.resolve(Boolean(r.ok));
+    // Incident investigations persist the sanitized output as evidence; chat turns
+    // (incidentId null) only hand the sanitized text back to the caller, which
+    // frames it as untrusted input before it reaches the LLM.
+    if (p.incidentId) {
+      await addEvidence(
+        p.incidentId,
+        `tool:${r.tool}`,
+        `success=${Boolean(r.ok)}; output=${text}`,
+        db,
+        { sanitization: summary },
+      );
+    }
+    p.resolve({ ok: Boolean(r.ok), content: text });
   }
 }
 
@@ -640,16 +646,33 @@ export async function requestDiagnostics(
   tool: DiagnosticTool,
   service?: string,
 ): Promise<boolean> {
+  const result = await requestDiagnosticContent(agentId, incidentId, tool, service);
+  return result.ok;
+}
+
+/**
+ * Sends a bounded diagnostic request to a connected agent and resolves with the
+ * sanitized, minimized output text (6-second timeout, agent offline -> `{ok:false}`).
+ * With a non-null `incidentId` the output is also stored as evidence; with null
+ * (assistant chat turns) it is only returned to the caller. This is the dispatcher
+ * the Hub chat orchestrator wires as its live `runAgentDiagnostic`.
+ */
+export async function requestDiagnosticContent(
+  agentId: string,
+  incidentId: string | null,
+  tool: DiagnosticTool,
+  service?: string,
+): Promise<{ ok: boolean; content: string }> {
   const socket = connections.get(agentId);
   if (!socket) {
-    return false;
+    return { ok: false, content: "" };
   }
 
   const requestId = crypto.randomUUID();
-  return new Promise<boolean>((resolve) => {
+  return new Promise<{ ok: boolean; content: string }>((resolve) => {
     const timer = setTimeout(() => {
       pending.delete(requestId);
-      resolve(false);
+      resolve({ ok: false, content: "" });
     }, 6000);
     pending.set(requestId, { agentId, incidentId, tool, resolve, timer });
     try {
@@ -664,7 +687,7 @@ export async function requestDiagnostics(
     } catch {
       clearTimeout(timer);
       pending.delete(requestId);
-      resolve(false);
+      resolve({ ok: false, content: "" });
     }
   });
 }

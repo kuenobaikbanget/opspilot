@@ -33,6 +33,16 @@ This is a conservative text-model family policy, not model discovery or substitu
 7. UI displays hypothesis, confidence and next checks; human chooses what to do.
 8. Human-supplied resolution is stored for future retrieval.
 
+## Assistant chat orchestration (Phase 2)
+
+The interactive assistant (`apps/hub/src/chat.ts`) reuses the same BYOK connections, credentials and egress controls as investigations, but streams over SSE instead of queueing a worker job:
+
+1. **Gates before any egress:** admin session + CSRF + exact `ALLOWED_ORIGIN`, then the fail-closed privacy gate `requirePrivacyConsent(db, "assistant_chat")` — without persisted `ai_egress_consent_granted = TRUE` the Hub returns JSON `403 {code:"privacy_consent_required"}` and audits `privacy.egress_blocked` before resolving a provider or opening the stream. Provider resolution uses the thread's pinned enabled provider or the oldest enabled one, with `400/409` for missing/disabled/credential-unavailable; the API key is decrypted in memory and only ever sent in provider request headers.
+2. **Context:** persona singleton + compact enabled-skill catalog (progressive disclosure: full playbooks load only via the `load_skill` tool) + a sliding window of the last 12 messages bounded to ~24,000 chars. The system prompt separates measured signals / AI hypotheses / human-confirmed resolutions and states whether live agent checks are enabled for the thread.
+3. **Bounded tool loop:** at most `min(persona.maxToolSteps, 6)` tool steps and a 60 s total turn deadline. Only the enumerated read-only tools may run — 8 Hub DB read tools, plus the 8 agent diagnostic tools only when the thread's `allow_live_agent_checks` is TRUE (otherwise they fail closed with `live_agent_checks_disabled` and the WebSocket dispatcher is never invoked). Live diagnostics go through the existing agent WS dispatcher (`requestDiagnosticContent`, 6 s timeout, sanitized/minimized output). There is no shell or generic execution tool; non-allowlisted tool calls are rejected and audited.
+4. **Untrusted outputs:** every tool result is redacted (PII layers per `redact_pii`) and wrapped in `BEGIN/END UNTRUSTED INPUT` framing (`formatUntrustedToolResult`) before it re-enters the model context; the final assistant text is redacted again before persistence. Assistant rows store `tool_trace_json` (non-secret: tool/ok/errorCode/duration/summary), `skills_used_json`, deduplicated `citations_json` and summed `usage_json` (tokens + catalog USD estimate). Completion writes a non-secret `assistant.chat.completed` audit event; failures emit an SSE `error` event with a typed code and audit `assistant.chat.failed`.
+5. **SSE wire:** `POST /api/chat/threads/:id/messages` returns `text/event-stream` with `status`, `tool_start`, `tool_result`, `delta`, `citations`, `done`, `error` events (`ChatSseEvent` in contracts); tool result events carry only ok/summary/errorCode, never raw output.
+
 ## Output schema
 
 ```json

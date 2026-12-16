@@ -7,6 +7,7 @@ import {
   parseCreateAiSkillRequest,
   parseCreateChatThreadRequest,
   parseSendChatMessageRequest,
+  parseUpdateChatThreadRequest,
   parseUpdateAiPersonaRequest,
   parseUpdateAiSkillRequest,
 } from "../packages/contracts/src/index";
@@ -230,6 +231,44 @@ test("parseCreateChatThreadRequest rejects malformed input (negative)", () => {
     { title: "t", extra: true },
   ]) {
     expect(parseCreateChatThreadRequest(bad)).toBeNull();
+  }
+});
+
+test("parseUpdateChatThreadRequest accepts valid partial updates", () => {
+  expect(parseUpdateChatThreadRequest({ title: "Renamed" })).toEqual({ title: "Renamed" });
+  expect(parseUpdateChatThreadRequest({ allowLiveAgentChecks: true })).toEqual({ allowLiveAgentChecks: true });
+  expect(parseUpdateChatThreadRequest({ allowLiveAgentChecks: false })).toEqual({ allowLiveAgentChecks: false });
+  expect(parseUpdateChatThreadRequest({ providerId: "00000000-0000-4000-8000-000000000003" })).toEqual({
+    providerId: "00000000-0000-4000-8000-000000000003",
+  });
+  // null clears the pinned provider / model.
+  expect(parseUpdateChatThreadRequest({ providerId: null, model: null })).toEqual({ providerId: null, model: null });
+  expect(parseUpdateChatThreadRequest({ model: "gpt-4.1-mini" })).toEqual({ model: "gpt-4.1-mini" });
+  // providerId is lowercased for storage consistency.
+  expect(parseUpdateChatThreadRequest({ providerId: "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA" })).toEqual({
+    providerId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  });
+});
+
+test("parseUpdateChatThreadRequest rejects empty bodies, unknown keys and out-of-bounds values (negative)", () => {
+  for (const bad of [
+    null,
+    {},
+    [],
+    { title: "" },
+    { title: "t".repeat(201) },
+    { allowLiveAgentChecks: "yes" },
+    { allowLiveAgentChecks: 1 },
+    { providerId: "not-a-uuid" },
+    { providerId: 42 },
+    { model: "" },
+    { model: "   " },
+    { model: "m".repeat(201) },
+    { hostId: "00000000-0000-4000-8000-000000000001" }, // not a patchable field
+    { incidentId: "00000000-0000-4000-8000-000000000002" },
+    { title: "ok", extra: true },
+  ]) {
+    expect(parseUpdateChatThreadRequest(bad)).toBeNull();
   }
 });
 

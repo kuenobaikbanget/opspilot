@@ -112,6 +112,15 @@ export async function requireAiEgressConsent(executor: SQL, context: string): Pr
 }
 
 /**
+ * Alias kept for the assistant-chat call sites: enforces the same fail-closed
+ * egress gate as {@link requireAiEgressConsent} (audited `privacy.egress_blocked`
+ * on denial, {@link PrivacyConsentError} thrown) before ANY outbound LLM call.
+ */
+export async function requirePrivacyConsent(executor: SQL, context: string): Promise<PrivacyConsentSettings> {
+  return requireAiEgressConsent(executor, context);
+}
+
+/**
  * `GET /api/privacy/consent` and `PUT /api/privacy/consent`. Called behind the shared
  * admin authentication guard; PUT additionally requires the exact ALLOWED_ORIGIN.
  * Returns null when the path is not a privacy route.

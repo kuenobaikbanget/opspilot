@@ -5,6 +5,7 @@ import {
   agentTransportTtlMs,
   authenticateAgentSession,
   enrollAgent,
+  requestDiagnosticContent,
   socketClosed,
   socketHeartbeat,
   socketMessage,
@@ -13,6 +14,7 @@ import {
 } from "./agents";
 import { authenticateRequest, authRoutes, checkCsrfToken, isAuthDisabled } from "./auth";
 import { changeRoutes } from "./changes";
+import { chatRoutes } from "./chat";
 import { db } from "./db";
 import { driftRoutes } from "./drift";
 import { hostLifecycleRoutes } from "./host-lifecycle";
@@ -156,6 +158,13 @@ async function router(req: Request, remote?: RemoteInfo): Promise<Response> {
   if (privacyResponse) return privacyResponse;
   const assistantResponse = await assistantRoutes(req, path, method, db);
   if (assistantResponse) return assistantResponse;
+  // Phase 2C chat threads + SSE orchestrator. Live agent diagnostics are wired to the
+  // agent WebSocket dispatcher (requestDiagnosticContent); streamTurn defaults to the
+  // DNS-pinned provider adapter in @opspilot/ai.
+  const chatResponse = await chatRoutes(req, path, method, db, {
+    runAgentDiagnostic: (hostId, tool, service) => requestDiagnosticContent(hostId, null, tool, service),
+  });
+  if (chatResponse) return chatResponse;
   const hostLifecycleResponse = await hostLifecycleRoutes(req, path, method);
   if (hostLifecycleResponse) return hostLifecycleResponse;
   const hostResponse = await hostRoutes(req, path, method);

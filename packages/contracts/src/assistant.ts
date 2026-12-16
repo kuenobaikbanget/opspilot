@@ -309,15 +309,22 @@ export type ChatMessage = {
   createdAt: string;
 };
 
-/** One server-sent event on the assistant chat stream (Phase 2 wire format). */
+/**
+ * One server-sent event on the assistant chat stream (Phase 2C wire format),
+ * serialized as `event: <type>\ndata: <json>\n\n`. Every event carries the
+ * `threadId`/`messageId` pair so the client can correlate the stream with the
+ * persisted rows; `error` may omit them only when the failure happened before an
+ * assistant message id was minted. Event payloads are non-secret: tool results
+ * carry only the ok flag, a short summary and an error code — never raw output.
+ */
 export type ChatSseEvent =
-  | { type: "thread"; thread: ChatThread }
-  | { type: "message_start"; threadId: string; messageId: string; role: "assistant" }
+  | { type: "status"; threadId: string; messageId: string; status: "started" | "tool_running" }
+  | { type: "tool_start"; threadId: string; messageId: string; tool: string; input: Record<string, unknown> }
+  | { type: "tool_result"; threadId: string; messageId: string; tool: string; ok: boolean; summary: string; errorCode?: string }
   | { type: "delta"; threadId: string; messageId: string; content: string }
-  | { type: "tool_call"; threadId: string; messageId: string; tool: ChatReadOnlyTool; input: Record<string, unknown> }
   | { type: "citations"; threadId: string; messageId: string; citations: ChatCitation[] }
-  | { type: "message_end"; threadId: string; messageId: string; message: ChatMessage }
-  | { type: "error"; code: string; message: string };
+  | { type: "done"; threadId: string; messageId: string; stopReason: string; usage: Record<string, number> | null }
+  | { type: "error"; threadId?: string; messageId?: string; code: string; message: string };
 
 export type CreateChatThreadRequest = {
   title: string;
@@ -326,6 +333,13 @@ export type CreateChatThreadRequest = {
   providerId?: string | null;
   model?: string | null;
   allowLiveAgentChecks?: boolean;
+};
+
+export type UpdateChatThreadRequest = {
+  title?: string;
+  allowLiveAgentChecks?: boolean;
+  providerId?: string | null;
+  model?: string | null;
 };
 
 export type SendChatMessageRequest = {
@@ -368,6 +382,41 @@ export function parseCreateChatThreadRequest(value: unknown): CreateChatThreadRe
   if (Object.hasOwn(value, "allowLiveAgentChecks")) {
     if (typeof value.allowLiveAgentChecks !== "boolean") return null;
     out.allowLiveAgentChecks = value.allowLiveAgentChecks;
+  }
+  return out;
+}
+
+const CHAT_THREAD_UPDATE_FIELDS = ["title", "allowLiveAgentChecks", "providerId", "model"] as const;
+
+/**
+ * Strict chat-thread patch parser: known keys only, at least one field present.
+ * `title` 1..200 when present, `allowLiveAgentChecks` boolean, `providerId`
+ * a UUID or null (clears the pinned provider), `model` ≤200 chars or null
+ * (falls back to the provider default model). Returns null on any violation.
+ */
+export function parseUpdateChatThreadRequest(value: unknown): UpdateChatThreadRequest | null {
+  if (!requestObject(value)) return null;
+  const keys = Object.keys(value);
+  if (!keys.length || keys.some((key) => !(CHAT_THREAD_UPDATE_FIELDS as readonly string[]).includes(key))) return null;
+  const out: UpdateChatThreadRequest = {};
+  if (Object.hasOwn(value, "title")) {
+    const title = boundedString(value.title, 1, CHAT_THREAD_TITLE_MAX);
+    if (title === null) return null;
+    out.title = title;
+  }
+  if (Object.hasOwn(value, "allowLiveAgentChecks")) {
+    if (typeof value.allowLiveAgentChecks !== "boolean") return null;
+    out.allowLiveAgentChecks = value.allowLiveAgentChecks;
+  }
+  if (Object.hasOwn(value, "providerId")) {
+    const item = value.providerId;
+    if (item !== null && (typeof item !== "string" || !UUID_PATTERN.test(item))) return null;
+    out.providerId = item === null ? null : item.toLowerCase();
+  }
+  if (Object.hasOwn(value, "model")) {
+    const item = value.model;
+    if (item !== null && (typeof item !== "string" || !item.trim().length || item.length > CHAT_MODEL_MAX)) return null;
+    out.model = item === null ? null : item.trim();
   }
   return out;
 }
