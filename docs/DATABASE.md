@@ -25,6 +25,10 @@ erDiagram
   config_snapshots ||--o{ incident_change_links : targeted_by
   privacy_settings : singleton_consent_row
   ai_providers ||--o{ incident_memory : embeds
+  agents ||--o{ ai_chat_threads : scopes
+  incidents ||--o{ ai_chat_threads : scopes
+  ai_providers ||--o{ ai_chat_threads : uses
+  ai_chat_threads ||--o{ ai_chat_messages : contains
   agents { uuid id PK; text hostname; text token_hash; int protocol_version; text[] capabilities; timestamptz last_seen_at }
   metric_samples { bigint id PK; uuid agent_id FK; timestamptz sampled_at; float cpu_percent; float memory_percent; float disk_percent }
   metric_samples_hourly { uuid agent_id PK; timestamptz hour PK; int sample_count; float cpu_min; float cpu_max; float cpu_avg; bigint network_rx_bytes }
@@ -41,6 +45,10 @@ erDiagram
   incident_memory_sources { uuid memory_id PK FK; uuid incident_id PK FK; uuid agent_id FK; text hostname; text category; text incident_title; timestamptz resolved_at }
   change_events { uuid id PK; uuid agent_id FK; text kind; text title; text service_name; text version; text summary; text source; timestamptz occurred_at }
   incident_change_links { uuid id PK; uuid incident_id FK; uuid change_event_id FK; uuid config_snapshot_id FK; text status; text note }
+  ai_persona_settings { int id PK (=1); text display_name; text persona_prompt; text fleet_context_md; int max_tool_steps; int revision; text updated_by; timestamptz updated_at }
+  ai_skills { uuid id PK; text slug UNIQUE; text title; text description; text[] triggers; text content_md; text[] allowed_tools; text source; bool enabled; int revision; tsvector search_tsv; text updated_by; timestamptz created_at; timestamptz updated_at }
+  ai_chat_threads { uuid id PK; uuid host_id FK SET NULL; uuid incident_id FK SET NULL; uuid provider_id FK SET NULL; text model; bool allow_live_agent_checks; text created_by; timestamptz created_at; timestamptz updated_at }
+  ai_chat_messages { uuid id PK; uuid thread_id FK CASCADE; text role; text content; jsonb tool_trace_json; jsonb skills_used_json; jsonb citations_json; jsonb usage_json; timestamptz created_at }
 ```
 
 ## Data table contracts
@@ -74,6 +82,10 @@ erDiagram
 | `incident_change_links` | one manual link or dismissal of a change event XOR config snapshot to an incident (CHECK exactly one target; partial unique per target) | until deletion; cascade on incident/target deletion |
 | `notification_channels` | outbound alert channel (migration 020): `name`, `kind` (`webhook|slack|discord`), `enabled`, `target_ciphertext` (AES-256-GCM envelope of the webhook URL, AAD-bound to the channel id), `target_host` (non-secret display hostname), `event_types` (1–8 of `threshold_breach|config_drift|endpoint_down|incident_created|channel_test`), `last_test_status/at/error_code` | until deletion; max 25 channels; mutations audited with host label only |
 | `notification_deliveries` | durable outbound queue row (migration 020): `channel_id` FK cascade, nullable `incident_id` FK SET NULL, `event_type`, `dedup_key`, redacted `payload_summary` (≤1000), `status` (`pending|running|sent|failed`), `attempts`/`max_attempts`, `lease_owner`/`lease_expires_at`/`next_attempt_at` (Worker SKIP LOCKED leases + backoff), `last_http_status`/`last_error_code`, `sent_at`; partial unique `(channel_id,dedup_key)` while pending/running/sent gives bounded dedup/cooldown | until channel deletion (cascade); transitions audited as `notification.sent|requeued|failed` (non-secret) |
+| `ai_persona_settings` | singleton AI Assistant persona row (`id=1`, migration 023): `display_name`, `persona_prompt` (operator-authored system prompt), `fleet_context_md`, `max_tool_steps` (1–6, default 4), `revision`, `updated_by`, `updated_at`; seeded once, every update bumps `revision` and is audited as `assistant.persona_updated` with non-secret metadata only | until changed; audited |
+| `ai_skills` | assistant skill registry (migration 023): unique `slug`, `title`, `description`, `triggers[]`, `content_md` playbook, `allowed_tools[]` (must be a subset of the read-only chat tool allowlist — never a shell), `source` (`builtin|custom`), `enabled`, `revision`, generated `search_tsv` (simple config over slug/title/description/content_md) with GIN index; five read-only builtin playbooks seeded by slug; mutations audited as `assistant.skill_created|updated|deleted`; builtin rows are protected (slug/source immutable, not deletable) | until deletion (custom); builtins seeded idempotently |
+| `ai_chat_threads` | assistant chat thread (migration 023): `title`, optional `host_id` (FK `agents`, SET NULL — hosts are enrolled agents), `incident_id`/`provider_id` (FK SET NULL), `model`, `allow_live_agent_checks` (default FALSE — live agent diagnostic checks stay opt-in), `created_by`, timestamps | until deletion; host/incident/provider deletion nulls the reference |
+| `ai_chat_messages` | one chat message per row (migration 023): `thread_id` FK CASCADE, `role` (`user|assistant`), `content`, plus JSONB `tool_trace_json`/`skills_used_json`/`citations_json`/`usage_json`; index `(thread_id, created_at)` | cascades with thread |
 
 ## SQL invariants
 
@@ -104,6 +116,7 @@ erDiagram
 - Migration 017 adds the workspace privacy consent singleton `privacy_settings` (`id INTEGER PRIMARY KEY CHECK (id = 1)`, seeded once with `ai_egress_consent_granted = FALSE`) and `evidence.redaction_summary JSONB` (structured per-category redaction counts stored at ingestion; never raw matched values). Hub/Worker enforce the consent gate fail-closed against this row (investigations and provider tests require `ai_egress_consent_granted = TRUE`); `redact_pii = TRUE` additionally enables email/IP redaction in the pipeline. Only columns from 001..015 are referenced, so 017 applies cleanly on top of 015 and after 016.
 - Migration 018 adds nullable `unit` and `state` on `host_systemd_reports`. `unit` is null or a literal `.service` name; `state` is null or `running|stopped|failed|unknown`. `systemd_status` stores the opted-in unit there and does not insert `host_services`. Workload inventory remains the only writer of `host_services` (`source='agent_workloads'`). The migration does not drop `host_services`.
 - Migration 022 (`022_evidence_retention_guard.sql`; 020/021 are reserved by other PRs) adds `evidence.sanitization_summary JSONB` (CHECK object-or-null; non-secret sanitization/minimization counters only — ANSI escapes/control chars/NUL removed, lines/bytes before-after, truncation flag, tool name) and the retention-guard indexes: `idx_evidence_created_at` on `evidence(created_at)`, partial `idx_incidents_unresolved` on `incidents(id) WHERE status <> 'resolved'` and partial `idx_investigations_active` on `investigations(incident_id) WHERE status IN ('queued','running')`. The Worker's evidence retention DELETE uses them to never prune evidence of an unresolved incident or an active investigation.
+- Migration 023 (`023_ai_assistant_skills_chat.sql`) adds the Phase 1 AI Assistant foundation: the `ai_persona_settings` singleton (`id INTEGER PRIMARY KEY CHECK (id = 1)`, seeded once with `ON CONFLICT (id) DO NOTHING`; `max_tool_steps` CHECK 1–6), `ai_skills` (unique `slug`, `source` CHECK `builtin|custom`, generated `search_tsv` over slug+title+description+content_md with GIN index `idx_ai_skills_search_tsv`, five builtin read-only playbooks seeded with `ON CONFLICT (slug) DO NOTHING`), `ai_chat_threads` (`host_id` FK to `agents` — hosts are enrolled agents — `incident_id`, `provider_id`, all `ON DELETE SET NULL`; `allow_live_agent_checks` default FALSE) and `ai_chat_messages` (role CHECK `user|assistant`, JSONB tool/skills/citations/usage trace columns, index `(thread_id, created_at)`). All statements are separated by `-- statement-breakpoint` for `tools/migrate.ts`.
 
 ## Hybrid full-text + vector retrieval over canonical memories (implemented)
 

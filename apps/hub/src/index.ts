@@ -24,6 +24,7 @@ import { memoryRoutes } from "./memory";
 import { notificationRoutes } from "./notifications";
 import { privacyRoutes } from "./privacy";
 import { providerRoutes } from "./providers";
+import { assistantRoutes } from "./skills";
 import { adminWriteBucket, enrollBucket, loginBucket, notificationTestBucket, rateLimitKey, sharedRateLimitStore, type RateLimitBucket } from "./ratelimit";
 import { serviceRoutes } from "./services";
 import { systemdRoutes } from "./systemd";
@@ -153,6 +154,8 @@ async function router(req: Request, remote?: RemoteInfo): Promise<Response> {
   if (changeResponse) return changeResponse;
   const privacyResponse = await privacyRoutes(req, path, method, db);
   if (privacyResponse) return privacyResponse;
+  const assistantResponse = await assistantRoutes(req, path, method, db);
+  if (assistantResponse) return assistantResponse;
   const hostLifecycleResponse = await hostLifecycleRoutes(req, path, method);
   if (hostLifecycleResponse) return hostLifecycleResponse;
   const hostResponse = await hostRoutes(req, path, method);

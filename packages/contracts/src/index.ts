@@ -1,3 +1,5 @@
+import { ALLOWED_TOOLS, type DiagnosticTool } from "./diagnostic-tools";
+
 export * from "./drift";
 export * from "./notifications";
 
@@ -155,20 +157,7 @@ export type {
   RetrievedMemoryItem,
 } from "./memory";
 
-/** Allowlisted read-only diagnostic tools executable by enrolled agents. */
-export const ALLOWED_TOOLS = [
-  "service_status",
-  "listening_ports",
-  "docker_status",
-  "disk_usage",
-  "recent_logs",
-  "top_processes",
-  "oom_events",
-  "docker_logs",
-] as const;
-
-/** Union of supported read-only diagnostic tool names. */
-export type DiagnosticTool = (typeof ALLOWED_TOOLS)[number];
+export * from "./diagnostic-tools";
 
 /** Wire protocol used by a stored AI connection, independent of its identity. */
 export type ProviderProtocol = "openai-compatible" | "anthropic" | "gemini";
@@ -1113,3 +1102,7 @@ export {
   type HostSignalsReport,
   type HostSignalsSnapshot,
 } from "./host-signals";
+
+// Phase 1 AI Assistant contracts: persona, skills, chat threads/messages and the
+// read-only chat tool allowlist.
+export * from "./assistant";
