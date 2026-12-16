@@ -23,6 +23,8 @@ const icons = {
   memory: "M12 5v16 M3 3h5l4 2 4-2h5v16h-5l-4 2-4-2H3z",
   bell: "M6 8a6 6 0 0 1 12 0c0 7 3 7 3 9H3c0-2 3-2 3-9 M10.3 21a1.94 1.94 0 0 0 3.4 0",
   providers: "M3 7h4m4 0h10M3 17h10m4 0h4M7 4v6m10 4v6",
+  assistant: "M12 3a4 4 0 0 1 4 4v2a4 4 0 0 1-8 0V7a4 4 0 0 1 4-4z M5 11a7 7 0 0 0 14 0 M12 18v3 M8.5 21h7",
+  skills: "M4 5a2 2 0 0 1 2-2h13v16H6a2 2 0 0 0-2 2z M4 19a2 2 0 0 1 2-2h13 M9 7h6 M9 11h4",
 } as const;
 
 export function WorkspaceIcon({ name }: { name: keyof typeof icons }) {
@@ -32,6 +34,7 @@ export function WorkspaceIcon({ name }: { name: keyof typeof icons }) {
 const dock = [
   { href: "/", icon: "overview", label: "Overview" }, { href: "/hosts", icon: "hosts", label: "Hosts" },
   { href: "/services", icon: "services", label: "Services" }, { href: "/incidents", icon: "incidents", label: "Incidents" },
+  { href: "/assistant", icon: "assistant", label: "Assistant" },
 ] as const;
 
 const quickAdd = [
@@ -44,6 +47,7 @@ const opsRoutes = [
   { href: "/memory", icon: "memory", label: "Incident memory" },
   { href: "/notifications", icon: "bell", label: "Notification channels" },
   { href: "/providers", icon: "providers", label: "Provider settings" },
+  { href: "/skills", icon: "skills", label: "Skills & Persona" },
 ] as const;
 
 type Props = {
