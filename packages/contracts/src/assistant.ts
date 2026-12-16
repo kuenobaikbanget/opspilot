@@ -291,7 +291,7 @@ export type ChatThread = {
 
 /** A citation attached to an assistant message, pointing at fleet evidence. */
 export type ChatCitation = {
-  kind: "host" | "incident" | "memory" | "alert" | "drift" | "skill" | "tool";
+  kind: "host" | "incident" | "memory" | "alert" | "drift" | "skill" | "tool" | "evidence";
   id: string;
   label?: string;
 };
