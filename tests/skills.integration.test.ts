@@ -365,3 +365,54 @@ integration("Hub API: persona, skills CRUD, FTS ranking, audits and auth/CSRF/Or
     }
   });
 }, 90_000);
+
+integration("Hub API: slug-conflict PATCH returns 409 and malformed percent-encoding returns 400", async () => {
+  await withAuthTestDb(async (db, url) => {
+    await migrate(url);
+    const hub = await startHub(url);
+    try {
+      const a = await hub.request("/api/skills", "POST", {
+        slug: "skill-alpha", title: "Alpha", description: "first", contentMd: "c",
+      });
+      expect(a.status).toBe(201);
+      const b = await hub.request("/api/skills", "POST", {
+        slug: "skill-beta", title: "Beta", description: "second", contentMd: "c",
+      });
+      expect(b.status).toBe(201);
+      const bBody = await b.json() as { skill: AiSkill };
+
+      // Renaming skill-beta onto the taken slug skill-alpha -> 409 skill_slug_exists (not a 500).
+      const conflict = await hub.request(`/api/skills/${bBody.skill.id}`, "PATCH", { slug: "skill-alpha" });
+      expect(conflict.status).toBe(409);
+      expect((await conflict.json() as { code: string }).code).toBe("skill_slug_exists");
+      // Same via the slug path.
+      const conflictBySlug = await hub.request("/api/skills/skill-beta", "PATCH", { slug: "skill-alpha" });
+      expect(conflictBySlug.status).toBe(409);
+      expect((await conflictBySlug.json() as { code: string }).code).toBe("skill_slug_exists");
+
+      // The failed rename changed nothing: slug and revision are untouched, no audit row.
+      const after = await hub.request(`/api/skills/${bBody.skill.id}`);
+      const afterBody = await after.json() as { skill: AiSkill };
+      expect(afterBody.skill.slug).toBe("skill-beta");
+      expect(afterBody.skill.revision).toBe(1);
+      expect(await db`SELECT action FROM audit_events WHERE action='assistant.skill_updated'`).toHaveLength(0);
+
+      // A legitimate rename to a free slug still works and bumps the revision.
+      const renamed = await hub.request(`/api/skills/${bBody.skill.id}`, "PATCH", { slug: "skill-beta-2" });
+      expect(renamed.status).toBe(200);
+      const renamedBody = await renamed.json() as { skill: AiSkill };
+      expect(renamedBody.skill.slug).toBe("skill-beta-2");
+      expect(renamedBody.skill.revision).toBe(2);
+
+      // Malformed percent-encoding in the path -> 400 invalid_request (not a URIError 500).
+      const bad = await hub.request("/api/skills/%ZZ");
+      expect(bad.status).toBe(400);
+      expect((await bad.json() as { code: string }).code).toBe("invalid_request");
+      const badDelete = await hub.request("/api/skills/%ZZ", "DELETE");
+      expect(badDelete.status).toBe(400);
+      expect((await badDelete.json() as { code: string }).code).toBe("invalid_request");
+    } finally {
+      await hub.stop();
+    }
+  });
+}, 60_000);

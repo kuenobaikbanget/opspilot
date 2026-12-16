@@ -210,40 +210,53 @@ export async function getSkill(executor: SQL, idOrSlug: string): Promise<AiSkill
 
 export type CreateSkillResult = { ok: true; skill: AiSkill } | { ok: false; conflict: true };
 
+/** True for a Postgres unique-violation (23505) raised by the ai_skills slug index. */
+function isSlugUniqueViolation(error: unknown): boolean {
+  return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "23505";
+}
+
 /** Creates a custom skill (`source='custom'`); duplicate slug yields `{ ok:false, conflict:true }`. */
 export async function createSkill(
   executor: SQL,
   req: CreateAiSkillRequest,
   actor = "admin",
 ): Promise<CreateSkillResult> {
-  return await executor.begin(async (tx) => {
-    const [existing] = await tx<{ id: string }[]>`SELECT id FROM ai_skills WHERE slug=${req.slug} LIMIT 1`;
-    if (existing) return { ok: false, conflict: true } as const;
-    const [row] = await tx<SkillRow[]>`
-      INSERT INTO ai_skills(slug,title,description,triggers,content_md,allowed_tools,source,enabled,updated_by)
-      VALUES(${req.slug},${req.title},${req.description},${req.triggers},${req.contentMd},${req.allowedTools},'custom',${req.enabled},${actor})
-      RETURNING id,slug,title,description,triggers,content_md,allowed_tools,source,enabled,revision,updated_by,created_at,updated_at`;
-    await auditEvent(tx, "assistant.skill_created", row.id, {
-      slug: row.slug,
-      source: row.source,
-      revision: row.revision,
-      allowedTools: row.allowed_tools,
-      triggerCount: (row.triggers ?? []).length,
-      updatedBy: actor,
+  try {
+    return await executor.begin(async (tx) => {
+      const [existing] = await tx<{ id: string }[]>`SELECT id FROM ai_skills WHERE slug=${req.slug} LIMIT 1`;
+      if (existing) return { ok: false, conflict: true } as const;
+      const [row] = await tx<SkillRow[]>`
+        INSERT INTO ai_skills(slug,title,description,triggers,content_md,allowed_tools,source,enabled,updated_by)
+        VALUES(${req.slug},${req.title},${req.description},${req.triggers},${req.contentMd},${req.allowedTools},'custom',${req.enabled},${actor})
+        RETURNING id,slug,title,description,triggers,content_md,allowed_tools,source,enabled,revision,updated_by,created_at,updated_at`;
+      await auditEvent(tx, "assistant.skill_created", row.id, {
+        slug: row.slug,
+        source: row.source,
+        revision: row.revision,
+        allowedTools: row.allowed_tools,
+        triggerCount: (row.triggers ?? []).length,
+        updatedBy: actor,
+      });
+      return { ok: true, skill: rowToSkill(row) } as const;
     });
-    return { ok: true, skill: rowToSkill(row) } as const;
-  });
+  } catch (error) {
+    // Concurrent insert raced us onto the same slug: report a clean conflict, not a 500.
+    if (isSlugUniqueViolation(error)) return { ok: false, conflict: true };
+    throw error;
+  }
 }
 
 export type UpdateSkillResult =
   | { ok: true; skill: AiSkill }
   | { ok: false; notFound: true }
-  | { ok: false; protected: true };
+  | { ok: false; protected: true }
+  | { ok: false; conflict: true };
 
 /**
  * Updates a skill and increments `revision`. Builtin skills reject `slug` changes
  * with `{ ok:false, protected:true }` (their `source` is not a request field and
- * can never be changed through this API).
+ * can never be changed through this API). Renaming a custom skill onto a slug
+ * already taken by another skill yields `{ ok:false, conflict:true }`.
  */
 export async function updateSkill(
   executor: SQL,
@@ -251,43 +264,54 @@ export async function updateSkill(
   req: UpdateAiSkillRequest,
   actor = "admin",
 ): Promise<UpdateSkillResult> {
-  return await executor.begin(async (tx) => {
-    const [current] = await tx<SkillRow[]>`SELECT * FROM ai_skills WHERE id=${id} FOR UPDATE`;
-    if (!current) return { ok: false, notFound: true } as const;
-    if (current.source === "builtin" && req.slug !== undefined && req.slug !== current.slug) {
-      return { ok: false, protected: true } as const;
-    }
-    const slug = req.slug ?? current.slug;
-    const title = req.title ?? current.title;
-    const description = req.description ?? current.description;
-    const triggers = req.triggers ?? current.triggers;
-    const contentMd = req.contentMd ?? current.content_md;
-    const allowedTools = req.allowedTools ?? current.allowed_tools;
-    const enabled = req.enabled ?? current.enabled;
-    const changedFields = [
-      ...(req.slug !== undefined && req.slug !== current.slug ? ["slug"] : []),
-      ...(req.title !== undefined && req.title !== current.title ? ["title"] : []),
-      ...(req.description !== undefined && req.description !== current.description ? ["description"] : []),
-      ...(req.triggers !== undefined ? ["triggers"] : []),
-      ...(req.contentMd !== undefined ? ["contentMd"] : []),
-      ...(req.allowedTools !== undefined ? ["allowedTools"] : []),
-      ...(req.enabled !== undefined && req.enabled !== current.enabled ? ["enabled"] : []),
-    ];
-    const [row] = await tx<SkillRow[]>`
-      UPDATE ai_skills SET
-        slug=${slug},title=${title},description=${description},triggers=${triggers},
-        content_md=${contentMd},allowed_tools=${allowedTools},enabled=${enabled},
-        revision=revision+1,updated_by=${actor},updated_at=NOW()
-      WHERE id=${id} RETURNING *`;
-    await auditEvent(tx, "assistant.skill_updated", row.id, {
-      slug: row.slug,
-      source: row.source,
-      changedFields,
-      revision: row.revision,
-      updatedBy: actor,
+  try {
+    return await executor.begin(async (tx) => {
+      const [current] = await tx<SkillRow[]>`SELECT * FROM ai_skills WHERE id=${id} FOR UPDATE`;
+      if (!current) return { ok: false, notFound: true } as const;
+      if (current.source === "builtin" && req.slug !== undefined && req.slug !== current.slug) {
+        return { ok: false, protected: true } as const;
+      }
+      if (req.slug !== undefined && req.slug !== current.slug) {
+        const [taken] = await tx<{ id: string }[]>`
+          SELECT id FROM ai_skills WHERE slug=${req.slug} AND id<>${id} LIMIT 1`;
+        if (taken) return { ok: false, conflict: true } as const;
+      }
+      const slug = req.slug ?? current.slug;
+      const title = req.title ?? current.title;
+      const description = req.description ?? current.description;
+      const triggers = req.triggers ?? current.triggers;
+      const contentMd = req.contentMd ?? current.content_md;
+      const allowedTools = req.allowedTools ?? current.allowed_tools;
+      const enabled = req.enabled ?? current.enabled;
+      const changedFields = [
+        ...(req.slug !== undefined && req.slug !== current.slug ? ["slug"] : []),
+        ...(req.title !== undefined && req.title !== current.title ? ["title"] : []),
+        ...(req.description !== undefined && req.description !== current.description ? ["description"] : []),
+        ...(req.triggers !== undefined ? ["triggers"] : []),
+        ...(req.contentMd !== undefined ? ["contentMd"] : []),
+        ...(req.allowedTools !== undefined ? ["allowedTools"] : []),
+        ...(req.enabled !== undefined && req.enabled !== current.enabled ? ["enabled"] : []),
+      ];
+      const [row] = await tx<SkillRow[]>`
+        UPDATE ai_skills SET
+          slug=${slug},title=${title},description=${description},triggers=${triggers},
+          content_md=${contentMd},allowed_tools=${allowedTools},enabled=${enabled},
+          revision=revision+1,updated_by=${actor},updated_at=NOW()
+        WHERE id=${id} RETURNING *`;
+      await auditEvent(tx, "assistant.skill_updated", row.id, {
+        slug: row.slug,
+        source: row.source,
+        changedFields,
+        revision: row.revision,
+        updatedBy: actor,
+      });
+      return { ok: true, skill: rowToSkill(row) } as const;
     });
-    return { ok: true, skill: rowToSkill(row) } as const;
-  });
+  } catch (error) {
+    // Concurrent rename raced us onto the same slug: report a clean conflict, not a 500.
+    if (isSlugUniqueViolation(error)) return { ok: false, conflict: true };
+    throw error;
+  }
 }
 
 export type DeleteSkillResult = { ok: true } | { ok: false; notFound: true } | { ok: false; protected: true };
@@ -375,7 +399,13 @@ export async function assistantRoutes(
 
   const skillMatch = path.match(/^\/api\/skills\/([^/]+)$/);
   if (!skillMatch) return null;
-  const idOrSlug = decodeURIComponent(skillMatch[1]!);
+  let idOrSlug: string;
+  try {
+    idOrSlug = decodeURIComponent(skillMatch[1]!);
+  } catch {
+    // Malformed percent-encoding (e.g. /api/skills/%ZZ) must not throw a URIError 500.
+    return apiError("Invalid percent-encoding in skill identifier", "invalid_request");
+  }
 
   if (method === "GET") {
     const skill = await getSkill(executor, idOrSlug);
@@ -410,6 +440,7 @@ export async function assistantRoutes(
   const result = await updateSkill(executor, existing.id, data, "admin");
   if (!result.ok) {
     if ("protected" in result) return apiError("Builtin skill slug and source are protected", "builtin_skill_protected", 403);
+    if ("conflict" in result) return apiError("A skill with this slug already exists", "skill_slug_exists", 409);
     return apiError("Skill not found", "skill_not_found", 404);
   }
   return j({ skill: result.skill });
