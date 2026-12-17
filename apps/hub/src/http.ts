@@ -15,7 +15,10 @@ export function j(
   });
 }
 
-async function readJson(req: Request, allowEmpty: boolean): Promise<unknown> {
+export const DEFAULT_MAX_JSON_BYTES = 16 * 1024;
+export const ASSISTANT_MAX_JSON_BYTES = 48 * 1024;
+
+async function readJson(req: Request, allowEmpty: boolean, maxBytes = DEFAULT_MAX_JSON_BYTES): Promise<unknown> {
   const reader = req.body?.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -25,7 +28,7 @@ async function readJson(req: Request, allowEmpty: boolean): Promise<unknown> {
         const { done, value } = await reader.read();
         if (done) break;
         size += value.byteLength;
-        if (size > 16 * 1024) {
+        if (size > maxBytes) {
           await reader.cancel();
           throw new Error("Body too large");
         }
@@ -80,13 +83,34 @@ export class HttpError extends Error {
 }
 
 /** The same bounded parser as existing routes, with strict AI request semantics. */
-export async function jsonBody(req: Request): Promise<Record<string, unknown>> {
+export async function jsonBody(req: Request, maxBytes = DEFAULT_MAX_JSON_BYTES): Promise<Record<string, unknown>> {
   if (req.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() !== "application/json") {
     throw new HttpError("JSON content type required", 415);
   }
-  const value: unknown = await readJson(req, false);
+  const value: unknown = await readJson(req, false, maxBytes);
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new HttpError("JSON object required", 400);
   }
   return value as Record<string, unknown>;
+}
+
+/**
+ * Parses a bounded JSON object body and normalizes malformed-request errors
+ * (`HttpError`, `SyntaxError`, and `Body too large`) to `{ error, code: "invalid_request" }`
+ * responses so routes behave identically when invoked directly or through `index.ts`.
+ */
+export async function parseJsonBody(
+  req: Request,
+  maxBytes = DEFAULT_MAX_JSON_BYTES,
+): Promise<Record<string, unknown> | Response> {
+  try {
+    return await jsonBody(req, maxBytes);
+  } catch (error) {
+    if (error instanceof HttpError) return apiError(error.message, "invalid_request", error.status);
+    if (error instanceof SyntaxError) return apiError("Invalid JSON body", "invalid_request", 400);
+    if (error instanceof Error && error.message === "Body too large") {
+      return apiError("Body too large", "invalid_request", 413);
+    }
+    throw error;
+  }
 }

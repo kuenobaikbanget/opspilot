@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import type { SQL } from "bun";
+import { ASSISTANT_MAX_JSON_BYTES, parseJsonBody } from "../apps/hub/src/http";
+import { assistantRoutes } from "../apps/hub/src/skills";
 import type { AiPersonaSettings, AiSkill, AiSkillSummary } from "../packages/contracts/src/index";
 import { authTestDatabaseAvailable, withAuthTestDb } from "./helpers/auth-test-db";
 import { csrfFromLogin, withCsrf } from "./helpers/csrf";
@@ -59,19 +62,20 @@ async function startHub(databaseUrl: string): Promise<Hub> {
     path: string,
     method = "GET",
     data?: unknown,
-    opts: { origin?: boolean; csrf?: boolean } = {},
+    opts: { origin?: boolean; csrf?: boolean; raw?: string; contentType?: string | null } = {},
   ): Promise<Response> {
     const headers = new Headers();
     if (cookie) headers.set("cookie", cookie);
     if (method !== "GET") {
       if (opts.origin !== false) headers.set("origin", HUB_ORIGIN);
       withCsrf(headers, method, opts.csrf === false ? "" : csrf);
-      headers.set("content-type", "application/json");
+      if (opts.contentType !== null) headers.set("content-type", opts.contentType ?? "application/json");
     }
+    const body = opts.raw !== undefined ? opts.raw : data === undefined ? undefined : JSON.stringify(data);
     return fetch(`${baseUrl}${path}`, {
       method,
       headers,
-      body: data === undefined ? undefined : JSON.stringify(data),
+      body,
       signal: AbortSignal.timeout(5_000),
     });
   }
@@ -411,8 +415,90 @@ integration("Hub API: slug-conflict PATCH returns 409 and malformed percent-enco
       const badDelete = await hub.request("/api/skills/%ZZ", "DELETE");
       expect(badDelete.status).toBe(400);
       expect((await badDelete.json() as { code: string }).code).toBe("invalid_request");
+
+      // >16 KiB persona and skill payloads (up to contract char limits) succeed through the Hub.
+      const largePersona = await hub.request("/api/assistant/persona", "PUT", {
+        displayName: "OpsPilot Max",
+        personaPrompt: "p".repeat(4000),
+        fleetContextMd: "f".repeat(16000),
+      });
+      expect(largePersona.status).toBe(200);
+      const largeSkillTriggers = Array.from({ length: 20 }, (_, i) => `trigger-${String(i).padStart(2, "0")}-${"t".repeat(48)}`);
+      const largeSkill = await hub.request("/api/skills", "POST", {
+        slug: "large-skill-payload",
+        title: "Large skill payload",
+        description: "d".repeat(300),
+        triggers: largeSkillTriggers,
+        contentMd: "m".repeat(16000),
+      });
+      expect(largeSkill.status).toBe(201);
+      const patchedLargeSkill = await hub.request("/api/skills/large-skill-payload", "PATCH", {
+        contentMd: "n".repeat(16000),
+      });
+      expect(patchedLargeSkill.status).toBe(200);
+
+      // Oversized (>48 KiB), malformed JSON, non-object JSON, and non-JSON content-type all return invalid_request.
+      const tooBig = await hub.request("/api/assistant/persona", "PUT", undefined, {
+        raw: JSON.stringify({ fleetContextMd: "x".repeat(ASSISTANT_MAX_JSON_BYTES + 100) }),
+      });
+      expect(tooBig.status).toBe(413);
+      expect((await tooBig.json() as { code: string }).code).toBe("invalid_request");
+
+      const badJson = await hub.request("/api/skills", "POST", undefined, { raw: "{" });
+      expect(badJson.status).toBe(400);
+      expect((await badJson.json() as { code: string }).code).toBe("invalid_request");
+
+      const nonObject = await hub.request("/api/skills", "POST", undefined, { raw: "[]" });
+      expect(nonObject.status).toBe(400);
+      expect((await nonObject.json() as { code: string }).code).toBe("invalid_request");
+
+      const wrongType = await hub.request("/api/assistant/persona", "PUT", { displayName: "x" }, { contentType: "text/plain" });
+      expect(wrongType.status).toBe(415);
+      expect((await wrongType.json() as { code: string }).code).toBe("invalid_request");
     } finally {
       await hub.stop();
     }
   });
 }, 60_000);
+
+test("parseJsonBody and assistantRoutes enforce per-route body limits and return invalid_request responses", async () => {
+  const over16k = JSON.stringify({ content: "a".repeat(17 * 1024) });
+  const over48k = JSON.stringify({ fleetContextMd: "a".repeat(ASSISTANT_MAX_JSON_BYTES + 100) });
+
+  // Default 16 KiB limit rejects >16 KiB with 413 invalid_request.
+  const defaultTooBig = await parseJsonBody(new Request("http://hub.test/api/chat/threads", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: over16k,
+  }));
+  expect(defaultTooBig).toBeInstanceOf(Response);
+  expect((defaultTooBig as Response).status).toBe(413);
+  expect((await (defaultTooBig as Response).json() as { code: string }).code).toBe("invalid_request");
+
+  // Assistant 48 KiB limit accepts >16 KiB and rejects >48 KiB.
+  const accepted = await parseJsonBody(new Request("http://hub.test/api/assistant/persona", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: over16k,
+  }), ASSISTANT_MAX_JSON_BYTES);
+  expect(accepted).not.toBeInstanceOf(Response);
+
+  const noopDb = {} as SQL;
+  for (const [path, method, raw, contentType, expectedStatus] of [
+    ["/api/assistant/persona", "PUT", "{}", "text/plain", 415],
+    ["/api/assistant/persona", "PUT", "{", "application/json", 400],
+    ["/api/assistant/persona", "PUT", "[]", "application/json", 400],
+    ["/api/assistant/persona", "PUT", over48k, "application/json", 413],
+    ["/api/skills", "POST", "{", "application/json", 400],
+    ["/api/skills", "POST", over48k, "application/json", 413],
+  ] as const) {
+    const res = await assistantRoutes(new Request(`http://hub.test${path}`, {
+      method,
+      headers: { origin: HUB_ORIGIN, "content-type": contentType },
+      body: raw,
+    }), path, method, noopDb);
+    expect(res).not.toBeNull();
+    expect(res!.status).toBe(expectedStatus);
+    expect((await res!.json() as { code: string }).code).toBe("invalid_request");
+  }
+});

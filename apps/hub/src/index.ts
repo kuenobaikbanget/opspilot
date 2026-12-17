@@ -257,15 +257,22 @@ const server = Bun.serve<SocketData>({
       return await router(req, remoteOf(server, req));
     } catch (error: unknown) {
       const aiRequest = url.pathname.startsWith("/api/ai/providers") || /^\/api\/incidents\/[^/]+\/investigate$/.test(url.pathname);
+      const assistantRequest =
+        url.pathname.startsWith("/api/assistant") ||
+        url.pathname.startsWith("/api/skills") ||
+        url.pathname.startsWith("/api/chat") ||
+        url.pathname.startsWith("/api/privacy");
       if (error instanceof HttpError) return apiError(error.message, "invalid_request", error.status);
       if (error instanceof SyntaxError) {
-        return aiRequest ? apiError("Invalid JSON body", "invalid_request") : invalid("Invalid JSON body", 400);
+        return aiRequest || assistantRequest ? apiError("Invalid JSON body", "invalid_request") : invalid("Invalid JSON body", 400);
       }
       if (error instanceof Error && error.message === "Body too large") {
-        return aiRequest ? apiError("Body too large", "invalid_request", 413) : invalid("Body too large", 413);
+        return aiRequest || assistantRequest ? apiError("Body too large", "invalid_request", 413) : invalid("Body too large", 413);
       }
       console.error("Request failed");
-      return aiRequest ? apiError("Internal error", "provider_unavailable", 500) : invalid("Internal error", 500);
+      if (aiRequest) return apiError("Internal error", "provider_unavailable", 500);
+      if (assistantRequest) return apiError("Internal error", "internal_error", 500);
+      return invalid("Internal error", 500);
     }
   },
   websocket: {

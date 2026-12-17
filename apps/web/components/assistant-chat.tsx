@@ -279,7 +279,7 @@ export function AssistantChat({ consent, consentLoading, consentError, onConsent
   async function handleProviderChange(thread: ChatThread, providerId: string) {
     setActionError("");
     try {
-      const updated = await updateChatThread(thread.id, { providerId: providerId || null });
+      const updated = await updateChatThread(thread.id, { providerId: providerId || null, model: null });
       setDetail(current => current && current.thread.id === updated.id ? { thread: updated, messages: current.messages } : current);
       setThreads(current => current?.map(item => item.id === updated.id ? updated : item) ?? current);
     } catch (cause) {
@@ -357,8 +357,17 @@ export function AssistantChat({ consent, consentLoading, consentError, onConsent
     setLive({ ...EMPTY_LIVE, status: "Thinking…" });
     const controller = new AbortController();
     abortRef.current = controller;
+    let streamError: string | null = null;
     try {
-      await streamChatMessage(threadId, content, { signal: controller.signal, onEvent: handleLiveEvent });
+      await streamChatMessage(threadId, content, {
+        signal: controller.signal,
+        onEvent: (streamEvent) => {
+          if (streamEvent.type === "error") {
+            streamError = `Assistant stream error: ${streamEvent.code}: ${streamEvent.message}`;
+          }
+          handleLiveEvent(streamEvent);
+        },
+      });
     } catch (cause) {
       if (cause instanceof ApiError && cause.code === "privacy_consent_required") {
         setActionError("Privacy consent is required before chat data leaves this workspace. Grant AI egress consent in Provider settings.");
@@ -367,6 +376,9 @@ export function AssistantChat({ consent, consentLoading, consentError, onConsent
       }
     } finally {
       abortRef.current = null;
+      if (streamError) {
+        setActionError(streamError);
+      }
       setSending(false);
       setLive(null);
       await loadDetail(threadId);

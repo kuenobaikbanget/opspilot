@@ -5,7 +5,10 @@ import type { ChatSseEvent } from "../packages/contracts/src/index";
 import type { ChatStreamDelta, StreamChatTurnInput } from "../packages/ai/src/chat";
 import { encryptProviderKey, readProviderMasterKey } from "../packages/ai/src/credentials";
 import {
+  CHAT_HISTORY_MAX_CHARS,
+  CHAT_HISTORY_WINDOW,
   chatRoutes,
+  trimHistoryWindow,
   type ChatRouteDeps,
   type StreamTurnFn,
 } from "../apps/hub/src/chat";
@@ -812,3 +815,74 @@ integration("spawned Hub: auth/CSRF/Origin negatives, thread CRUD over HTTP, SSE
     }
   });
 }, 120_000);
+
+// ---------------------------------------------------------------------------
+// History window: always begins with a user message (Finding 2)
+// ---------------------------------------------------------------------------
+
+test("trimHistoryWindow drops leading assistant messages when even window or maxChars cuts mid-pair", () => {
+  // Simulate turn 7 (CHAT_HISTORY_WINDOW = 12): newest-first rows are u7, a6, u6, ..., u2, a1.
+  const rowsDesc: Array<{ role: "user" | "assistant"; content: string }> = [
+    { role: "user", content: "u7" },
+    { role: "assistant", content: "a6" },
+    { role: "user", content: "u6" },
+    { role: "assistant", content: "a5" },
+    { role: "user", content: "u5" },
+    { role: "assistant", content: "a4" },
+    { role: "user", content: "u4" },
+    { role: "assistant", content: "a3" },
+    { role: "user", content: "u3" },
+    { role: "assistant", content: "a2" },
+    { role: "user", content: "u2" },
+    { role: "assistant", content: "a1" },
+  ];
+  expect(rowsDesc).toHaveLength(CHAT_HISTORY_WINDOW);
+  const windowed = trimHistoryWindow(rowsDesc, CHAT_HISTORY_MAX_CHARS);
+  expect(windowed[0]).toEqual({ role: "user", content: "u2" });
+  expect(windowed.at(-1)).toEqual({ role: "user", content: "u7" });
+  expect(windowed).toHaveLength(11);
+
+  // maxChars cuts off right after picking an assistant message -> drop orphaned leading assistant.
+  const budgetCut = trimHistoryWindow(
+    [
+      { role: "user", content: "u3" },
+      { role: "assistant", content: "a2" },
+      { role: "user", content: "x".repeat(CHAT_HISTORY_MAX_CHARS) },
+    ],
+    CHAT_HISTORY_MAX_CHARS,
+  );
+  expect(budgetCut).toEqual([{ role: "user", content: "u3" }]);
+});
+
+integration("SSE chat turn 7+ drops leading assistant message from history window", async () => {
+  await withAuthTestDb(async (db, url) => {
+    await migrate(url);
+    await grantAiEgressConsent(db);
+    await seedProvider(db);
+    const threadId = await createThread(db);
+
+    // Seed 6 completed turns (12 messages) with monotonically increasing timestamps.
+    for (let turn = 1; turn <= 6; turn += 1) {
+      await db`INSERT INTO ai_chat_messages(thread_id,role,content,created_at)
+        VALUES(${threadId},'user',${`user-${turn}`},NOW() + (${turn * 2 - 1} || ' seconds')::interval)`;
+      await db`INSERT INTO ai_chat_messages(thread_id,role,content,created_at)
+        VALUES(${threadId},'assistant',${`assistant-${turn}`},NOW() + (${turn * 2} || ' seconds')::interval)`;
+    }
+
+    const { fn: streamTurn, calls } = mockStreamTurn([
+      [textDelta("turn 7 reply"), doneDelta(null, "stop")],
+    ]);
+    const res = await callRoutes(
+      req(`/api/chat/threads/${threadId}/messages`, "POST", { content: "user-7" }),
+      db,
+      { streamTurn, readMasterKey: () => masterKey },
+    );
+    const events = await readSseEvents(res!);
+    expect(events.at(-1)!.type).toBe("done");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.messages[0]!.role).toBe("user");
+    expect(calls[0]!.messages[0]!.content).toBe("user-2");
+    expect(calls[0]!.messages.at(-1)).toEqual({ role: "user", content: "user-7" });
+    expect(calls[0]!.messages).toHaveLength(11);
+  });
+}, 90_000);

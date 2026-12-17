@@ -245,3 +245,45 @@ test("parseSkillMarkdown rejects malformed input (negative cases)", () => {
   const orphanItem = parseSkillMarkdown("---\n  - orphan\n---\n\nBody");
   expect(orphanItem.ok).toBe(false);
 });
+
+// ---------------------------------------------------------------------------
+// AssistantChat & SkillsManager DOM scenarios (Findings 3, 4, 5)
+// ---------------------------------------------------------------------------
+
+async function uiScenario(name: string) {
+  const child = Bun.spawn(
+    [process.execPath, "--no-env-file", new URL("../apps/web/test-fixtures/assistant-ui.tsx", import.meta.url).pathname, name],
+    {
+      env: { PATH: process.env.PATH || "", NODE_ENV: "development" },
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+  const [stdout, stderr, exit] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  if (exit !== 0) throw new Error(`Assistant UI scenario ${name} failed: ${stderr || stdout}`);
+  return JSON.parse(stdout) as Record<string, unknown>;
+}
+
+test("AssistantChat retains SSE error notice after stream completes and live turn clears", async () => {
+  const { alerts, liveElements } = await uiScenario("chat-sse-error");
+  expect(liveElements).toBe(0);
+  expect((alerts as string[]).some((text) => text.includes("provider_http") && text.includes("Upstream returned 502"))).toBe(true);
+});
+
+test("AssistantChat resets pinned model to null when switching thread provider", async () => {
+  const { patchBodies, thread } = await uiScenario("chat-provider-switch");
+  expect(patchBodies).toEqual([
+    { providerId: "22222222-2222-4222-8222-222222222222", model: null },
+  ]);
+  expect((thread as { providerId: string; model: string | null }).model).toBeNull();
+});
+
+test("SkillsManager surfaces invalid .md import error when the editor drawer is closed", async () => {
+  const { alerts, editorOpen } = await uiScenario("skills-import-error");
+  expect(editorOpen).toBe(false);
+  expect((alerts as string[]).some((text) => text.includes("Import failed:"))).toBe(true);
+});

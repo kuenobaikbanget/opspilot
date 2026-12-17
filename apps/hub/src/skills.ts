@@ -10,7 +10,7 @@ import {
   type UpdateAiPersonaRequest,
   type UpdateAiSkillRequest,
 } from "@opspilot/contracts";
-import { aiOrigin, apiError, j, jsonBody, urlUUID } from "./http";
+import { ASSISTANT_MAX_JSON_BYTES, aiOrigin, apiError, j, parseJsonBody, urlUUID } from "./http";
 
 /**
  * Phase 1 AI Assistant foundation: persona settings and the skill registry.
@@ -356,7 +356,9 @@ export async function assistantRoutes(
     if (method !== "PUT") return null;
     const forbidden = aiOrigin(req);
     if (forbidden) return forbidden;
-    const update = parseUpdateAiPersonaRequest(await jsonBody(req));
+    const bodyOrError = await parseJsonBody(req, ASSISTANT_MAX_JSON_BYTES);
+    if (bodyOrError instanceof Response) return bodyOrError;
+    const update = parseUpdateAiPersonaRequest(bodyOrError);
     if (!update) {
       return apiError(
         "Persona update must set displayName (1-80), personaPrompt (1-4000), fleetContextMd (0-16000) and/or maxToolSteps (int 1-6)",
@@ -383,7 +385,9 @@ export async function assistantRoutes(
     if (method !== "POST") return null;
     const forbidden = aiOrigin(req);
     if (forbidden) return forbidden;
-    const data = parseCreateAiSkillRequest(await jsonBody(req));
+    const bodyOrError = await parseJsonBody(req, ASSISTANT_MAX_JSON_BYTES);
+    if (bodyOrError instanceof Response) return bodyOrError;
+    const data = parseCreateAiSkillRequest(bodyOrError);
     if (!data) {
       return apiError(
         "Skill requires slug ^[a-z0-9][a-z0-9-]{1,63}$, title 1-120, description 1-300, contentMd 1-16000, triggers <=20 of <=60 chars, allowedTools <=20 read-only tools",
@@ -430,7 +434,9 @@ export async function assistantRoutes(
     return j({ ok: true });
   }
 
-  const data = parseUpdateAiSkillRequest(await jsonBody(req));
+  const bodyOrError = await parseJsonBody(req, ASSISTANT_MAX_JSON_BYTES);
+  if (bodyOrError instanceof Response) return bodyOrError;
+  const data = parseUpdateAiSkillRequest(bodyOrError);
   if (!data) {
     return apiError(
       "Skill patch fields: slug, title 1-120, description 1-300, triggers <=20 of <=60 chars, contentMd 1-16000, allowedTools <=20 read-only tools, enabled boolean",

@@ -276,10 +276,13 @@ export function SkillsManager() {
     if (!file) return;
     setEditorError("");
     setActionError("");
+    setNotice("");
     const text = await file.text();
     const parsed = parseSkillMarkdown(text);
     if (!parsed.ok) {
-      setEditorError(`Import failed: ${parsed.error}`);
+      const message = `Import failed: ${parsed.error}`;
+      if (editor) setEditorError(message);
+      else setActionError(message);
       return;
     }
     setEditor(draftToEditor(parsed.draft));

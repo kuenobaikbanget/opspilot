@@ -29,7 +29,7 @@ import {
 import { decryptProviderKey, ProviderCredentialError, readProviderMasterKey } from "@opspilot/ai/credentials";
 import { ProviderError } from "@opspilot/ai/provider-http";
 import { executeChatTool, getToolDefinitionsForThread, type ChatToolContext } from "./chat-tools";
-import { aiOrigin, apiError, HttpError, j, jsonBody, urlUUID } from "./http";
+import { aiOrigin, apiError, j, parseJsonBody, urlUUID } from "./http";
 import { PrivacyConsentError, requirePrivacyConsent } from "./privacy";
 import { getPersona, listSkills } from "./skills";
 
@@ -412,10 +412,37 @@ function sseResponse(req: Request, run: (emit: (event: ChatSseEvent) => void, si
 // ---------------------------------------------------------------------------
 
 /**
+ * Pure sliding-window selector over rows ordered newest-first (`created_at DESC, id DESC`):
+ * picks rows until the next row would exceed `maxChars` (always keeping at least the newest
+ * row), reverses into chronological order, and drops any leading `assistant` messages so
+ * Anthropic/Gemini conversations always begin on a `user` turn.
+ */
+export function trimHistoryWindow(
+  rowsDesc: ReadonlyArray<{ role: "user" | "assistant"; content: string }>,
+  maxChars: number,
+): ChatTurnMessage[] {
+  const picked: ChatTurnMessage[] = [];
+  let total = 0;
+  for (const row of rowsDesc) {
+    // newest first; drop older messages once the char budget is exhausted
+    if (total + row.content.length > maxChars && picked.length > 0) break;
+    picked.push({ role: row.role, content: row.content });
+    total += row.content.length;
+  }
+  const chronological = picked.reverse();
+  while (chronological[0]?.role === "assistant") {
+    chronological.shift();
+  }
+  return chronological;
+}
+
+/**
  * Sliding history window: the newest `maxMessages` messages of the thread,
  * trimmed from the oldest side until the total content stays within
- * `maxChars`. The just-persisted user message is the newest row, so the
- * returned window (chronological order) always ends with it.
+ * `maxChars`. Leading `assistant` messages are dropped after reversing so
+ * Anthropic/Gemini conversations always begin on a `user` turn. The
+ * just-persisted user message is the newest row, so the returned window
+ * (chronological order) always ends with it.
  */
 async function loadHistoryWindow(
   db: SQL,
@@ -426,15 +453,7 @@ async function loadHistoryWindow(
   const rows = await db<{ role: "user" | "assistant"; content: string }[]>`
     SELECT role,content FROM ai_chat_messages WHERE thread_id=${threadId}
     ORDER BY created_at DESC, id DESC LIMIT ${maxMessages}`;
-  const picked: ChatTurnMessage[] = [];
-  let total = 0;
-  for (const row of rows) {
-    // newest first; drop older messages once the char budget is exhausted
-    if (total + row.content.length > maxChars && picked.length > 0) break;
-    picked.push({ role: row.role, content: row.content });
-    total += row.content.length;
-  }
-  return picked.reverse();
+  return trimHistoryWindow(rows, maxChars);
 }
 
 function scopeSummaryOf(thread: ChatThread): string | undefined {
@@ -648,15 +667,6 @@ export async function runChatTurn(
 // ---------------------------------------------------------------------------
 // HTTP routes (called behind the shared admin auth, Origin, CSRF and rate limits)
 // ---------------------------------------------------------------------------
-
-async function parseJsonBody(req: Request): Promise<Record<string, unknown> | Response> {
-  try {
-    return await jsonBody(req);
-  } catch (error) {
-    if (error instanceof HttpError) return apiError(error.message, "invalid_request", error.status);
-    throw error;
-  }
-}
 
 function parseLimitParam(req: Request, max: number, fallback: number): number | Response {
   const raw = new URL(req.url).searchParams.get("limit");
