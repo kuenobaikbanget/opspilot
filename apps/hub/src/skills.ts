@@ -215,6 +215,14 @@ function isSlugUniqueViolation(error: unknown): boolean {
   return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "23505";
 }
 
+/**
+ * Serializes a string array into a quoted PostgreSQL `text[]` literal so Bun's SQL
+ * driver never binds an empty JS array as `""` (which Postgres rejects with 22P02).
+ */
+function pgTextArrayLiteral(values: readonly string[]): string {
+  return `{${values.map((v) => `"${v.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`).join(",")}}`;
+}
+
 /** Creates a custom skill (`source='custom'`); duplicate slug yields `{ ok:false, conflict:true }`. */
 export async function createSkill(
   executor: SQL,
@@ -227,7 +235,7 @@ export async function createSkill(
       if (existing) return { ok: false, conflict: true } as const;
       const [row] = await tx<SkillRow[]>`
         INSERT INTO ai_skills(slug,title,description,triggers,content_md,allowed_tools,source,enabled,updated_by)
-        VALUES(${req.slug},${req.title},${req.description},${req.triggers},${req.contentMd},${req.allowedTools},'custom',${req.enabled},${actor})
+        VALUES(${req.slug},${req.title},${req.description},${pgTextArrayLiteral(req.triggers)}::text[],${req.contentMd},${pgTextArrayLiteral(req.allowedTools)}::text[],'custom',${req.enabled},${actor})
         RETURNING id,slug,title,description,triggers,content_md,allowed_tools,source,enabled,revision,updated_by,created_at,updated_at`;
       await auditEvent(tx, "assistant.skill_created", row.id, {
         slug: row.slug,
@@ -294,8 +302,8 @@ export async function updateSkill(
       ];
       const [row] = await tx<SkillRow[]>`
         UPDATE ai_skills SET
-          slug=${slug},title=${title},description=${description},triggers=${triggers},
-          content_md=${contentMd},allowed_tools=${allowedTools},enabled=${enabled},
+          slug=${slug},title=${title},description=${description},triggers=${pgTextArrayLiteral(triggers)}::text[],
+          content_md=${contentMd},allowed_tools=${pgTextArrayLiteral(allowedTools)}::text[],enabled=${enabled},
           revision=revision+1,updated_by=${actor},updated_at=NOW()
         WHERE id=${id} RETURNING *`;
       await auditEvent(tx, "assistant.skill_updated", row.id, {

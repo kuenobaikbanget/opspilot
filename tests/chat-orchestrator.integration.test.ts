@@ -861,12 +861,13 @@ integration("SSE chat turn 7+ drops leading assistant message from history windo
     await seedProvider(db);
     const threadId = await createThread(db);
 
-    // Seed 6 completed turns (12 messages) with monotonically increasing timestamps.
+    // Seed 6 completed turns (12 messages) strictly in the past with monotonically increasing timestamps
+    // so the live turn-7 user message inserted at NOW() is unambiguously the newest row.
     for (let turn = 1; turn <= 6; turn += 1) {
       await db`INSERT INTO ai_chat_messages(thread_id,role,content,created_at)
-        VALUES(${threadId},'user',${`user-${turn}`},NOW() + (${turn * 2 - 1} || ' seconds')::interval)`;
+        VALUES(${threadId},'user',${`user-${turn}`},NOW() - interval '60 seconds' + (${turn * 2 - 1} || ' seconds')::interval)`;
       await db`INSERT INTO ai_chat_messages(thread_id,role,content,created_at)
-        VALUES(${threadId},'assistant',${`assistant-${turn}`},NOW() + (${turn * 2} || ' seconds')::interval)`;
+        VALUES(${threadId},'assistant',${`assistant-${turn}`},NOW() - interval '60 seconds' + (${turn * 2} || ' seconds')::interval)`;
     }
 
     const { fn: streamTurn, calls } = mockStreamTurn([
