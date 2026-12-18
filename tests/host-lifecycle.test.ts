@@ -424,10 +424,10 @@ test("the slim header account menu holds only Sessions and Sign out while ops ro
   // Slim header: no standalone provider settings gear or desktop search bar.
   expect(headerSettings).toBe(false);
   expect(headerJump).toBe(false);
-  // Left island: the four core routes, none active on /sessions.
+  // Left island: the five core routes, none active on /sessions.
   expect(cluster).toBe(true);
   expect(navLabel).toBe("Main navigation");
-  expect(navLinks.map((link: { href: string }) => link.href)).toEqual(["/", "/hosts", "/services", "/incidents"]);
+  expect(navLinks.map((link: { href: string }) => link.href)).toEqual(["/", "/hosts", "/services", "/incidents", "/assistant"]);
   expect(navLinks.filter((link: { current: string | null }) => link.current === "page")).toEqual([]);
   // Right island: command palette trigger plus quick-add and operations popovers.
   expect(utilsIsland).toBe(true);
@@ -435,6 +435,6 @@ test("the slim header account menu holds only Sessions and Sign out while ops ro
   expect(typeof paletteTrigger.controls).toBe("string");
   expect(popovers.map((pop: { trigger: string | null }) => pop.trigger)).toEqual(["Quick add", "Operations and settings"]);
   expect(popovers[0].links.map((link: { href: string }) => link.href)).toEqual(["/connect", "/new-monitor"]);
-  expect(popovers[1].links.map((link: { href: string }) => link.href)).toEqual(["/drift", "/memory", "/notifications", "/providers"]);
+  expect(popovers[1].links.map((link: { href: string }) => link.href)).toEqual(["/drift", "/memory", "/notifications", "/providers", "/skills"]);
   expect(popovers[1].triggerCurrent).toBeNull();
 });

@@ -6,7 +6,7 @@ import { isAllowedProbeAddress } from "./egress";
 
 export type ProviderErrorCode =
   | "invalid_endpoint" | "endpoint_not_public" | "dns_failed"
-  | "provider_timeout" | "provider_response_too_large" | "provider_invalid_response"
+  | "provider_timeout" | "provider_aborted" | "provider_response_too_large" | "provider_invalid_response"
   | "provider_network" | "provider_redirect" | "provider_http" | "provider_configuration";
 
 const messages: Record<ProviderErrorCode, string> = {
@@ -14,6 +14,7 @@ const messages: Record<ProviderErrorCode, string> = {
   endpoint_not_public: "Provider endpoint must use public HTTPS.",
   dns_failed: "Provider DNS resolution failed.",
   provider_timeout: "Provider request timed out.",
+  provider_aborted: "Provider request was aborted.",
   provider_response_too_large: "Provider response exceeded the size limit.",
   provider_invalid_response: "Provider returned an invalid response.",
   provider_network: "Provider connection failed.",

@@ -383,17 +383,18 @@ test("AsciiPressureTrack waits in pending state until ancestor AsciiCardReveal s
   expect(afterSurfaceVisible.inspectorTrackAnim).toBe("play");
 });
 
-test("split island dock renders the four core routes in the left island with the active page marked", async () => {
+test("split island dock renders the five core routes in the left island with the active page marked", async () => {
   const { before, afterNavigate, after } = await scenario("nav-islands");
   expect(before.cluster).toBe(true);
   expect(before.navLabel).toBe("Main navigation");
   expect(before.navIsland).toBe(true);
-  expect(before.coreLinks.map((link: { href: string }) => link.href)).toEqual(["/", "/hosts", "/services", "/incidents"]);
+  expect(before.coreLinks.map((link: { href: string }) => link.href)).toEqual(["/", "/hosts", "/services", "/incidents", "/assistant"]);
   const labels = before.coreLinks.map((link: { text: string }) => link.text);
   expect(labels[0]).toContain("Overview");
   expect(labels[1]).toContain("Hosts");
   expect(labels[2]).toContain("Services");
   expect(labels[3]).toContain("Incidents");
+  expect(labels[4]).toContain("Assistant");
   expect(before.activeHref).toBe("/");
   expect(before.coreLinks.filter((link: { current: string | null }) => link.current === "page").map((link: { href: string }) => link.href)).toEqual(["/"]);
   // Open incidents surface as a risk badge with a count on the Incidents tab.
@@ -421,7 +422,7 @@ test("slim header keeps brand, scope pill and only the account menu; the right i
   expect(addPop.trigger).toBe("Quick add");
   expect(addPop.links.map((link: { href: string }) => link.href)).toEqual(["/connect", "/new-monitor"]);
   expect(opsPop.trigger).toBe("Operations and settings");
-  expect(opsPop.links.map((link: { href: string }) => link.href)).toEqual(["/drift", "/memory", "/notifications", "/providers"]);
+  expect(opsPop.links.map((link: { href: string }) => link.href)).toEqual(["/drift", "/memory", "/notifications", "/providers", "/skills"]);
 });
 
 test("dock popovers close on Escape, outside click and route navigation", async () => {
@@ -455,7 +456,7 @@ test("the operations island highlights the settings trigger on secondary routes"
   expect(nav.activeHref).toBeNull();
   expect(nav.coreLinks.filter((link: { current: string | null }) => link.current === "page")).toEqual([]);
   expect(nav.popovers[1].triggerCurrent).toBe("page");
-  expect(nav.popovers[1].links.map((link: { href: string }) => link.href)).toEqual(["/drift", "/memory", "/notifications", "/providers"]);
+  expect(nav.popovers[1].links.map((link: { href: string }) => link.href)).toEqual(["/drift", "/memory", "/notifications", "/providers", "/skills"]);
   expect(nav.popovers[1].links[0].current).toBe("page");
 });
 

@@ -54,6 +54,26 @@ export { cosineSimilarity, reciprocalRankFusion, type FtsRankedItem, type Vector
 export { sortScoredEvidence, scoreEvidenceRelevance };
 export type { EvidenceLike, IncidentLike, SortOptions };
 export type { DiagnosisWithUsage, ProviderUsage } from "./usage";
+
+export {
+  buildAssistantSystemPrompt,
+  formatUntrustedToolResult,
+  streamChatTurn,
+  DEFAULT_CHAT_MAX_TOKENS,
+  DEFAULT_CHAT_TIMEOUT_MS,
+  DEFAULT_TOOL_RESULT_MAX_CHARS,
+  MAX_CHAT_STREAM_BYTES,
+  UNTRUSTED_INPUT_BEGIN,
+  UNTRUSTED_INPUT_END,
+  type AssistantSystemPromptInput,
+  type ChatStreamDelta,
+  type ChatToolCall,
+  type ChatToolDef,
+  type ChatTurnMessage,
+  type StreamChatTurnInput,
+  type StreamChatTurnOptions,
+  type UntrustedToolResult,
+} from "./chat";
 export {
   estimateCostUsd,
   usageFromAnthropic,

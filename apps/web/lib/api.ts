@@ -1,7 +1,14 @@
 import type {
+  AiPersonaSettings,
+  AiSkill,
+  AiSkillSummary,
   AlertCondition,
   ChangeEvent,
+  ChatMessage,
+  ChatThread,
+  CreateAiSkillRequest,
   CreateChangeEventRequest,
+  CreateChatThreadRequest,
   CreateNotificationChannelRequest,
   DriftDetailResponse,
   DriftTimelineResponse,
@@ -16,6 +23,9 @@ import type {
   NotificationDelivery,
   PrivacyConsentSettings,
   ProviderProtocol,
+  UpdateAiPersonaRequest,
+  UpdateAiSkillRequest,
+  UpdateChatThreadRequest,
   UpdateHostThresholdsRequest,
   UpdateNotificationChannelRequest,
   UpdatePrivacyConsentRequest,
@@ -326,4 +336,81 @@ export async function api(path: string, method = "GET", payload?: unknown, signa
     throw new ApiError(typeof data?.error === "string" ? data.error : `HTTP ${response.status}`, code, response.status);
   }
   return data;
+}
+
+// ---------------------------------------------------------------------------
+// AI Assistant: persona, skills registry, chat threads (Phase 3 client API)
+// ---------------------------------------------------------------------------
+
+/** Fetches the assistant persona ("Soul") settings (`GET /api/assistant/persona`). */
+export async function getAssistantPersona(signal?: AbortSignal): Promise<AiPersonaSettings> {
+  const data = await api("/assistant/persona", "GET", undefined, signal) as { persona: AiPersonaSettings };
+  return data.persona;
+}
+
+/** Updates the assistant persona (`PUT /api/assistant/persona`). Server secrets never cross this boundary. */
+export async function updateAssistantPersona(patch: UpdateAiPersonaRequest, signal?: AbortSignal): Promise<AiPersonaSettings> {
+  const data = await api("/assistant/persona", "PUT", patch, signal) as { persona: AiPersonaSettings };
+  return data.persona;
+}
+
+/** Lists skills without Markdown bodies, optionally FTS-searched (`q`) and filtered by `enabled` (`GET /api/skills`). */
+export async function listAssistantSkills(params: { q?: string; enabled?: boolean } = {}, signal?: AbortSignal): Promise<AiSkillSummary[]> {
+  const query = new URLSearchParams();
+  if (params.q) query.set("q", params.q);
+  if (params.enabled !== undefined) query.set("enabled", String(params.enabled));
+  const suffix = query.size ? `?${query.toString()}` : "";
+  const data = await api(`/skills${suffix}`, "GET", undefined, signal) as { skills: AiSkillSummary[] };
+  return data.skills;
+}
+
+/** Fetches one skill (full Markdown body) by id or slug (`GET /api/skills/:idOrSlug`). */
+export async function getAssistantSkill(idOrSlug: string, signal?: AbortSignal): Promise<AiSkill> {
+  const data = await api(`/skills/${encodeURIComponent(idOrSlug)}`, "GET", undefined, signal) as { skill: AiSkill };
+  return data.skill;
+}
+
+/** Creates a custom skill (`POST /api/skills`). `allowedTools` must be within CHAT_READ_ONLY_TOOLS. */
+export async function createAssistantSkill(req: CreateAiSkillRequest, signal?: AbortSignal): Promise<AiSkill> {
+  const data = await api("/skills", "POST", req, signal) as { skill: AiSkill };
+  return data.skill;
+}
+
+/** Patches a skill by id or slug (`PATCH /api/skills/:idOrSlug`). */
+export async function updateAssistantSkill(idOrSlug: string, req: UpdateAiSkillRequest, signal?: AbortSignal): Promise<AiSkill> {
+  const data = await api(`/skills/${encodeURIComponent(idOrSlug)}`, "PATCH", req, signal) as { skill: AiSkill };
+  return data.skill;
+}
+
+/** Deletes a custom skill (`DELETE /api/skills/:idOrSlug`). Builtin skills are protected server-side. */
+export async function deleteAssistantSkill(idOrSlug: string, signal?: AbortSignal): Promise<{ ok: boolean }> {
+  return api(`/skills/${encodeURIComponent(idOrSlug)}`, "DELETE", undefined, signal) as Promise<{ ok: boolean }>;
+}
+
+/** Lists chat threads, newest first (`GET /api/chat/threads`). */
+export async function listChatThreads(signal?: AbortSignal): Promise<ChatThread[]> {
+  const data = await api("/chat/threads", "GET", undefined, signal) as { threads: ChatThread[] };
+  return data.threads;
+}
+
+/** Creates a chat thread (`POST /api/chat/threads`). `allowLiveAgentChecks` stays opt-in. */
+export async function createChatThread(req: CreateChatThreadRequest, signal?: AbortSignal): Promise<ChatThread> {
+  const data = await api("/chat/threads", "POST", req, signal) as { thread: ChatThread };
+  return data.thread;
+}
+
+/** Fetches one thread with its messages (`GET /api/chat/threads/:id`). */
+export async function getChatThread(id: string, signal?: AbortSignal): Promise<{ thread: ChatThread; messages: ChatMessage[] }> {
+  return api(`/chat/threads/${encodeURIComponent(id)}`, "GET", undefined, signal) as Promise<{ thread: ChatThread; messages: ChatMessage[] }>;
+}
+
+/** Patches a thread (`PATCH /api/chat/threads/:id`) — title, provider/model pin, or the per-thread live-checks toggle. */
+export async function updateChatThread(id: string, req: UpdateChatThreadRequest, signal?: AbortSignal): Promise<ChatThread> {
+  const data = await api(`/chat/threads/${encodeURIComponent(id)}`, "PATCH", req, signal) as { thread: ChatThread };
+  return data.thread;
+}
+
+/** Deletes a thread and its messages (`DELETE /api/chat/threads/:id`). */
+export async function deleteChatThread(id: string, signal?: AbortSignal): Promise<{ ok: boolean }> {
+  return api(`/chat/threads/${encodeURIComponent(id)}`, "DELETE", undefined, signal) as Promise<{ ok: boolean }>;
 }

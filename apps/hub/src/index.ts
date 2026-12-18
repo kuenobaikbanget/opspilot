@@ -5,6 +5,7 @@ import {
   agentTransportTtlMs,
   authenticateAgentSession,
   enrollAgent,
+  requestDiagnosticContent,
   socketClosed,
   socketHeartbeat,
   socketMessage,
@@ -13,6 +14,7 @@ import {
 } from "./agents";
 import { authenticateRequest, authRoutes, checkCsrfToken, isAuthDisabled } from "./auth";
 import { changeRoutes } from "./changes";
+import { chatRoutes } from "./chat";
 import { db } from "./db";
 import { driftRoutes } from "./drift";
 import { hostLifecycleRoutes } from "./host-lifecycle";
@@ -24,6 +26,7 @@ import { memoryRoutes } from "./memory";
 import { notificationRoutes } from "./notifications";
 import { privacyRoutes } from "./privacy";
 import { providerRoutes } from "./providers";
+import { assistantRoutes } from "./skills";
 import { adminWriteBucket, enrollBucket, loginBucket, notificationTestBucket, rateLimitKey, sharedRateLimitStore, type RateLimitBucket } from "./ratelimit";
 import { serviceRoutes } from "./services";
 import { systemdRoutes } from "./systemd";
@@ -153,6 +156,15 @@ async function router(req: Request, remote?: RemoteInfo): Promise<Response> {
   if (changeResponse) return changeResponse;
   const privacyResponse = await privacyRoutes(req, path, method, db);
   if (privacyResponse) return privacyResponse;
+  const assistantResponse = await assistantRoutes(req, path, method, db);
+  if (assistantResponse) return assistantResponse;
+  // Phase 2C chat threads + SSE orchestrator. Live agent diagnostics are wired to the
+  // agent WebSocket dispatcher (requestDiagnosticContent); streamTurn defaults to the
+  // DNS-pinned provider adapter in @opspilot/ai.
+  const chatResponse = await chatRoutes(req, path, method, db, {
+    runAgentDiagnostic: (hostId, tool, service) => requestDiagnosticContent(hostId, null, tool, service),
+  });
+  if (chatResponse) return chatResponse;
   const hostLifecycleResponse = await hostLifecycleRoutes(req, path, method);
   if (hostLifecycleResponse) return hostLifecycleResponse;
   const hostResponse = await hostRoutes(req, path, method);
@@ -245,15 +257,22 @@ const server = Bun.serve<SocketData>({
       return await router(req, remoteOf(server, req));
     } catch (error: unknown) {
       const aiRequest = url.pathname.startsWith("/api/ai/providers") || /^\/api\/incidents\/[^/]+\/investigate$/.test(url.pathname);
+      const assistantRequest =
+        url.pathname.startsWith("/api/assistant") ||
+        url.pathname.startsWith("/api/skills") ||
+        url.pathname.startsWith("/api/chat") ||
+        url.pathname.startsWith("/api/privacy");
       if (error instanceof HttpError) return apiError(error.message, "invalid_request", error.status);
       if (error instanceof SyntaxError) {
-        return aiRequest ? apiError("Invalid JSON body", "invalid_request") : invalid("Invalid JSON body", 400);
+        return aiRequest || assistantRequest ? apiError("Invalid JSON body", "invalid_request") : invalid("Invalid JSON body", 400);
       }
       if (error instanceof Error && error.message === "Body too large") {
-        return aiRequest ? apiError("Body too large", "invalid_request", 413) : invalid("Body too large", 413);
+        return aiRequest || assistantRequest ? apiError("Body too large", "invalid_request", 413) : invalid("Body too large", 413);
       }
       console.error("Request failed");
-      return aiRequest ? apiError("Internal error", "provider_unavailable", 500) : invalid("Internal error", 500);
+      if (aiRequest) return apiError("Internal error", "provider_unavailable", 500);
+      if (assistantRequest) return apiError("Internal error", "internal_error", 500);
+      return invalid("Internal error", 500);
     }
   },
   websocket: {

@@ -103,14 +103,14 @@ test("hostSignalsCurrent enforces !failed and client-side staleness against HOST
   expect(hostSignalsCurrent(snapshot, Date.parse(freshAt) + HOST_SIGNALS_STALE_AFTER_SECONDS * 1000, false)).toBe(false);
 });
 
-test("022_evidence_retention_guard.sql is the last listed migration and 019/020/021/022 do not touch metric samples", async () => {
+test("023_ai_assistant_skills_chat.sql is the last listed migration and 019/020/021/022/023 do not touch metric samples", async () => {
   const names = (await readdir(join(root, "infra/db"))).filter((name) => /^\d+_.+\.sql$/.test(name)).sort();
-  expect(names.at(-1)).toBe("022_evidence_retention_guard.sql");
+  expect(names.at(-1)).toBe("023_ai_assistant_skills_chat.sql");
   expect(names).not.toContain("018_host_signals.sql");
   const source = await Bun.file(join(root, "tests/ai-provider-migrations.integration.test.ts")).text();
   const list = source.match(/const migrationNames = \[([\s\S]*?)\];/)?.[1] ?? "";
   const listed = [...list.matchAll(/"(\d+_[^"]+\.sql)"/g)].map((match) => match[1]);
-  expect(listed.at(-1)).toBe("022_evidence_retention_guard.sql");
+  expect(listed.at(-1)).toBe("023_ai_assistant_skills_chat.sql");
   expect(listed).toEqual(names);
   const sql019 = await Bun.file(join(root, "infra/db/019_host_signals.sql")).text();
   expect(sql019).toContain("host_signal_reports");
@@ -130,6 +130,13 @@ test("022_evidence_retention_guard.sql is the last listed migration and 019/020/
   expect(sql022).toContain("idx_incidents_unresolved");
   expect(sql022.toLowerCase()).not.toContain("metric_samples");
   expect(sql022.toLowerCase()).not.toContain("host_signal_reports");
+  const sql023 = await Bun.file(join(root, "infra/db/023_ai_assistant_skills_chat.sql")).text();
+  expect(sql023).toContain("ai_persona_settings");
+  expect(sql023).toContain("ai_skills");
+  expect(sql023).toContain("ai_chat_threads");
+  expect(sql023).toContain("ai_chat_messages");
+  expect(sql023.toLowerCase()).not.toContain("metric_samples");
+  expect(sql023.toLowerCase()).not.toContain("host_signal_reports");
 });
 
 test("unauthenticated GET /api/hosts/:id/signals is 401", async () => {
