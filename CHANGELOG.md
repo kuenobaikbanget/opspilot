@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.7.0](https://github.com/kuenobaikbanget/opspilot/compare/v0.6.0...v0.7.0) (2026-12-18)
+
+
+### Features
+
+* **ai:** add Phase 1 assistant DB schema, contracts, and skills/persona API ([5a8ec11](https://github.com/kuenobaikbanget/opspilot/commit/5a8ec119eaaa8916db867576d35d011907923110))
+* **ai:** add Phase 2A streaming chat and tool-calling provider adapters ([a13f882](https://github.com/kuenobaikbanget/opspilot/commit/a13f882d340dc9bc4654975e557b82852293774f))
+* **ai:** add Phase 2B read-only chat tool registry and executor ([fe1045b](https://github.com/kuenobaikbanget/opspilot/commit/fe1045ba5586f65cb25f2235a4c8c737484da572))
+* **ai:** add Phase 2C Hub chat threads API and SSE streaming orchestrator ([c262cdb](https://github.com/kuenobaikbanget/opspilot/commit/c262cdbd18f9c6b2ce5f72eed84d9da10d8b3a85))
+* **ai:** add streaming AI assistant chat, persona settings, and skills registry ([2fa35ca](https://github.com/kuenobaikbanget/opspilot/commit/2fa35ca1f9ef9998eee6d97e49d331d7863483ae))
+* **web:** add Phase 3 /assistant streaming chat and /skills manager UI ([7ce8f70](https://github.com/kuenobaikbanget/opspilot/commit/7ce8f70e2ff8966d1b0483271d1c997072619645))
+
+
+### Bug Fixes
+
+* **assistant:** address PR [#64](https://github.com/kuenobaikbanget/opspilot/issues/64) review findings ([67a405d](https://github.com/kuenobaikbanget/opspilot/commit/67a405d76d9df24f4044bacf9317d3a4db3f24de))
+* **hub:** harden assistant skill slug conflicts and path decoding ([9a0798f](https://github.com/kuenobaikbanget/opspilot/commit/9a0798fa537b8b7046e488992afe362e67f1d165))
+* **hub:** serialize Postgres text[] literals for skills and fix turn-7 test timestamps ([3805b47](https://github.com/kuenobaikbanget/opspilot/commit/3805b47c8d86f165db45e30b028cca93fafdaf86))
+
 ## [0.6.0](https://github.com/kuenobaikbanget/opspilot/compare/v0.5.0...v0.6.0) (2026-12-13)
 
 
