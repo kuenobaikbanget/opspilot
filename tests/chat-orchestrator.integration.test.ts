@@ -2,12 +2,18 @@ import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import type { SQL } from "bun";
 import type { ChatSseEvent } from "../packages/contracts/src/index";
-import type { ChatStreamDelta, StreamChatTurnInput } from "../packages/ai/src/chat";
+import { streamChatTurn, type ChatStreamDelta, type StreamChatTurnInput } from "../packages/ai/src/chat";
+import { ProviderError } from "../packages/ai/src/provider-http";
+import type { ProviderConnection } from "../packages/ai/src/index";
 import { encryptProviderKey, readProviderMasterKey } from "../packages/ai/src/credentials";
 import {
   CHAT_HISTORY_MAX_CHARS,
   CHAT_HISTORY_WINDOW,
+  CHAT_TOOL_MAX_CONCURRENCY,
+  CHAT_TURN_MAX_TOOL_OUTPUT_CHARS,
   chatRoutes,
+  getChatThread,
+  runChatTurn,
   trimHistoryWindow,
   type ChatRouteDeps,
   type StreamTurnFn,
@@ -885,5 +891,539 @@ integration("SSE chat turn 7+ drops leading assistant message from history windo
     expect(calls[0]!.messages[0]!.content).toBe("user-2");
     expect(calls[0]!.messages.at(-1)).toEqual({ role: "user", content: "user-7" });
     expect(calls[0]!.messages).toHaveLength(11);
+  });
+}, 90_000);
+
+// ---------------------------------------------------------------------------
+// Hardening: consecutive-user normalization in trimHistoryWindow
+// ---------------------------------------------------------------------------
+
+test("trimHistoryWindow merges consecutive user messages with a blank line", () => {
+  // A prior turn failed after persisting its user message, so two user rows are adjacent.
+  const windowed = trimHistoryWindow(
+    [
+      { role: "user", content: "u3" },
+      { role: "user", content: "u2" },
+      { role: "assistant", content: "a1" },
+      { role: "user", content: "u1" },
+    ],
+    CHAT_HISTORY_MAX_CHARS,
+  );
+  expect(windowed).toEqual([
+    { role: "user", content: "u1" },
+    { role: "assistant", content: "a1" },
+    { role: "user", content: "u2\n\nu3" },
+  ]);
+  // Three adjacent user rows merge into one.
+  const triple = trimHistoryWindow(
+    [
+      { role: "user", content: "c" },
+      { role: "user", content: "b" },
+      { role: "user", content: "a" },
+    ],
+    CHAT_HISTORY_MAX_CHARS,
+  );
+  expect(triple).toEqual([{ role: "user", content: "a\n\nb\n\nc" }]);
+});
+
+integration("consecutive user messages in thread history are merged before the LLM call", async () => {
+  await withAuthTestDb(async (db, url) => {
+    await migrate(url);
+    await grantAiEgressConsent(db);
+    await seedProvider(db);
+    const threadId = await createThread(db);
+    // Simulate a prior turn that persisted its user message but never completed.
+    await db`INSERT INTO ai_chat_messages(thread_id,role,content) VALUES(${threadId},'user','earlier question that failed')`;
+
+    const { fn: streamTurn, calls } = mockStreamTurn([
+      [textDelta("ok"), doneDelta(null, "stop")],
+    ]);
+    const res = await callRoutes(
+      req(`/api/chat/threads/${threadId}/messages`, "POST", { content: "new question" }),
+      db,
+      { streamTurn, readMasterKey: () => masterKey },
+    );
+    const events = await readSseEvents(res!);
+    expect(events.at(-1)!.type).toBe("done");
+    expect(calls).toHaveLength(1);
+    const msgs = calls[0]!.messages;
+    expect(msgs).toHaveLength(1);
+    expect(msgs[0]).toEqual({ role: "user", content: "earlier question that failed\n\nnew question" });
+    for (let i = 1; i < msgs.length; i += 1) {
+      expect(msgs[i]!.role === "user" && msgs[i - 1]!.role === "user").toBe(false);
+    }
+  });
+}, 90_000);
+
+// ---------------------------------------------------------------------------
+// Hardening: user message redaction before persistence and LLM egress
+// ---------------------------------------------------------------------------
+
+integration("user message secrets/PII are redacted before DB persistence and LLM egress", async () => {
+  await withAuthTestDb(async (db, url) => {
+    await migrate(url);
+    await grantAiEgressConsent(db, true); // redactPii on
+    await seedProvider(db);
+    const threadId = await createThread(db);
+    const secret = "sk-ant-api03-Zx9Qw8Er7Ty6Ui5Op4";
+    const email = "admin@example.com";
+    const content = `debug with key ${secret} reachable at ${email} please`;
+
+    const { fn: streamTurn, calls } = mockStreamTurn([
+      [textDelta("ok"), doneDelta(null, "stop")],
+    ]);
+    const res = await callRoutes(
+      req(`/api/chat/threads/${threadId}/messages`, "POST", { content }),
+      db,
+      { streamTurn, readMasterKey: () => masterKey },
+    );
+    const events = await readSseEvents(res!);
+    expect(events.at(-1)!.type).toBe("done");
+
+    // The persisted user row carries the redacted text, never the raw secret/email.
+    const [userRow] = await db<{ content: string }[]>`
+      SELECT content FROM ai_chat_messages WHERE thread_id=${threadId} AND role='user'`;
+    expect(userRow!.content).not.toContain(secret);
+    expect(userRow!.content).not.toContain(email);
+    expect(userRow!.content).toContain("[REDACTED]");
+    expect(userRow!.content).toContain("debug with key");
+    // The LLM input saw exactly the redacted text.
+    expect(calls[0]!.messages.at(-1)).toEqual({ role: "user", content: userRow!.content });
+    // No audit event anywhere carries the secret.
+    const audits = await db<{ data: object }[]>`SELECT data FROM audit_events`;
+    for (const row of audits) {
+      expect(JSON.stringify(row.data)).not.toContain(secret);
+    }
+  });
+}, 90_000);
+
+// ---------------------------------------------------------------------------
+// Hardening: abort safety inside the tool loop and before persistence
+// ---------------------------------------------------------------------------
+
+integration("abort before the tool loop: remaining tools never run, nothing persisted, assistant.chat.aborted audited", async () => {
+  await withAuthTestDb(async (db, url) => {
+    await migrate(url);
+    await grantAiEgressConsent(db);
+    const providerId = await seedProvider(db);
+    const hostId = await seedAgent(db);
+    const threadId = await createThread(db, { providerId, allowLiveAgentChecks: true });
+    const thread = (await getChatThread(db, threadId))!;
+    const conn: ProviderConnection = {
+      id: providerId,
+      protocol: "openai-compatible",
+      baseUrl: "https://provider.example/v1",
+      apiKey: "sk-test-fixture-key-0123456789",
+      model: "test-model",
+    };
+    const ac = new AbortController();
+    let dispatched = 0;
+    const runAgentDiagnostic = async () => {
+      dispatched += 1;
+      return { ok: true, content: "live output" };
+    };
+    let llmCalls = 0;
+    const streamTurn: StreamTurnFn = () => {
+      llmCalls += 1;
+      return (async function* () {
+        yield toolCallDelta("c1", "disk_usage", { hostId });
+        yield toolCallDelta("c2", "service_status", { hostId, service: "nginx.service" });
+        ac.abort(); // client disconnects right after the model requested the tools
+        yield doneDelta(null, "tool_calls");
+      })();
+    };
+    const events: ChatSseEvent[] = [];
+    await runChatTurn(
+      db, thread, conn, "test-model", { redactPii: false }, "check disk please",
+      { streamTurn, runAgentDiagnostic },
+      (e) => events.push(e),
+      ac.signal,
+    );
+    expect(llmCalls).toBe(1);
+    expect(dispatched).toBe(0); // no live agent diagnostic was ever started
+    expect(events.filter((e) => e.type === "tool_start")).toHaveLength(0);
+    expect(events.filter((e) => e.type === "tool_result")).toHaveLength(0);
+    expect(events.some((e) => e.type === "done")).toBe(false);
+    // Nothing was persisted (no partial/fallback assistant row).
+    expect(await db`SELECT id FROM ai_chat_messages WHERE thread_id=${threadId}`).toHaveLength(0);
+    // Exactly one aborted audit; no completed/failed event; payload is non-secret.
+    const audits = await db<{ action: string; data: Record<string, unknown> }[]>`
+      SELECT action,data FROM audit_events
+      WHERE action IN ('assistant.chat.completed','assistant.chat.failed','assistant.chat.aborted')
+      ORDER BY id`;
+    expect(audits.map((a) => a.action)).toEqual(["assistant.chat.aborted"]);
+    expect(audits[0]!.data.toolCalls).toBe(0);
+    expect(JSON.stringify(audits[0]!.data)).not.toContain("check disk please");
+  });
+}, 90_000);
+
+integration("abort mid tool loop: later steps never run and no assistant row is persisted", async () => {
+  await withAuthTestDb(async (db, url) => {
+    await migrate(url);
+    await grantAiEgressConsent(db);
+    const providerId = await seedProvider(db);
+    const hostId = await seedAgent(db);
+    const threadId = await createThread(db, { providerId, allowLiveAgentChecks: true });
+    const thread = (await getChatThread(db, threadId))!;
+    const conn: ProviderConnection = {
+      id: providerId,
+      protocol: "openai-compatible",
+      baseUrl: "https://provider.example/v1",
+      apiKey: "sk-test-fixture-key-0123456789",
+      model: "test-model",
+    };
+    const ac = new AbortController();
+    const dispatched: string[] = [];
+    const runAgentDiagnostic = async (_host: string, tool: DiagnosticTool) => {
+      dispatched.push(tool);
+      ac.abort(); // abort while the first step's live tool is in flight
+      return { ok: true, content: "live output" };
+    };
+    let llmCalls = 0;
+    const streamTurn: StreamTurnFn = () => {
+      llmCalls += 1;
+      return (async function* () {
+        if (llmCalls === 1) {
+          yield toolCallDelta("c1", "disk_usage", { hostId });
+          yield doneDelta(null, "tool_calls");
+        } else {
+          yield textDelta("must never be produced");
+          yield doneDelta(null, "stop");
+        }
+      })();
+    };
+    const events: ChatSseEvent[] = [];
+    await runChatTurn(
+      db, thread, conn, "test-model", { redactPii: false }, "disk?",
+      { streamTurn, runAgentDiagnostic },
+      (e) => events.push(e),
+      ac.signal,
+    );
+    expect(llmCalls).toBe(1); // the second model step never started
+    expect(dispatched).toEqual(["disk_usage"]);
+    expect(events.filter((e) => e.type === "tool_start")).toHaveLength(1);
+    expect(events.some((e) => e.type === "done")).toBe(false);
+    expect(await db`SELECT id FROM ai_chat_messages WHERE thread_id=${threadId} AND role='assistant'`).toHaveLength(0);
+    const audits = await db<{ action: string; data: Record<string, unknown> }[]>`
+      SELECT action,data FROM audit_events
+      WHERE action IN ('assistant.chat.completed','assistant.chat.failed','assistant.chat.aborted')
+      ORDER BY id`;
+    expect(audits.map((a) => a.action)).toEqual(["assistant.chat.aborted"]);
+    expect(audits[0]!.data.toolCalls).toBe(1);
+  });
+}, 90_000);
+
+integration("abort mid provider stream (ProviderError provider_aborted & AbortError): audits assistant.chat.aborted without error/failure or persistence", async () => {
+  await withAuthTestDb(async (db, url) => {
+    await migrate(url);
+    await grantAiEgressConsent(db);
+    const providerId = await seedProvider(db);
+    const threadId = await createThread(db, { providerId });
+    const thread = (await getChatThread(db, threadId))!;
+    const conn: ProviderConnection = {
+      id: providerId,
+      protocol: "openai-compatible",
+      baseUrl: "https://provider.example/v1",
+      apiKey: "sk-test-fixture-key-0123456789",
+      model: "test-model",
+    };
+
+    // Case 1: real streamChatTurn aborts mid-stream via hanging fetchImpl -> throws ProviderError("provider_aborted")
+    const ac1 = new AbortController();
+    const hangingFetch: typeof fetch = async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const chunk = `data: ${JSON.stringify({ choices: [{ delta: { content: "partial " } }] })}\n\n`;
+          controller.enqueue(new TextEncoder().encode(chunk));
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    };
+    const realStreamTurn: StreamTurnFn = (c, input, opts) =>
+      streamChatTurn(c, input, { ...opts, fetchImpl: hangingFetch });
+
+    const events1: ChatSseEvent[] = [];
+    const emit1 = (e: ChatSseEvent) => {
+      events1.push(e);
+      if (e.type === "delta") ac1.abort();
+    };
+    await runChatTurn(
+      db, thread, conn, "test-model", { redactPii: false }, "stream abort check",
+      { streamTurn: realStreamTurn },
+      emit1,
+      ac1.signal,
+    );
+    expect(events1.some((e) => e.type === "delta")).toBe(true);
+    expect(events1.some((e) => e.type === "error")).toBe(false);
+    expect(events1.some((e) => e.type === "done")).toBe(false);
+    expect(await db`SELECT id FROM ai_chat_messages WHERE thread_id=${threadId} AND role='assistant'`).toHaveLength(0);
+
+    // Case 2: generator directly throws ProviderError("provider_aborted") while signal is active
+    const ac2 = new AbortController();
+    const throwingProviderAbort: StreamTurnFn = () =>
+      (async function* () {
+        yield textDelta("partial-2");
+        ac2.abort();
+        throw new ProviderError("provider_aborted");
+      })();
+    const events2: ChatSseEvent[] = [];
+    await runChatTurn(
+      db, thread, conn, "test-model", { redactPii: false }, "provider_aborted check",
+      { streamTurn: throwingProviderAbort },
+      (e) => events2.push(e),
+      ac2.signal,
+    );
+    expect(events2.some((e) => e.type === "error")).toBe(false);
+    expect(events2.some((e) => e.type === "done")).toBe(false);
+
+    // Case 3: generator throws DOMException AbortError
+    const ac3 = new AbortController();
+    const throwingAbortError: StreamTurnFn = () =>
+      (async function* () {
+        yield textDelta("partial-3");
+        throw new DOMException("The operation was aborted.", "AbortError");
+      })();
+    const events3: ChatSseEvent[] = [];
+    await runChatTurn(
+      db, thread, conn, "test-model", { redactPii: false }, "AbortError check",
+      { streamTurn: throwingAbortError },
+      (e) => events3.push(e),
+      ac3.signal,
+    );
+    expect(events3.some((e) => e.type === "error")).toBe(false);
+    expect(events3.some((e) => e.type === "done")).toBe(false);
+    expect(await db`SELECT id FROM ai_chat_messages WHERE thread_id=${threadId} AND role='assistant'`).toHaveLength(0);
+
+    // All three aborts recorded assistant.chat.aborted; zero completed/failed audits.
+    const abortAudits = await db<{ action: string; data: Record<string, unknown> }[]>`
+      SELECT action,data FROM audit_events
+      WHERE action IN ('assistant.chat.completed','assistant.chat.failed','assistant.chat.aborted')
+      ORDER BY id`;
+    expect(abortAudits.map((a) => a.action)).toEqual([
+      "assistant.chat.aborted",
+      "assistant.chat.aborted",
+      "assistant.chat.aborted",
+    ]);
+    expect(JSON.stringify(abortAudits)).not.toContain("stream abort check");
+
+    // Negative guard: non-abort ProviderError (e.g. provider_timeout) still audits failed and emits error.
+    const timeoutStream: StreamTurnFn = () =>
+      (async function* () {
+        yield textDelta("before-timeout");
+        throw new ProviderError("provider_timeout");
+      })();
+    const events4: ChatSseEvent[] = [];
+    await runChatTurn(
+      db, thread, conn, "test-model", { redactPii: false }, "timeout check",
+      { streamTurn: timeoutStream },
+      (e) => events4.push(e),
+      new AbortController().signal,
+    );
+    expect(events4.some((e) => e.type === "error" && e.code === "provider_timeout")).toBe(true);
+    expect(events4.some((e) => e.type === "done")).toBe(false);
+    const allAudits = await db<{ action: string; data: Record<string, unknown> }[]>`
+      SELECT action,data FROM audit_events
+      WHERE action IN ('assistant.chat.completed','assistant.chat.failed','assistant.chat.aborted')
+      ORDER BY id`;
+    expect(allAudits.map((a) => a.action)).toEqual([
+      "assistant.chat.aborted",
+      "assistant.chat.aborted",
+      "assistant.chat.aborted",
+      "assistant.chat.failed",
+    ]);
+    expect(allAudits[3]!.data.code).toBe("provider_timeout");
+  });
+}, 90_000);
+
+// ---------------------------------------------------------------------------
+// Hardening: per-thread in-flight concurrency guard (409 thread_busy)
+// ---------------------------------------------------------------------------
+
+integration("concurrent message POST on the same thread returns 409 thread_busy and succeeds after completion", async () => {
+  await withAuthTestDb(async (db, url) => {
+    await migrate(url);
+    await grantAiEgressConsent(db);
+    await seedProvider(db);
+    const threadId = await createThread(db);
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let callCount = 0;
+    const streamTurn: StreamTurnFn = () => {
+      callCount += 1;
+      const n = callCount;
+      return (async function* () {
+        if (n === 1) {
+          yield toolCallDelta("c1", "list_hosts", { limit: 5 });
+          yield doneDelta(null, "tool_calls");
+        } else {
+          await gate; // keep the first turn in flight inside step 2
+          yield textDelta("done");
+          yield doneDelta(null, "stop");
+        }
+      })();
+    };
+    const deps: ChatRouteDeps = { streamTurn, readMasterKey: () => masterKey };
+
+    const first = await callRoutes(
+      req(`/api/chat/threads/${threadId}/messages`, "POST", { content: "first" }),
+      db,
+      deps,
+    );
+    expect(first!.status).toBe(200);
+    expect(first!.headers.get("content-type")).toBe("text/event-stream; charset=utf-8");
+
+    // While the first turn is still streaming, a second send on the same thread is 409.
+    const second = await callRoutes(
+      req(`/api/chat/threads/${threadId}/messages`, "POST", { content: "second" }),
+      db,
+      deps,
+    );
+    expect(second!.status).toBe(409);
+    const secondBody = await second!.json() as { error: string; code: string };
+    expect(secondBody.code).toBe("thread_busy");
+    expect(secondBody.error).toBe("A chat turn is already in progress for this thread");
+    // The rejected send persisted no user message.
+    const userRows = await db<{ content: string }[]>`
+      SELECT content FROM ai_chat_messages WHERE thread_id=${threadId} AND role='user'`;
+    expect(userRows).toHaveLength(1);
+    expect(userRows[0]!.content).toBe("first");
+
+    release();
+    const firstEvents = await readSseEvents(first!);
+    expect(firstEvents.at(-1)!.type).toBe("done");
+
+    // After completion the lock is released and the thread accepts a new turn.
+    const third = await callRoutes(
+      req(`/api/chat/threads/${threadId}/messages`, "POST", { content: "third" }),
+      db,
+      deps,
+    );
+    expect(third!.status).toBe(200);
+    const thirdEvents = await readSseEvents(third!);
+    expect(thirdEvents.at(-1)!.type).toBe("done");
+    const users = await db<{ count: number }[]>`
+      SELECT count(*)::int AS count FROM ai_chat_messages WHERE thread_id=${threadId} AND role='user'`;
+    expect(users[0]!.count).toBe(2);
+  });
+}, 90_000);
+
+// ---------------------------------------------------------------------------
+// Hardening: bounded per-turn tool-output budget
+// ---------------------------------------------------------------------------
+
+integration("per-turn tool-output char budget caps cumulative tool output across a step", async () => {
+  await withAuthTestDb(async (db, url) => {
+    await migrate(url);
+    await grantAiEgressConsent(db);
+    await seedProvider(db);
+    const hostId = await seedAgent(db);
+    const threadId = await createThread(db, { allowLiveAgentChecks: true });
+
+    const big = "x".repeat(7900); // under MAX_TOOL_OUTPUT_CHARS, so each tool emits ~7.9k chars
+    let dispatched = 0;
+    const runAgentDiagnostic = async () => {
+      dispatched += 1;
+      return { ok: true, content: big };
+    };
+    const fiveCalls = [1, 2, 3, 4, 5].map((n) => toolCallDelta(`c${n}`, "disk_usage", { hostId }));
+    const { fn: streamTurn, calls } = mockStreamTurn([
+      [...fiveCalls, doneDelta(null, "tool_calls")],
+      [textDelta("summary"), doneDelta(null, "stop")],
+    ]);
+    const res = await callRoutes(
+      req(`/api/chat/threads/${threadId}/messages`, "POST", { content: "run all diagnostics" }),
+      db,
+      { streamTurn, runAgentDiagnostic, readMasterKey: () => masterKey },
+    );
+    const events = await readSseEvents(res!);
+    expect(events.at(-1)!.type).toBe("done");
+    expect(dispatched).toBe(5);
+
+    // All five tool results were fed back, but the cumulative framed output stayed bounded.
+    const toolMessages = calls[1]!.messages.filter((m) => m.role === "tool");
+    expect(toolMessages).toHaveLength(5);
+    const total = toolMessages.reduce((sum, m) => sum + (m.role === "tool" ? m.content.length : 0), 0);
+    expect(total).toBeLessThanOrEqual(CHAT_TURN_MAX_TOOL_OUTPUT_CHARS + 5 * 512);
+    // The 4th result was capped to the remaining budget (< 8000) and marked truncated.
+    const fourth = toolMessages[3];
+    expect(fourth?.role).toBe("tool");
+    if (fourth?.role === "tool") {
+      expect(fourth.content).toContain("[TRUNCATED: output exceeded");
+      expect(fourth.content.length).toBeLessThan(8000 + 512);
+      expect(fourth.content).not.toContain(big);
+    }
+    // The 5th hit the exhausted budget: omission notice instead of raw output.
+    const fifth = toolMessages[4];
+    expect(fifth?.role).toBe("tool");
+    if (fifth?.role === "tool") {
+      expect(fifth.content).toContain("TOOL OUTPUT OMITTED");
+      expect(fifth.content).not.toContain("x".repeat(1000));
+    }
+    // Trace/skills/citations stay in deterministic calls order and the turn persisted.
+    const [assistant] = await db<{ tool_trace_json: { tool: string }[] }[]>`
+      SELECT tool_trace_json FROM ai_chat_messages WHERE thread_id=${threadId} AND role='assistant'`;
+    expect(assistant!.tool_trace_json).toHaveLength(5);
+    expect(assistant!.tool_trace_json.every((t) => t.tool === "disk_usage")).toBe(true);
+  });
+}, 90_000);
+
+// ---------------------------------------------------------------------------
+// Hardening: bounded parallel tool execution within one step
+// ---------------------------------------------------------------------------
+
+integration("multiple tool calls in one step run with bounded concurrency and preserve order", async () => {
+  await withAuthTestDb(async (db, url) => {
+    await migrate(url);
+    await grantAiEgressConsent(db);
+    await seedProvider(db);
+    const hostId = await seedAgent(db);
+    const threadId = await createThread(db, { allowLiveAgentChecks: true });
+
+    let active = 0;
+    let maxActive = 0;
+    const runAgentDiagnostic = async (_host: string, tool: DiagnosticTool) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await Bun.sleep(100);
+      active -= 1;
+      return { ok: true, content: `output of ${tool}` };
+    };
+    const callIds = ["c1", "c2", "c3", "c4", "c5", "c6"];
+    const { fn: streamTurn, calls } = mockStreamTurn([
+      [
+        ...callIds.map((id, i) => toolCallDelta(id, "service_status", { hostId, service: `app-${i}.service` })),
+        doneDelta(null, "tool_calls"),
+      ],
+      [textDelta("all services checked"), doneDelta(null, "stop")],
+    ]);
+    const res = await callRoutes(
+      req(`/api/chat/threads/${threadId}/messages`, "POST", { content: "check all services" }),
+      db,
+      { streamTurn, runAgentDiagnostic, readMasterKey: () => masterKey },
+    );
+    const events = await readSseEvents(res!);
+    expect(events.at(-1)!.type).toBe("done");
+
+    const starts = events.filter((e) => e.type === "tool_start");
+    const results = events.filter((e) => e.type === "tool_result");
+    expect(starts).toHaveLength(6);
+    expect(results).toHaveLength(6);
+    // Bounded concurrency: tools overlapped, but never more than CHAT_TOOL_MAX_CONCURRENCY.
+    expect(maxActive).toBeGreaterThan(1);
+    expect(maxActive).toBeLessThanOrEqual(CHAT_TOOL_MAX_CONCURRENCY);
+    // tool_start events are emitted in deterministic calls order.
+    expect(starts.map((e) => (e as { input: { service: string } }).input.service))
+      .toEqual(["app-0.service", "app-1.service", "app-2.service", "app-3.service", "app-4.service", "app-5.service"]);
+    // The model-facing tool messages preserve the deterministic calls order.
+    const toolMessages = calls[1]!.messages.filter((m) => m.role === "tool");
+    expect(toolMessages.map((m) => (m.role === "tool" ? m.toolCallId : null))).toEqual(callIds);
+    // The persisted tool trace is in the same order.
+    const [assistant] = await db<{ tool_trace_json: { tool: string; summary: string }[] }[]>`
+      SELECT tool_trace_json FROM ai_chat_messages WHERE thread_id=${threadId} AND role='assistant'`;
+    expect(assistant!.tool_trace_json).toHaveLength(6);
+    expect(assistant!.tool_trace_json.map((t) => t.summary)).toEqual(
+      [0, 1, 2, 3, 4, 5].map((i) => expect.stringContaining(`app-${i}.service`)),
+    );
   });
 }, 90_000);
