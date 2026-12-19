@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import type { ChatSseEvent } from "@opspilot/contracts";
 import { ApiError } from "../apps/web/lib/api";
 import { decodeSseEvent, parseSseChunk, streamChatMessage } from "../apps/web/lib/assistant-stream";
+import { citationHref, isSafeCitationId, safeCitationParam } from "../apps/web/lib/citation-links";
 import { exportSkillMarkdown, parseSkillMarkdown } from "../apps/web/lib/skill-markdown";
 
 // ---------------------------------------------------------------------------
@@ -163,6 +164,70 @@ test("streamChatMessage aborts an in-flight stream when the signal fires", async
 });
 
 // ---------------------------------------------------------------------------
+// Citation deep links (citationHref)
+// ---------------------------------------------------------------------------
+
+const CITED_ID = "11111111-2222-4333-8444-555555555555";
+
+test("citationHref deep-links every citation kind to the referenced item", () => {
+  expect(citationHref({ kind: "host", id: CITED_ID })).toBe(`/hosts?host=${CITED_ID}`);
+  expect(citationHref({ kind: "incident", id: CITED_ID })).toBe(`/incidents?incident=${CITED_ID}`);
+  expect(citationHref({ kind: "memory", id: CITED_ID })).toBe(`/memory?memory=${CITED_ID}`);
+  expect(citationHref({ kind: "skill", id: "disk-pressure-playbook" })).toBe("/skills?skill=disk-pressure-playbook");
+  expect(citationHref({ kind: "drift", id: CITED_ID })).toBe(`/drift?drift=${CITED_ID}`);
+  expect(citationHref({ kind: "alert", id: `${CITED_ID}:cpu` })).toBe(`/hosts?host=${CITED_ID}&alert=cpu`);
+  expect(citationHref({ kind: "evidence", id: CITED_ID })).toBe(`/incidents?evidence=${CITED_ID}`);
+});
+
+test("citationHref URL-encodes ids into the query value", () => {
+  expect(citationHref({ kind: "host", id: "1abc:def" })).toBe("/hosts?host=1abc%3Adef");
+  expect(citationHref({ kind: "skill", id: "slug_1.2-3" })).toBe("/skills?skill=slug_1.2-3");
+});
+
+test("citationHref falls back to the safe list route for empty or malformed ids", () => {
+  const malformed = ["", "   ", "javascript:alert(1)", "../../etc/passwd", "a/b", "a\\b", "..", "with space", 'quote"', "x".repeat(200), null, undefined, 42];
+  for (const id of malformed) {
+    const href = citationHref({ kind: "host", id: id as string });
+    expect(href).toBe("/hosts");
+    expect(href!.startsWith("/hosts")).toBe(true);
+  }
+  expect(citationHref({ kind: "incident", id: "" })).toBe("/incidents");
+  expect(citationHref({ kind: "memory", id: "" })).toBe("/memory");
+  expect(citationHref({ kind: "skill", id: "" })).toBe("/skills");
+  expect(citationHref({ kind: "drift", id: "" })).toBe("/drift");
+  expect(citationHref({ kind: "evidence", id: "" })).toBe("/incidents");
+  expect(citationHref({ kind: "alert", id: "not-a-composite" })).toBe("/incidents");
+  expect(citationHref({ kind: "alert", id: "javascript:cpu" })).toBe("/incidents");
+  expect(citationHref({ kind: "alert", id: `${CITED_ID}:bad metric!` })).toBe("/incidents");
+});
+
+test("citationHref returns null for citation kinds without a target page", () => {
+  expect(citationHref({ kind: "tool", id: "list_hosts" })).toBeNull();
+});
+
+test("isSafeCitationId accepts UUIDs, slugs and alert composites only", () => {
+  expect(isSafeCitationId(CITED_ID)).toBe(true);
+  expect(isSafeCitationId("disk-pressure-playbook")).toBe(true);
+  expect(isSafeCitationId(`${CITED_ID}:cpu`)).toBe(true);
+  expect(isSafeCitationId("javascript:alert(1)")).toBe(false);
+  expect(isSafeCitationId("JAVASCRIPT:x")).toBe(false);
+  expect(isSafeCitationId("../..")).toBe(false);
+  expect(isSafeCitationId("")).toBe(false);
+  expect(isSafeCitationId(null)).toBe(false);
+  expect(isSafeCitationId(42)).toBe(false);
+});
+
+test("safeCitationParam validates URL-decoded query values like the pages do", () => {
+  expect(safeCitationParam(`?host=${CITED_ID}`, "host")).toBe(CITED_ID);
+  expect(safeCitationParam(`?skill=${encodeURIComponent("1abc:def")}`, "skill")).toBe("1abc:def");
+  expect(safeCitationParam("?host=javascript%3Aalert(1)", "host")).toBeNull();
+  expect(safeCitationParam("?host=..%2F..%2Fetc", "host")).toBeNull();
+  expect(safeCitationParam("?other=1", "host")).toBeNull();
+  expect(safeCitationParam("", "host")).toBeNull();
+  expect(safeCitationParam("?host=", "host")).toBeNull();
+});
+
+// ---------------------------------------------------------------------------
 // Skill Markdown import/export
 // ---------------------------------------------------------------------------
 
@@ -286,4 +351,48 @@ test("SkillsManager surfaces invalid .md import error when the editor drawer is 
   const { alerts, editorOpen } = await uiScenario("skills-import-error");
   expect(editorOpen).toBe(false);
   expect((alerts as string[]).some((text) => text.includes("Import failed:"))).toBe(true);
+});
+
+// ---------------------------------------------------------------------------
+// Citation deep-link DOM regressions (PR #67)
+// ---------------------------------------------------------------------------
+
+async function citationUiScenario(name: string) {
+  const child = Bun.spawn(
+    [process.execPath, "--no-env-file", new URL("../apps/web/test-fixtures/citation-links-ui.tsx", import.meta.url).pathname, name],
+    {
+      env: { PATH: process.env.PATH || "", NODE_ENV: "development" },
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+  const [stdout, stderr, exit] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  if (exit !== 0) throw new Error(`Citation UI scenario ${name} failed: ${stderr || stdout}`);
+  return JSON.parse(stdout) as Record<string, unknown>;
+}
+
+test("IncidentsPage honors ?incident= once without locking subsequent incident selection", async () => {
+  const { initialTitle, afterClickTitle } = await citationUiScenario("incidents-incident-param");
+  expect(initialTitle).toBe("Second disk pressure");
+  expect(afterClickTitle).toBe("First CPU spike");
+});
+
+test("IncidentsPage ?evidence= waits for incidents to load and survives list refreshes", async () => {
+  const { selectedTitle, highlighted, focusedEvidence, afterClickTitle } = await citationUiScenario("incidents-evidence-param");
+  expect(selectedTitle).toBe("Second disk pressure");
+  expect(highlighted).toBe(true);
+  expect(focusedEvidence).toBe(true);
+  expect(afterClickTitle).toBe("First CPU spike");
+});
+
+test("MemoryPage scrolls and focuses ?memory= once without stealing focus on search updates", async () => {
+  const { initialScrollCalls, initialFocusedCard, afterSearchScrollCalls, searchRetainedFocus } = await citationUiScenario("memory-param-focus");
+  expect(initialScrollCalls).toBe(1);
+  expect(initialFocusedCard).toBe(true);
+  expect(afterSearchScrollCalls).toBe(1);
+  expect(searchRetainedFocus).toBe(true);
 });
