@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import type { SQL } from "bun";
 import type { ChatSseEvent } from "../packages/contracts/src/index";
-import type { ChatStreamDelta, StreamChatTurnInput } from "../packages/ai/src/chat";
+import { streamChatTurn, type ChatStreamDelta, type StreamChatTurnInput } from "../packages/ai/src/chat";
+import { ProviderError } from "../packages/ai/src/provider-http";
 import type { ProviderConnection } from "../packages/ai/src/index";
 import { encryptProviderKey, readProviderMasterKey } from "../packages/ai/src/credentials";
 import {
@@ -1109,6 +1110,128 @@ integration("abort mid tool loop: later steps never run and no assistant row is 
       ORDER BY id`;
     expect(audits.map((a) => a.action)).toEqual(["assistant.chat.aborted"]);
     expect(audits[0]!.data.toolCalls).toBe(1);
+  });
+}, 90_000);
+
+integration("abort mid provider stream (ProviderError provider_aborted & AbortError): audits assistant.chat.aborted without error/failure or persistence", async () => {
+  await withAuthTestDb(async (db, url) => {
+    await migrate(url);
+    await grantAiEgressConsent(db);
+    const providerId = await seedProvider(db);
+    const threadId = await createThread(db, { providerId });
+    const thread = (await getChatThread(db, threadId))!;
+    const conn: ProviderConnection = {
+      id: providerId,
+      protocol: "openai-compatible",
+      baseUrl: "https://provider.example/v1",
+      apiKey: "sk-test-fixture-key-0123456789",
+      model: "test-model",
+    };
+
+    // Case 1: real streamChatTurn aborts mid-stream via hanging fetchImpl -> throws ProviderError("provider_aborted")
+    const ac1 = new AbortController();
+    const hangingFetch: typeof fetch = async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const chunk = `data: ${JSON.stringify({ choices: [{ delta: { content: "partial " } }] })}\n\n`;
+          controller.enqueue(new TextEncoder().encode(chunk));
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    };
+    const realStreamTurn: StreamTurnFn = (c, input, opts) =>
+      streamChatTurn(c, input, { ...opts, fetchImpl: hangingFetch });
+
+    const events1: ChatSseEvent[] = [];
+    const emit1 = (e: ChatSseEvent) => {
+      events1.push(e);
+      if (e.type === "delta") ac1.abort();
+    };
+    await runChatTurn(
+      db, thread, conn, "test-model", { redactPii: false }, "stream abort check",
+      { streamTurn: realStreamTurn },
+      emit1,
+      ac1.signal,
+    );
+    expect(events1.some((e) => e.type === "delta")).toBe(true);
+    expect(events1.some((e) => e.type === "error")).toBe(false);
+    expect(events1.some((e) => e.type === "done")).toBe(false);
+    expect(await db`SELECT id FROM ai_chat_messages WHERE thread_id=${threadId} AND role='assistant'`).toHaveLength(0);
+
+    // Case 2: generator directly throws ProviderError("provider_aborted") while signal is active
+    const ac2 = new AbortController();
+    const throwingProviderAbort: StreamTurnFn = () =>
+      (async function* () {
+        yield textDelta("partial-2");
+        ac2.abort();
+        throw new ProviderError("provider_aborted");
+      })();
+    const events2: ChatSseEvent[] = [];
+    await runChatTurn(
+      db, thread, conn, "test-model", { redactPii: false }, "provider_aborted check",
+      { streamTurn: throwingProviderAbort },
+      (e) => events2.push(e),
+      ac2.signal,
+    );
+    expect(events2.some((e) => e.type === "error")).toBe(false);
+    expect(events2.some((e) => e.type === "done")).toBe(false);
+
+    // Case 3: generator throws DOMException AbortError
+    const ac3 = new AbortController();
+    const throwingAbortError: StreamTurnFn = () =>
+      (async function* () {
+        yield textDelta("partial-3");
+        throw new DOMException("The operation was aborted.", "AbortError");
+      })();
+    const events3: ChatSseEvent[] = [];
+    await runChatTurn(
+      db, thread, conn, "test-model", { redactPii: false }, "AbortError check",
+      { streamTurn: throwingAbortError },
+      (e) => events3.push(e),
+      ac3.signal,
+    );
+    expect(events3.some((e) => e.type === "error")).toBe(false);
+    expect(events3.some((e) => e.type === "done")).toBe(false);
+    expect(await db`SELECT id FROM ai_chat_messages WHERE thread_id=${threadId} AND role='assistant'`).toHaveLength(0);
+
+    // All three aborts recorded assistant.chat.aborted; zero completed/failed audits.
+    const abortAudits = await db<{ action: string; data: Record<string, unknown> }[]>`
+      SELECT action,data FROM audit_events
+      WHERE action IN ('assistant.chat.completed','assistant.chat.failed','assistant.chat.aborted')
+      ORDER BY id`;
+    expect(abortAudits.map((a) => a.action)).toEqual([
+      "assistant.chat.aborted",
+      "assistant.chat.aborted",
+      "assistant.chat.aborted",
+    ]);
+    expect(JSON.stringify(abortAudits)).not.toContain("stream abort check");
+
+    // Negative guard: non-abort ProviderError (e.g. provider_timeout) still audits failed and emits error.
+    const timeoutStream: StreamTurnFn = () =>
+      (async function* () {
+        yield textDelta("before-timeout");
+        throw new ProviderError("provider_timeout");
+      })();
+    const events4: ChatSseEvent[] = [];
+    await runChatTurn(
+      db, thread, conn, "test-model", { redactPii: false }, "timeout check",
+      { streamTurn: timeoutStream },
+      (e) => events4.push(e),
+      new AbortController().signal,
+    );
+    expect(events4.some((e) => e.type === "error" && e.code === "provider_timeout")).toBe(true);
+    expect(events4.some((e) => e.type === "done")).toBe(false);
+    const allAudits = await db<{ action: string; data: Record<string, unknown> }[]>`
+      SELECT action,data FROM audit_events
+      WHERE action IN ('assistant.chat.completed','assistant.chat.failed','assistant.chat.aborted')
+      ORDER BY id`;
+    expect(allAudits.map((a) => a.action)).toEqual([
+      "assistant.chat.aborted",
+      "assistant.chat.aborted",
+      "assistant.chat.aborted",
+      "assistant.chat.failed",
+    ]);
+    expect(allAudits[3]!.data.code).toBe("provider_timeout");
   });
 }, 90_000);
 

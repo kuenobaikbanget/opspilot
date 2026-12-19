@@ -521,6 +521,15 @@ type TurnState = {
   sawUsage: boolean;
 };
 
+function isChatAbortError(error: unknown, signal: AbortSignal, aborted: boolean): boolean {
+  if (aborted || signal.aborted) return true;
+  if (error instanceof ProviderError && error.code === "provider_aborted") return true;
+  if (typeof error === "object" && error !== null && "name" in error && (error as { name?: unknown }).name === "AbortError") {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Runs the bounded tool loop for one chat turn, emitting SSE events as it goes.
  * Exported for direct testing of the loop semantics with an injected `streamTurn`.
@@ -588,6 +597,14 @@ export async function runChatTurn(
   // Set when the abort signal fires; an aborted turn persists nothing and only
   // writes the non-secret `assistant.chat.aborted` audit event.
   let aborted = false;
+  const auditAbortedTurn = (): Promise<void> =>
+    auditEvent(db, "assistant.chat.aborted", threadId, {
+      messageId,
+      providerId: conn.id,
+      model,
+      stopReason: state.stopReason,
+      toolCalls: state.toolTrace.length,
+    }).catch(() => {});
 
   try {
     while (true) {
@@ -737,13 +754,7 @@ export async function runChatTurn(
     // assistant message and must not emit `assistant.chat.completed` — only the
     // non-secret `assistant.chat.aborted` audit event, best-effort.
     if (aborted || signal.aborted) {
-      await auditEvent(db, "assistant.chat.aborted", threadId, {
-        messageId,
-        providerId: conn.id,
-        model,
-        stopReason: state.stopReason,
-        toolCalls: state.toolTrace.length,
-      }).catch(() => {});
+      await auditAbortedTurn();
       return;
     }
 
@@ -792,6 +803,10 @@ export async function runChatTurn(
     }
     emit({ type: "done", threadId, messageId, stopReason: state.stopReason, usage: usageJson });
   } catch (error) {
+    if (isChatAbortError(error, signal, aborted)) {
+      await auditAbortedTurn();
+      return;
+    }
     const code = error instanceof ProviderError ? error.code : "chat_failed";
     const message = error instanceof ProviderError ? error.message : "Chat turn failed";
     await auditEvent(db, "assistant.chat.failed", threadId, { messageId, code }).catch(() => {});
