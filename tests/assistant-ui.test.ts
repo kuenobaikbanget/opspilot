@@ -352,3 +352,47 @@ test("SkillsManager surfaces invalid .md import error when the editor drawer is 
   expect(editorOpen).toBe(false);
   expect((alerts as string[]).some((text) => text.includes("Import failed:"))).toBe(true);
 });
+
+// ---------------------------------------------------------------------------
+// Citation deep-link DOM regressions (PR #67)
+// ---------------------------------------------------------------------------
+
+async function citationUiScenario(name: string) {
+  const child = Bun.spawn(
+    [process.execPath, "--no-env-file", new URL("../apps/web/test-fixtures/citation-links-ui.tsx", import.meta.url).pathname, name],
+    {
+      env: { PATH: process.env.PATH || "", NODE_ENV: "development" },
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+  const [stdout, stderr, exit] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  if (exit !== 0) throw new Error(`Citation UI scenario ${name} failed: ${stderr || stdout}`);
+  return JSON.parse(stdout) as Record<string, unknown>;
+}
+
+test("IncidentsPage honors ?incident= once without locking subsequent incident selection", async () => {
+  const { initialTitle, afterClickTitle } = await citationUiScenario("incidents-incident-param");
+  expect(initialTitle).toBe("Second disk pressure");
+  expect(afterClickTitle).toBe("First CPU spike");
+});
+
+test("IncidentsPage ?evidence= waits for incidents to load and survives list refreshes", async () => {
+  const { selectedTitle, highlighted, focusedEvidence, afterClickTitle } = await citationUiScenario("incidents-evidence-param");
+  expect(selectedTitle).toBe("Second disk pressure");
+  expect(highlighted).toBe(true);
+  expect(focusedEvidence).toBe(true);
+  expect(afterClickTitle).toBe("First CPU spike");
+});
+
+test("MemoryPage scrolls and focuses ?memory= once without stealing focus on search updates", async () => {
+  const { initialScrollCalls, initialFocusedCard, afterSearchScrollCalls, searchRetainedFocus } = await citationUiScenario("memory-param-focus");
+  expect(initialScrollCalls).toBe(1);
+  expect(initialFocusedCard).toBe(true);
+  expect(afterSearchScrollCalls).toBe(1);
+  expect(searchRetainedFocus).toBe(true);
+});

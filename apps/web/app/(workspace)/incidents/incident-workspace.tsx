@@ -144,14 +144,9 @@ export function IncidentWorkspace({
   const [highlightedEvidence, setHighlightedEvidence] = useState<string | null>(null);
   const evidenceRefs = useRef<Map<string, HTMLLIElement>>(new Map());
   const highlightTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const appliedIncidentParam = useRef<string | null>(null);
   const evidenceResolved = useRef<string | null>(null);
   const [pendingEvidenceFocus, setPendingEvidenceFocus] = useState<string | null>(null);
-  // A `?incident=` deep link behaves like the in-memory selection, without consuming it.
-  const paramSelection = useMemo(
-    () => (followSelection && incidentParam ? { href: "/incidents" as const, id: incidentParam } : null),
-    [followSelection, incidentParam],
-  );
-  const effectiveSelection = selection?.href === "/incidents" ? selection : paramSelection;
 
   const hosts = fleet?.hosts ?? [];
   const selectedProvider = providers.find(p => p.id === providerId && p.enabled);
@@ -184,7 +179,8 @@ export function IncidentWorkspace({
   }
 
   if (!selected) {
-    const first = (followSelection ? effectiveSelection?.id : null)
+    const first = (followSelection && selection?.href === "/incidents" ? selection.id : null)
+      ?? (followSelection ? incidentParam : null)
       ?? incidents.find(i => i.status === "open")?.id ?? incidents[0]?.id;
     if (first) setSelected(first);
   }
@@ -217,41 +213,75 @@ export function IncidentWorkspace({
     scrollDetailOnMobile();
   }, [selected, scrollDetailOnMobile]);
 
-  useEffect(() => {
-    if (!followSelection || !effectiveSelection) return;
-    chooseIncident(effectiveSelection.id);
-    setFocusDetail(effectiveSelection.id);
-    if (selection === effectiveSelection) consumeSelection(selection);
-  }, [followSelection, effectiveSelection, selection, chooseIncident, consumeSelection]);
+  const chooseIncidentRef = useRef(chooseIncident);
+  chooseIncidentRef.current = chooseIncident;
+  const incidentsRef = useRef(incidents);
+  incidentsRef.current = incidents;
+  const incidentsLoaded = openCount !== null || incidents.length > 0;
 
-  // Resolve an `?evidence=` deep link: find the owning incident with a bounded
-  // scan of the loaded incident list (open first), then highlight the card once
-  // that incident's detail is loaded.
   useEffect(() => {
-    if (!evidenceParam || evidenceResolved.current === evidenceParam) return;
-    evidenceResolved.current = evidenceParam;
+    if (!followSelection || selection?.href !== "/incidents") return;
+    chooseIncident(selection.id);
+    setFocusDetail(selection.id);
+    consumeSelection(selection);
+  }, [followSelection, selection, chooseIncident, consumeSelection]);
+
+  // Apply `?incident=` once per parameter value so subsequent clicks or
+  // incident creation are not snapped back to the URL parameter.
+  useEffect(() => {
+    if (!followSelection || !incidentParam) {
+      appliedIncidentParam.current = null;
+      return;
+    }
+    if (appliedIncidentParam.current === incidentParam) return;
+    appliedIncidentParam.current = incidentParam;
+    if (selection?.href === "/incidents") return;
+    chooseIncident(incidentParam);
+    setFocusDetail(incidentParam);
+  }, [followSelection, incidentParam, selection, chooseIncident]);
+
+  // Resolve an `?evidence=` deep link: wait until the incident list has loaded,
+  // find the owning incident with a bounded scan (open first), and highlight the
+  // card once that incident's detail is loaded. Refreshes of `incidents` or
+  // `chooseIncident` identity changes must not abort an in-flight scan.
+  useEffect(() => {
+    if (!evidenceParam) {
+      evidenceResolved.current = null;
+      setPendingEvidenceFocus(null);
+      return;
+    }
+    if (evidenceResolved.current === evidenceParam) return;
     setPendingEvidenceFocus(evidenceParam);
-    if (incidentParam) return;
-    let cancelled = false;
+    if (incidentParam) {
+      evidenceResolved.current = evidenceParam;
+      return;
+    }
+    if (!incidentsLoaded) return;
+    const controller = new AbortController();
     const candidates = [
-      ...incidents.filter(i => i.status === "open"),
-      ...incidents.filter(i => i.status !== "open"),
+      ...incidentsRef.current.filter(i => i.status === "open"),
+      ...incidentsRef.current.filter(i => i.status !== "open"),
     ].slice(0, 20);
     void (async () => {
       for (const candidate of candidates) {
-        if (cancelled) return;
+        if (controller.signal.aborted) return;
         try {
-          const loaded = await getIncidentDetail<Incident>(candidate.id);
-          if (cancelled) return;
+          const loaded = await getIncidentDetail<Incident>(candidate.id, controller.signal);
+          if (controller.signal.aborted) return;
           if (loaded.evidence.some(e => e.id === evidenceParam)) {
-            chooseIncident(candidate.id);
+            evidenceResolved.current = evidenceParam;
+            chooseIncidentRef.current(candidate.id);
             return;
           }
         } catch { /* not in this incident; keep scanning */ }
       }
+      if (!controller.signal.aborted) {
+        evidenceResolved.current = evidenceParam;
+        setPendingEvidenceFocus(current => (current === evidenceParam ? null : current));
+      }
     })();
-    return () => { cancelled = true; };
-  }, [evidenceParam, incidentParam, incidents, chooseIncident]);
+    return () => { controller.abort(); };
+  }, [evidenceParam, incidentParam, incidentsLoaded]);
 
   useEffect(() => {
     if (!pendingEvidenceFocus || !detail || detail.incident.id !== selected) return;

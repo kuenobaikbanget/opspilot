@@ -26,6 +26,7 @@ export default function MemoryPage() {
   const [highlightedMemory, setHighlightedMemory] = useState<string | null>(null);
   const memoryRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const highlightTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const appliedMemoryParam = useRef<string | null>(null);
 
   useEffect(() => () => {
     if (highlightTimer.current) clearTimeout(highlightTimer.current);
@@ -63,11 +64,17 @@ export default function MemoryPage() {
 
   const records = memoryRead?.records;
 
-  // Citation deep link (`/memory?memory=<id>`): scroll to and highlight the card.
+  // Citation deep link (`/memory?memory=<id>`): scroll to and highlight the card once.
   useEffect(() => {
-    if (!memoryParam || !records || !records.some(m => m.id === memoryParam)) return;
+    if (!memoryParam) {
+      appliedMemoryParam.current = null;
+      return;
+    }
+    if (appliedMemoryParam.current === memoryParam) return;
+    if (!records || !records.some(m => m.id === memoryParam)) return;
     const card = memoryRefs.current.get(memoryParam);
     if (!card) return;
+    appliedMemoryParam.current = memoryParam;
     setHighlightedMemory(memoryParam);
     card.scrollIntoView({ behavior: "smooth", block: "center" });
     card.focus({ preventScroll: true });
