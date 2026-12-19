@@ -6,6 +6,7 @@ import { IncidentTimeline } from "../../../components/incident-timeline";
 import { Badge, Button, Field, Input, Notice, Panel, Select, Textarea } from "../../../components/ui";
 import { WorkspaceIcon } from "../../../components/workspace-shell";
 import { api, ApiError, getIncidentDetail, resolveIncident, type IncidentDetailResponse, type IncidentEvidence, type InvestigationUsage } from "../../../lib/api";
+import { useCitationParam } from "../../../lib/use-citation-param";
 import { percent, resources } from "../../../lib/host-pressure";
 import { useWorkspace, type Incident } from "../workspace";
 import { WorkspaceHeader } from "../workspace-header";
@@ -121,6 +122,10 @@ export function IncidentWorkspace({
 }) {
   const { fleet, fleetError, incidentsError, refresh, selection, consumeSelection } = useWorkspace();
   const { providers, encryptionConfigured, loading: providersLoading, error: providersError, refresh: refreshProviders } = useProviders();
+  // Citation deep links: `/incidents?incident=<id>` pre-selects the incident;
+  // `/incidents?evidence=<id>` locates the owning incident and highlights the card.
+  const incidentParam = useCitationParam("incident");
+  const evidenceParam = useCitationParam("evidence");
   const [selected, setSelected] = useState<string | null>(null);
   const [detail, setDetail] = useState<Detail | null>(null);
   const [detailError, setDetailError] = useState("");
@@ -139,6 +144,14 @@ export function IncidentWorkspace({
   const [highlightedEvidence, setHighlightedEvidence] = useState<string | null>(null);
   const evidenceRefs = useRef<Map<string, HTMLLIElement>>(new Map());
   const highlightTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const evidenceResolved = useRef<string | null>(null);
+  const [pendingEvidenceFocus, setPendingEvidenceFocus] = useState<string | null>(null);
+  // A `?incident=` deep link behaves like the in-memory selection, without consuming it.
+  const paramSelection = useMemo(
+    () => (followSelection && incidentParam ? { href: "/incidents" as const, id: incidentParam } : null),
+    [followSelection, incidentParam],
+  );
+  const effectiveSelection = selection?.href === "/incidents" ? selection : paramSelection;
 
   const hosts = fleet?.hosts ?? [];
   const selectedProvider = providers.find(p => p.id === providerId && p.enabled);
@@ -171,7 +184,7 @@ export function IncidentWorkspace({
   }
 
   if (!selected) {
-    const first = (followSelection && selection?.href === "/incidents" ? selection.id : null)
+    const first = (followSelection ? effectiveSelection?.id : null)
       ?? incidents.find(i => i.status === "open")?.id ?? incidents[0]?.id;
     if (first) setSelected(first);
   }
@@ -205,11 +218,47 @@ export function IncidentWorkspace({
   }, [selected, scrollDetailOnMobile]);
 
   useEffect(() => {
-    if (!followSelection || selection?.href !== "/incidents") return;
-    chooseIncident(selection.id);
-    setFocusDetail(selection.id);
-    consumeSelection(selection);
-  }, [followSelection, selection, chooseIncident, consumeSelection]);
+    if (!followSelection || !effectiveSelection) return;
+    chooseIncident(effectiveSelection.id);
+    setFocusDetail(effectiveSelection.id);
+    if (selection === effectiveSelection) consumeSelection(selection);
+  }, [followSelection, effectiveSelection, selection, chooseIncident, consumeSelection]);
+
+  // Resolve an `?evidence=` deep link: find the owning incident with a bounded
+  // scan of the loaded incident list (open first), then highlight the card once
+  // that incident's detail is loaded.
+  useEffect(() => {
+    if (!evidenceParam || evidenceResolved.current === evidenceParam) return;
+    evidenceResolved.current = evidenceParam;
+    setPendingEvidenceFocus(evidenceParam);
+    if (incidentParam) return;
+    let cancelled = false;
+    const candidates = [
+      ...incidents.filter(i => i.status === "open"),
+      ...incidents.filter(i => i.status !== "open"),
+    ].slice(0, 20);
+    void (async () => {
+      for (const candidate of candidates) {
+        if (cancelled) return;
+        try {
+          const loaded = await getIncidentDetail<Incident>(candidate.id);
+          if (cancelled) return;
+          if (loaded.evidence.some(e => e.id === evidenceParam)) {
+            chooseIncident(candidate.id);
+            return;
+          }
+        } catch { /* not in this incident; keep scanning */ }
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [evidenceParam, incidentParam, incidents, chooseIncident]);
+
+  useEffect(() => {
+    if (!pendingEvidenceFocus || !detail || detail.incident.id !== selected) return;
+    if (!detail.evidence.some(e => e.id === pendingEvidenceFocus)) return;
+    focusEvidence(pendingEvidenceFocus);
+    setPendingEvidenceFocus(null);
+  }, [pendingEvidenceFocus, detail, selected]);
 
   useEffect(() => {
     if (focusDetail !== selected || !incidentHeading.current) return;

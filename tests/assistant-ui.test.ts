@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import type { ChatSseEvent } from "@opspilot/contracts";
 import { ApiError } from "../apps/web/lib/api";
 import { decodeSseEvent, parseSseChunk, streamChatMessage } from "../apps/web/lib/assistant-stream";
+import { citationHref, isSafeCitationId, safeCitationParam } from "../apps/web/lib/citation-links";
 import { exportSkillMarkdown, parseSkillMarkdown } from "../apps/web/lib/skill-markdown";
 
 // ---------------------------------------------------------------------------
@@ -160,6 +161,70 @@ test("streamChatMessage aborts an in-flight stream when the signal fires", async
   expect(events.map(event => event.type)).toEqual(["status"]);
   expect(thrown).toBeTruthy();
   expect((thrown as Error).name).toBe("AbortError");
+});
+
+// ---------------------------------------------------------------------------
+// Citation deep links (citationHref)
+// ---------------------------------------------------------------------------
+
+const CITED_ID = "11111111-2222-4333-8444-555555555555";
+
+test("citationHref deep-links every citation kind to the referenced item", () => {
+  expect(citationHref({ kind: "host", id: CITED_ID })).toBe(`/hosts?host=${CITED_ID}`);
+  expect(citationHref({ kind: "incident", id: CITED_ID })).toBe(`/incidents?incident=${CITED_ID}`);
+  expect(citationHref({ kind: "memory", id: CITED_ID })).toBe(`/memory?memory=${CITED_ID}`);
+  expect(citationHref({ kind: "skill", id: "disk-pressure-playbook" })).toBe("/skills?skill=disk-pressure-playbook");
+  expect(citationHref({ kind: "drift", id: CITED_ID })).toBe(`/drift?drift=${CITED_ID}`);
+  expect(citationHref({ kind: "alert", id: `${CITED_ID}:cpu` })).toBe(`/hosts?host=${CITED_ID}&alert=cpu`);
+  expect(citationHref({ kind: "evidence", id: CITED_ID })).toBe(`/incidents?evidence=${CITED_ID}`);
+});
+
+test("citationHref URL-encodes ids into the query value", () => {
+  expect(citationHref({ kind: "host", id: "1abc:def" })).toBe("/hosts?host=1abc%3Adef");
+  expect(citationHref({ kind: "skill", id: "slug_1.2-3" })).toBe("/skills?skill=slug_1.2-3");
+});
+
+test("citationHref falls back to the safe list route for empty or malformed ids", () => {
+  const malformed = ["", "   ", "javascript:alert(1)", "../../etc/passwd", "a/b", "a\\b", "..", "with space", 'quote"', "x".repeat(200), null, undefined, 42];
+  for (const id of malformed) {
+    const href = citationHref({ kind: "host", id: id as string });
+    expect(href).toBe("/hosts");
+    expect(href!.startsWith("/hosts")).toBe(true);
+  }
+  expect(citationHref({ kind: "incident", id: "" })).toBe("/incidents");
+  expect(citationHref({ kind: "memory", id: "" })).toBe("/memory");
+  expect(citationHref({ kind: "skill", id: "" })).toBe("/skills");
+  expect(citationHref({ kind: "drift", id: "" })).toBe("/drift");
+  expect(citationHref({ kind: "evidence", id: "" })).toBe("/incidents");
+  expect(citationHref({ kind: "alert", id: "not-a-composite" })).toBe("/incidents");
+  expect(citationHref({ kind: "alert", id: "javascript:cpu" })).toBe("/incidents");
+  expect(citationHref({ kind: "alert", id: `${CITED_ID}:bad metric!` })).toBe("/incidents");
+});
+
+test("citationHref returns null for citation kinds without a target page", () => {
+  expect(citationHref({ kind: "tool", id: "list_hosts" })).toBeNull();
+});
+
+test("isSafeCitationId accepts UUIDs, slugs and alert composites only", () => {
+  expect(isSafeCitationId(CITED_ID)).toBe(true);
+  expect(isSafeCitationId("disk-pressure-playbook")).toBe(true);
+  expect(isSafeCitationId(`${CITED_ID}:cpu`)).toBe(true);
+  expect(isSafeCitationId("javascript:alert(1)")).toBe(false);
+  expect(isSafeCitationId("JAVASCRIPT:x")).toBe(false);
+  expect(isSafeCitationId("../..")).toBe(false);
+  expect(isSafeCitationId("")).toBe(false);
+  expect(isSafeCitationId(null)).toBe(false);
+  expect(isSafeCitationId(42)).toBe(false);
+});
+
+test("safeCitationParam validates URL-decoded query values like the pages do", () => {
+  expect(safeCitationParam(`?host=${CITED_ID}`, "host")).toBe(CITED_ID);
+  expect(safeCitationParam(`?skill=${encodeURIComponent("1abc:def")}`, "skill")).toBe("1abc:def");
+  expect(safeCitationParam("?host=javascript%3Aalert(1)", "host")).toBeNull();
+  expect(safeCitationParam("?host=..%2F..%2Fetc", "host")).toBeNull();
+  expect(safeCitationParam("?other=1", "host")).toBeNull();
+  expect(safeCitationParam("", "host")).toBeNull();
+  expect(safeCitationParam("?host=", "host")).toBeNull();
 });
 
 // ---------------------------------------------------------------------------

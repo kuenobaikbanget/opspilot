@@ -27,6 +27,7 @@ import {
   updateAssistantSkill,
 } from "../lib/api";
 import { exportSkillMarkdown, parseSkillMarkdown, type SkillMarkdownDraft } from "../lib/skill-markdown";
+import { useCitationParam } from "../lib/use-citation-param";
 import { Badge, Button, Field, Input, Notice, Panel, Select, Textarea } from "./ui";
 
 type EditorState = {
@@ -109,6 +110,9 @@ export function SkillsManager() {
   const [notice, setNotice] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
   const listScope = useRef<AbortController | null>(null);
+  // Citation deep link (`/skills?skill=<slug>`): open the editor for that skill once.
+  const skillParam = useCitationParam("skill");
+  const appliedSkillParam = useRef<string | null>(null);
 
   const loadPersona = useCallback(async (signal?: AbortSignal) => {
     try {
@@ -156,6 +160,17 @@ export function SkillsManager() {
     void reloadSkills();
     return () => listScope.current?.abort();
   }, [reloadSkills]);
+
+  useEffect(() => {
+    if (!skillParam || appliedSkillParam.current === skillParam || !skills) return;
+    appliedSkillParam.current = skillParam;
+    const match = skills.find(skill => skill.slug === skillParam);
+    if (match) {
+      if (!editor) void handleEdit(match);
+    } else {
+      setActionError(`No skill with slug “${skillParam}” is registered.`);
+    }
+  }, [skillParam, skills, editor]);
 
   async function handlePersonaSave(event: FormEvent) {
     event.preventDefault();
