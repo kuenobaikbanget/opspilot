@@ -18,6 +18,7 @@ import {
   buildAssistantSystemPrompt,
   formatUntrustedToolResult,
   redact,
+  redactText,
   streamChatTurn,
   type ChatStreamDelta,
   type ChatToolCall,
@@ -28,7 +29,7 @@ import {
 } from "@opspilot/ai";
 import { decryptProviderKey, ProviderCredentialError, readProviderMasterKey } from "@opspilot/ai/credentials";
 import { ProviderError } from "@opspilot/ai/provider-http";
-import { executeChatTool, getToolDefinitionsForThread, type ChatToolContext } from "./chat-tools";
+import { executeChatTool, getToolDefinitionsForThread, type ChatToolContext, type ChatToolResult } from "./chat-tools";
 import { aiOrigin, apiError, j, parseJsonBody, urlUUID } from "./http";
 import { PrivacyConsentError, requirePrivacyConsent } from "./privacy";
 import { getPersona, listSkills } from "./skills";
@@ -53,6 +54,23 @@ import { getPersona, listSkills } from "./skills";
  *   is redacted again before persistence.
  * - The tool loop is bounded: at most `min(persona.maxToolSteps, 6)` tool steps and
  *   a 60-second total turn deadline; the SSE stream itself is bounded per turn.
+ * - Abort-safe: `signal.aborted` is checked before every tool execution and before
+ *   persisting the final assistant message; an aborted turn persists nothing, emits no
+ *   `assistant.chat.completed`, and writes a best-effort non-secret
+ *   `assistant.chat.aborted` audit event instead.
+ * - User message content is redacted (secret layers always, PII layers when the
+ *   workspace opted into `redact_pii`) BEFORE it is persisted to `ai_chat_messages`
+ *   and before it enters any LLM prompt.
+ * - Cumulative tool output fed back to the model in one turn is capped at
+ *   `CHAT_TURN_MAX_TOOL_OUTPUT_CHARS`; once the remaining budget drops below
+ *   `CHAT_TURN_TOOL_OUTPUT_MIN_STEP_CHARS` each result is capped to the remainder,
+ *   and at zero a concise omission notice is inserted instead of raw output.
+ * - One streaming turn per thread: a concurrent `POST .../messages` on a thread that
+ *   is already streaming is rejected with `409 thread_busy` (in-flight set, always
+ *   released in `finally`).
+ * - Tool calls returned in a single model step run with bounded concurrency
+ *   (`CHAT_TOOL_MAX_CONCURRENCY`); their results are consumed in deterministic
+ *   `calls` order for the message list, tool trace, skills and citations.
  * - Like privacy.ts/skills.ts every function takes an explicit SQL executor; the
  *   `streamTurn` and `runAgentDiagnostic` dependencies are injectable for tests.
  */
@@ -98,6 +116,24 @@ export const CHAT_TURN_DEADLINE_MS = 60_000;
 export const HARD_MAX_TOOL_STEPS = 6;
 /** Cap for the tool_start input preview sent over SSE. */
 const TOOL_INPUT_PREVIEW_MAX_CHARS = 4_000;
+/** Cumulative cap on tool-output chars fed back to the model within one turn. */
+export const CHAT_TURN_MAX_TOOL_OUTPUT_CHARS = 32_000;
+/**
+ * Once the remaining per-turn tool-output budget drops below this many chars, each
+ * remaining tool result is capped to the remainder instead of the default cap, so
+ * multi-step tool loops cannot balloon the prompt or blow the context window.
+ */
+export const CHAT_TURN_TOOL_OUTPUT_MIN_STEP_CHARS = 8_000;
+/** Max tool calls executing concurrently within a single model step. */
+export const CHAT_TOOL_MAX_CONCURRENCY = 4;
+
+/**
+ * Thread ids with a chat turn currently streaming. One turn per thread: a concurrent
+ * `POST /api/chat/threads/:id/messages` on a busy thread is rejected with
+ * `409 thread_busy`. Always released in a `finally` (abort, error and stream cancel
+ * included).
+ */
+const inFlightThreadTurns = new Set<string>();
 
 type ToolTraceEntry = {
   tool: string;
@@ -414,14 +450,17 @@ function sseResponse(req: Request, run: (emit: (event: ChatSseEvent) => void, si
 /**
  * Pure sliding-window selector over rows ordered newest-first (`created_at DESC, id DESC`):
  * picks rows until the next row would exceed `maxChars` (always keeping at least the newest
- * row), reverses into chronological order, and drops any leading `assistant` messages so
- * Anthropic/Gemini conversations always begin on a `user` turn.
+ * row), reverses into chronological order, drops any leading `assistant` messages so
+ * Anthropic/Gemini conversations always begin on a `user` turn, and finally merges any
+ * consecutive `user` messages with a blank line (e.g. a prior turn failed after persisting
+ * its user message) so providers with strict user/assistant alternation never reject
+ * the request.
  */
 export function trimHistoryWindow(
   rowsDesc: ReadonlyArray<{ role: "user" | "assistant"; content: string }>,
   maxChars: number,
 ): ChatTurnMessage[] {
-  const picked: ChatTurnMessage[] = [];
+  const picked: { role: "user" | "assistant"; content: string }[] = [];
   let total = 0;
   for (const row of rowsDesc) {
     // newest first; drop older messages once the char budget is exhausted
@@ -433,7 +472,17 @@ export function trimHistoryWindow(
   while (chronological[0]?.role === "assistant") {
     chronological.shift();
   }
-  return chronological;
+  // Normalize consecutive user turns by merging them with a blank line.
+  const normalized: ChatTurnMessage[] = [];
+  for (const message of chronological) {
+    const last = normalized.at(-1);
+    if (last && last.role === "user" && message.role === "user") {
+      last.content = `${last.content}\n\n${message.content}`;
+    } else {
+      normalized.push({ role: message.role, content: message.content });
+    }
+  }
+  return normalized;
 }
 
 /**
@@ -501,9 +550,14 @@ export async function runChatTurn(
     scopeSummary: scopeSummaryOf(thread),
   });
   const toolDefs = getToolDefinitionsForThread(thread.allowLiveAgentChecks);
-  // The window already ends with the just-persisted user message.
+  // The window already ends with the just-persisted (redacted) user message — either as
+  // the last row itself or merged into it with "\n\n" by trimHistoryWindow when a
+  // previous user turn is adjacent.
   const messages: ChatTurnMessage[] = [...history];
-  if (messages.at(-1)?.role !== "user" || messages.at(-1)?.content !== userContent) {
+  const lastHistory = messages.at(-1);
+  const historyEndsWithUserTurn = lastHistory?.role === "user" &&
+    (lastHistory.content === userContent || lastHistory.content.endsWith(`\n\n${userContent}`));
+  if (!historyEndsWithUserTurn) {
     messages.push({ role: "user", content: userContent });
   }
 
@@ -529,9 +583,18 @@ export async function runChatTurn(
   const turnStartMs = Date.now();
   const maxSteps = Math.min(Math.max(1, Math.floor(persona.maxToolSteps)), HARD_MAX_TOOL_STEPS);
   let steps = 0;
+  // Cumulative chars of framed tool output fed back to the model this turn.
+  let toolOutputCharsUsed = 0;
+  // Set when the abort signal fires; an aborted turn persists nothing and only
+  // writes the non-secret `assistant.chat.aborted` audit event.
+  let aborted = false;
 
   try {
     while (true) {
+      if (signal.aborted) {
+        aborted = true;
+        break;
+      }
       const remaining = CHAT_TURN_DEADLINE_MS - (Date.now() - turnStartMs);
       if (remaining <= 0) {
         state.stopReason = "turn_deadline";
@@ -574,27 +637,84 @@ export async function runChatTurn(
       steps += 1;
       messages.push({ role: "assistant", content: segment, toolCalls: calls });
       emit({ type: "status", threadId, messageId, status: "tool_running" });
-      for (const call of calls) {
-        if (Date.now() - turnStartMs >= CHAT_TURN_DEADLINE_MS) {
-          state.stopReason = "turn_deadline";
-          break;
+      // Execute this step's tool calls with bounded concurrency. Each worker checks
+      // the abort signal and the turn deadline BEFORE starting the next tool, so an
+      // aborted turn never starts remaining tools (in-flight ones finish). tool_start
+      // is emitted in `calls` order (index claiming happens before the first await);
+      // tool_result events are flushed in `calls` order as soon as the prefix settles.
+      const results: (ChatToolResult | null)[] = new Array(calls.length).fill(null);
+      const settled = new Array(calls.length).fill(false);
+      let nextIndex = 0;
+      let nextEmitIndex = 0;
+      const flushResults = (): void => {
+        while (nextEmitIndex < calls.length && settled[nextEmitIndex]) {
+          const index = nextEmitIndex;
+          const call = calls[index]!;
+          const result = results[index]!;
+          emit({
+            type: "tool_result",
+            threadId,
+            messageId,
+            tool: result.tool,
+            ok: result.ok,
+            summary: result.summary,
+            ...(result.errorCode ? { errorCode: result.errorCode } : {}),
+          });
+          nextEmitIndex += 1;
         }
-        emit({ type: "tool_start", threadId, messageId, tool: call.name, input: boundedToolInput(call.arguments) });
-        // executeChatTool rejects non-allowlisted tools (e.g. exec_shell) and fails
-        // closed on live agent tools when the thread does not allow them.
-        const result = await executeChatTool(toolCtx, { name: call.name, arguments: call.arguments });
-        emit({
-          type: "tool_result",
-          threadId,
-          messageId,
-          tool: result.tool,
-          ok: result.ok,
-          summary: result.summary,
-          ...(result.errorCode ? { errorCode: result.errorCode } : {}),
-        });
-        // Untrusted framing: redact + BEGIN/END UNTRUSTED INPUT before the LLM sees it.
-        const framed = formatUntrustedToolResult(call.name, result.output, { redactPii: privacy.redactPii });
-        messages.push({ role: "tool", toolCallId: call.id, toolName: call.name, content: framed.formatted });
+      };
+      const runWorker = async (): Promise<void> => {
+        while (true) {
+          if (signal.aborted) {
+            aborted = true;
+            return;
+          }
+          if (Date.now() - turnStartMs >= CHAT_TURN_DEADLINE_MS) {
+            state.stopReason = "turn_deadline";
+            return;
+          }
+          const index = nextIndex;
+          nextIndex += 1;
+          if (index >= calls.length) return;
+          const call = calls[index]!;
+          emit({ type: "tool_start", threadId, messageId, tool: call.name, input: boundedToolInput(call.arguments) });
+          // executeChatTool rejects non-allowlisted tools (e.g. exec_shell) and fails
+          // closed on live agent tools when the thread does not allow them.
+          const result = await executeChatTool(toolCtx, { name: call.name, arguments: call.arguments });
+          results[index] = result;
+          settled[index] = true;
+          flushResults();
+        }
+      };
+      const workerCount = Math.min(CHAT_TOOL_MAX_CONCURRENCY, calls.length);
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+
+      // Consume the results in deterministic `calls` order for the message list, tool
+      // trace, skills and citations, applying the per-turn tool-output budget.
+      for (let index = 0; index < calls.length; index += 1) {
+        const call = calls[index]!;
+        const result = results[index];
+        if (!result) continue; // abort/deadline hit before this tool started
+        const remainingBudget = CHAT_TURN_MAX_TOOL_OUTPUT_CHARS - toolOutputCharsUsed;
+        let framed: string;
+        if (remainingBudget <= 0) {
+          // Budget exhausted: insert a concise omission notice instead of raw output.
+          framed = formatUntrustedToolResult(
+            call.name,
+            "[TOOL OUTPUT OMITTED: per-turn tool-output budget exhausted]",
+            { redactPii: privacy.redactPii },
+          ).formatted;
+        } else {
+          // Below the minimum step budget, cap this result to what is left of the turn.
+          const maxChars = remainingBudget < CHAT_TURN_TOOL_OUTPUT_MIN_STEP_CHARS ? remainingBudget : undefined;
+          // Untrusted framing: redact + BEGIN/END UNTRUSTED INPUT before the LLM sees it.
+          framed = formatUntrustedToolResult(call.name, result.output, {
+            redactPii: privacy.redactPii,
+            ...(maxChars !== undefined ? { maxChars } : {}),
+          }).formatted;
+        }
+        toolOutputCharsUsed += framed.length;
+        messages.push({ role: "tool", toolCallId: call.id, toolName: call.name, content: framed });
         state.toolTrace.push({
           tool: result.tool,
           ok: result.ok,
@@ -609,7 +729,22 @@ export async function runChatTurn(
           state.citations.set(`${citation.kind}:${citation.id}`, citation);
         }
       }
+      if (aborted) break;
       if (state.stopReason === "turn_deadline") break;
+    }
+
+    // Abort-safe persistence: an aborted turn must not persist a partial/fallback
+    // assistant message and must not emit `assistant.chat.completed` — only the
+    // non-secret `assistant.chat.aborted` audit event, best-effort.
+    if (aborted || signal.aborted) {
+      await auditEvent(db, "assistant.chat.aborted", threadId, {
+        messageId,
+        providerId: conn.id,
+        model,
+        stopReason: state.stopReason,
+        toolCalls: state.toolTrace.length,
+      }).catch(() => {});
+      return;
     }
 
     // Redact the final assistant text again before persistence; never store raw echoes.
@@ -722,10 +857,37 @@ async function handleSendMessage(req: Request, db: SQL, rawId: string, deps: Cha
   if (!resolved.ok) return resolved.response;
   const { conn, model } = resolved;
 
-  // Persist the user message before the stream starts.
-  await appendChatMessage(db, { threadId: thread.id, role: "user", content: parsed.content });
+  // One streaming turn per thread: reject a concurrent send while a turn is already
+  // in flight for this threadId. The lock is released in the stream wrapper's
+  // `finally`, covering normal completion, abort, error and stream cancel.
+  if (inFlightThreadTurns.has(thread.id)) {
+    return apiError("A chat turn is already in progress for this thread", "thread_busy", 409);
+  }
+  inFlightThreadTurns.add(thread.id);
 
-  return sseResponse(req, (emit, signal) => runChatTurn(db, thread, conn, model, privacy, parsed.content, deps, emit, signal));
+  // Redact the user message BEFORE persisting it and BEFORE it enters any LLM prompt:
+  // secret-shaped tokens are always stripped, email/IP additionally when the workspace
+  // opted into `redact_pii`. Raw pasted secrets must never land in ai_chat_messages.
+  const redactedContent = redactText(parsed.content, {
+    redactEmail: privacy.redactPii,
+    redactIp: privacy.redactPii,
+  }).text;
+
+  // Persist the (redacted) user message before the stream starts.
+  try {
+    await appendChatMessage(db, { threadId: thread.id, role: "user", content: redactedContent });
+  } catch (error) {
+    inFlightThreadTurns.delete(thread.id);
+    throw error;
+  }
+
+  return sseResponse(req, async (emit, signal) => {
+    try {
+      await runChatTurn(db, thread, conn, model, privacy, redactedContent, deps, emit, signal);
+    } finally {
+      inFlightThreadTurns.delete(thread.id);
+    }
+  });
 }
 
 /**
