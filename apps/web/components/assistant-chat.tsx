@@ -12,6 +12,7 @@ import {
   updateChatThread,
 } from "../lib/api";
 import { streamChatMessage } from "../lib/assistant-stream";
+import { citationHref } from "../lib/citation-links";
 import { useWorkspace } from "../app/(workspace)/workspace";
 import { Badge, Button, ButtonLink, Field, Input, Notice, Panel, Select, Textarea } from "./ui";
 
@@ -41,19 +42,6 @@ const EMPTY_LIVE: LiveTurn = { status: "", content: "", toolTrace: [], skillsUse
 
 function shortId(id: string) {
   return id.replace(/-/g, "").slice(0, 8);
-}
-
-function citationHref(kind: ChatCitation["kind"]): string | null {
-  switch (kind) {
-    case "host": return "/hosts";
-    case "incident": return "/incidents";
-    case "memory": return "/memory";
-    case "skill": return "/skills";
-    case "drift": return "/drift";
-    case "alert": return "/incidents";
-    case "evidence": return "/incidents";
-    default: return null;
-  }
 }
 
 function usageLabel(usage: Record<string, number> | null): string | null {
@@ -108,7 +96,7 @@ function Citations({ citations }: { citations: ChatCitation[] | null }) {
   return (
     <div className="assistant-citations" aria-label="Citations">
       {citations.map((citation, index) => {
-        const href = citationHref(citation.kind);
+        const href = citationHref(citation);
         const label = `${citation.kind} ${shortId(citation.id)}${citation.label ? ` · ${citation.label}` : ""}`;
         return href
           ? <Link key={`${citation.kind}:${citation.id}:${index}`} className="assistant-citation" href={href}>{label}</Link>

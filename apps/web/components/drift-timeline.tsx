@@ -6,6 +6,7 @@ import { AsciiLoading } from "./ascii-card-reveal";
 import { Badge, Button, Input, Notice, Panel, Select } from "./ui";
 import { WorkspaceIcon } from "./workspace-shell";
 import { ApiError, getDriftDetail, getDriftTimeline } from "../lib/api";
+import { useCitationParam } from "../lib/use-citation-param";
 
 type DriftTimelineProps = {
   hosts: Host[];
@@ -45,6 +46,16 @@ export function DriftTimeline({ hosts, onOpenIncident, onViewIncidents, onRefres
   const [detailError, setDetailError] = useState("");
   const [showUnified, setShowUnified] = useState(false);
   const reads = useRef<AbortController | null>(null);
+  // Citation deep link (`/drift?drift=<id>`): pre-select the drift entry once it loads.
+  const driftParam = useCitationParam("drift");
+  const appliedDriftParam = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!driftParam || appliedDriftParam.current === driftParam) return;
+    if (!entries?.some(entry => entry.id === driftParam)) return;
+    appliedDriftParam.current = driftParam;
+    setSelected(driftParam);
+  }, [driftParam, entries]);
 
   // Debounce the free-text path filter so typing does not spam the API.
   useEffect(() => {

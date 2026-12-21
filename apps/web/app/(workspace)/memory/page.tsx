@@ -1,9 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AsciiLoading } from "../../../components/ascii-card-reveal";
 import { Badge, Button, Field, Input, Notice, Panel, Select } from "../../../components/ui";
 import { listMemories, mergeMemories, type IncidentMemoryRecord } from "../../../lib/api";
+import { useCitationParam } from "../../../lib/use-citation-param";
 import { WorkspaceHeader } from "../workspace-header";
 
 type MemoryRead = { records: IncidentMemoryRecord[]; error?: never } | { records?: never; error: string };
@@ -20,6 +21,16 @@ export default function MemoryPage() {
   const [confirming, setConfirming] = useState<string | null>(null);
   const [merging, setMerging] = useState(false);
   const [mergeError, setMergeError] = useState("");
+  // Citation deep link (`/memory?memory=<id>`): scroll to and highlight the card.
+  const memoryParam = useCitationParam("memory");
+  const [highlightedMemory, setHighlightedMemory] = useState<string | null>(null);
+  const memoryRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const highlightTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const appliedMemoryParam = useRef<string | null>(null);
+
+  useEffect(() => () => {
+    if (highlightTimer.current) clearTimeout(highlightTimer.current);
+  }, []);
 
   const load = useCallback((q: string, signal: AbortSignal) => {
     return listMemories(q, signal)
@@ -53,6 +64,24 @@ export default function MemoryPage() {
 
   const records = memoryRead?.records;
 
+  // Citation deep link (`/memory?memory=<id>`): scroll to and highlight the card once.
+  useEffect(() => {
+    if (!memoryParam) {
+      appliedMemoryParam.current = null;
+      return;
+    }
+    if (appliedMemoryParam.current === memoryParam) return;
+    if (!records || !records.some(m => m.id === memoryParam)) return;
+    const card = memoryRefs.current.get(memoryParam);
+    if (!card) return;
+    appliedMemoryParam.current = memoryParam;
+    setHighlightedMemory(memoryParam);
+    card.scrollIntoView({ behavior: "smooth", block: "center" });
+    card.focus({ preventScroll: true });
+    if (highlightTimer.current) clearTimeout(highlightTimer.current);
+    highlightTimer.current = setTimeout(() => setHighlightedMemory(current => (current === memoryParam ? null : current)), 2600);
+  }, [memoryParam, records]);
+
   return <>
     <WorkspaceHeader title="Incident memory" description="Human-confirmed resolutions from previous investigations." />
     <Panel role="region" aria-labelledby="memory-title">
@@ -69,7 +98,12 @@ export default function MemoryPage() {
             const sources = m.sources ?? [];
             const others = records.filter(r => r.id !== m.id);
             const targetId = mergeTarget[m.id] ?? "";
-            return <div key={m.id} className="memory">
+            return <div
+              key={m.id}
+              ref={card => { if (card) memoryRefs.current.set(m.id, card); else memoryRefs.current.delete(m.id); }}
+              tabIndex={-1}
+              className={`memory${highlightedMemory === m.id ? " memory--highlighted" : ""}`}
+            >
               <div className="memory-badges">
                 <Badge tone="success">Human-confirmed prior</Badge>
                 {m.occurrence_count > 1 && <Badge tone="info">Confirmed {m.occurrence_count} times</Badge>}
