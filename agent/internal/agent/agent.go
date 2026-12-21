@@ -471,10 +471,21 @@ func EnrollOnly() error {
 	return err
 }
 
-func startTelemetrySampler(ctx context.Context, cfg config, sampler *cpuSampler, queue *diskQueue, notify chan<- struct{}) {
+// startTelemetrySampler queues an initial sample synchronously and then samples on
+// cfg.Interval until ctx is cancelled or the returned stop function is called. Calling
+// stop cancels the sampler and waits for the background goroutine to finish any
+// in-flight disk write before returning.
+func startTelemetrySampler(ctx context.Context, cfg config, sampler *cpuSampler, queue *diskQueue, notify chan<- struct{}) func() {
+	samplerCtx, cancel := context.WithCancel(ctx)
 	pushSample := func() bool {
+		if samplerCtx.Err() != nil {
+			return false
+		}
 		t, ok := sample(cfg, sampler)
 		if !ok {
+			return false
+		}
+		if samplerCtx.Err() != nil {
 			return false
 		}
 		if err := queue.push(t); err != nil {
@@ -493,18 +504,27 @@ func startTelemetrySampler(ctx context.Context, cfg config, sampler *cpuSampler,
 	if !pushSample() {
 		pushSample()
 	}
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		tick := time.NewTicker(cfg.Interval)
 		defer tick.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-samplerCtx.Done():
 				return
 			case <-tick.C:
+				if samplerCtx.Err() != nil {
+					return
+				}
 				pushSample()
 			}
 		}
 	}()
+	return func() {
+		cancel()
+		<-done
+	}
 }
 
 func Run() error {
@@ -532,7 +552,8 @@ func RunContext(ctx context.Context) error {
 		queue = openMemoryQueue(cfg.MaxQueueEntries, cfg.MaxQueueAge)
 	}
 	notify := make(chan struct{}, 1)
-	startTelemetrySampler(ctx, cfg, sampler, queue, notify)
+	stopSampler := startTelemetrySampler(ctx, cfg, sampler, queue, notify)
+	defer stopSampler()
 	dialer, err := websocketDialer()
 	if err != nil {
 		return err
@@ -634,6 +655,9 @@ func runScheduler(ctx context.Context, cancel context.CancelFunc, ws *websocket.
 		return false
 	}
 	for i := range tasks {
+		if ctx.Err() != nil {
+			return
+		}
 		if !fire(&tasks[i]) {
 			return
 		}
@@ -666,6 +690,9 @@ func runScheduler(ctx context.Context, cancel context.CancelFunc, ws *websocket.
 				default:
 				}
 			}
+			if ctx.Err() != nil {
+				return
+			}
 			for i := range tasks {
 				if tasks[i].capability != "telemetry" {
 					continue
@@ -676,6 +703,9 @@ func runScheduler(ctx context.Context, cancel context.CancelFunc, ws *websocket.
 				scheduleNext(&tasks[i], time.Now())
 			}
 		case <-timer.C:
+			if ctx.Err() != nil {
+				return
+			}
 			now = time.Now()
 			for i := range tasks {
 				if tasks[i].next.After(now) {
@@ -711,6 +741,12 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 		connGen = queue.beginConnection()
 		defer queue.endConnection(connGen)
 	}
+	var bgWG sync.WaitGroup
+	defer func() {
+		cancel()
+		_ = ws.Close()
+		bgWG.Wait()
+	}()
 	confirmQueue := func() {
 		if queue == nil {
 			return
@@ -736,7 +772,9 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 		return ws.SetReadDeadline(time.Now().Add(pongWait))
 	})
 	// Send pings on a ticker so a silent partition fails the read deadline within ~pongWait.
+	bgWG.Add(1)
 	go func() {
+		defer bgWG.Done()
 		tick := time.NewTicker(pingPeriod)
 		defer tick.Stop()
 		for {
@@ -744,6 +782,9 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 			case <-ctx.Done():
 				return
 			case <-tick.C:
+				if ctx.Err() != nil {
+					return
+				}
 				if err := conn.ping(); err != nil {
 					log.Printf("ping failed: %v", err)
 					cancel()
@@ -871,7 +912,11 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 			},
 		},
 	}
-	go runScheduler(ctx, cancel, ws, caps, tasks, notify)
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		runScheduler(ctx, cancel, ws, caps, tasks, notify)
+	}()
 	for {
 		var envelope struct {
 			Type             string   `json:"type"`

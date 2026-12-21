@@ -464,13 +464,14 @@ func TestTelemetrySamplerQueuesSamplesWhileOffline(t *testing.T) {
 	notify := make(chan struct{}, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	startTelemetrySampler(ctx, cfg, newCPUSampler(proc), queue, notify)
+	stop := startTelemetrySampler(ctx, cfg, newCPUSampler(proc), queue, notify)
+	defer stop()
 
 	deadline := time.Now().Add(2 * time.Second)
 	for queue.len() < 2 && time.Now().Before(deadline) {
 		time.Sleep(15 * time.Millisecond)
 	}
-	cancel()
+	stop()
 	if queue.len() < 2 {
 		t.Fatalf("expected offline sampler to queue >=2 samples, got %d", queue.len())
 	}
@@ -483,6 +484,47 @@ func TestTelemetrySamplerQueuesSamplesWhileOffline(t *testing.T) {
 	}
 }
 
+func TestTelemetrySamplerStopWaitsForExitAndHaltsWrites(t *testing.T) {
+	dir := t.TempDir()
+	proc := filepath.Join(dir, "proc")
+	writeProcFixtures(t, proc)
+	path := filepath.Join(dir, "queue.jsonl")
+	queue, err := openQueue(path, 100, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config{
+		ProcRoot: proc,
+		DiskPath: dir,
+		Interval: 5 * time.Millisecond,
+	}
+	stop := startTelemetrySampler(context.Background(), cfg, newCPUSampler(proc), queue, make(chan struct{}, 1))
+	defer stop()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for queue.len() < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	stop()
+	// Calling stop again must be safe and non-blocking.
+	stop()
+
+	afterStop := queue.len()
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if got := queue.len(); got != afterStop {
+		t.Fatalf("sampler kept queueing after stop: before=%d after=%d", afterStop, got)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("sampler wrote queue file after stop: err=%v", err)
+	}
+	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("sampler left temporary queue file after stop: err=%v", err)
+	}
+}
+
 func TestTelemetrySamplerQueuesRealSampleBeforeInterval(t *testing.T) {
 	dir := t.TempDir()
 	proc := filepath.Join(dir, "proc")
@@ -491,7 +533,8 @@ func TestTelemetrySamplerQueuesRealSampleBeforeInterval(t *testing.T) {
 	cfg := config{ProcRoot: proc, DiskPath: dir, Interval: time.Hour}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	startTelemetrySampler(ctx, cfg, newCPUSampler(proc), queue, make(chan struct{}, 1))
+	stop := startTelemetrySampler(ctx, cfg, newCPUSampler(proc), queue, make(chan struct{}, 1))
+	defer stop()
 	if got := queue.len(); got != 1 {
 		t.Fatalf("startup must queue the post-prime sample before the interval, got %d", got)
 	}
@@ -503,7 +546,8 @@ func TestTelemetrySamplerSkipsUnreadableProc(t *testing.T) {
 	cfg := config{ProcRoot: empty, DiskPath: empty, Interval: time.Hour}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	startTelemetrySampler(ctx, cfg, newCPUSampler(empty), queue, make(chan struct{}, 1))
+	stop := startTelemetrySampler(ctx, cfg, newCPUSampler(empty), queue, make(chan struct{}, 1))
+	defer stop()
 	if got := queue.len(); got != 0 {
 		t.Fatalf("unreadable probes must not queue a sample, got %d", got)
 	}
