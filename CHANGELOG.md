@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.8.0](https://github.com/kuenobaikbanget/opspilot/compare/v0.7.0...v0.8.0) (2026-12-21)
+
+
+### Features
+
+* **web:** deep-link assistant citations to cited fleet items ([8706329](https://github.com/kuenobaikbanget/opspilot/commit/87063296a622fe5abf24ac86bc26ec2a1c9d76f5))
+* **web:** deep-link assistant citations to the cited fleet items ([62119ba](https://github.com/kuenobaikbanget/opspilot/commit/62119ba9f7bb5cd881d6e92c2373ab85fcc95da0))
+
+
+### Bug Fixes
+
+* **agent:** stop and join telemetry sampler and connection goroutines on shutdown ([2c71911](https://github.com/kuenobaikbanget/opspilot/commit/2c719114c1c06da7969904f2639d39267c1228c6))
+* **hub:** audit provider stream aborts as assistant.chat.aborted ([2514eae](https://github.com/kuenobaikbanget/opspilot/commit/2514eae343c9a4a5bb73f1723a431dfc6393601e))
+* **hub:** harden assistant chat orchestrator and add descending chat history index ([5ee1bc0](https://github.com/kuenobaikbanget/opspilot/commit/5ee1bc09aae667a19eca3f90b003666841191356))
+* **hub:** harden assistant chat orchestrator and add descending chat history index ([7f693a0](https://github.com/kuenobaikbanget/opspilot/commit/7f693a0b09beb118afe9bb3b81e29c69cf36e332))
+* **web:** guard citation deep-link effects against relocking and premature abort ([f0b59ea](https://github.com/kuenobaikbanget/opspilot/commit/f0b59ea8e142c7de40fff9864492f8cf158c5418))
+
 ## [0.7.0](https://github.com/kuenobaikbanget/opspilot/compare/v0.6.0...v0.7.0) (2026-12-18)
 
 
