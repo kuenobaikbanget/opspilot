@@ -97,7 +97,15 @@ func TestHostSignalsSchedulerEmitsOnlyAfterNegotiation(t *testing.T) {
 		},
 	}}
 	recorder := newWSRecorder(t)
-	go runScheduler(ctx, cancel, dial(t, recorder.server), caps, tasks, nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runScheduler(ctx, cancel, dial(t, recorder.server), caps, tasks, nil)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
 	time.Sleep(40 * time.Millisecond)
 	if runs.Load() != 0 {
 		t.Fatalf("unacked agent emitted host_signals: %d", runs.Load())
