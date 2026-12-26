@@ -2,6 +2,7 @@ import { ALLOWED_TOOLS, type DiagnosticTool } from "./diagnostic-tools";
 
 export * from "./drift";
 export * from "./notifications";
+export * from "./security";
 
 /** Maximum permitted WebSocket frame payload size in bytes. */
 export const MAX_WS_MESSAGE_BYTES = 64 * 1024;
@@ -394,10 +395,12 @@ export const MIN_PROTOCOL_VERSION = 1;
  * `workloads` is opt-in and sits immediately before `config_diffs`: agents advertise it
  * only when OPSPILOT_WORKLOADS_DOCKER or OPSPILOT_WORKLOADS_SYSTEMD is true. `config_diffs`
  * is opt-in: agents only advertise it when OPSPILOT_CONFIG_DIFFS=true. `host_signals` is
- * always advertised and stays silent until hello_ack includes it. Older agents that never
- * advertise a name keep working. Hello ignores unknown names; enrollment rejects them.
+ * always advertised and stays silent until hello_ack includes it. `security_events` is
+ * opt-in (ack-gated like `config_diffs`): the Hub ignores `security_events` frames from
+ * agents that never negotiated it. Older agents that never advertise a name keep working.
+ * Hello ignores unknown names; enrollment rejects them.
  */
-export const AGENT_CAPABILITIES = ["telemetry", "systemd_status", "diagnostics", "workloads", "config_diffs", "host_signals"] as const;
+export const AGENT_CAPABILITIES = ["telemetry", "systemd_status", "diagnostics", "workloads", "config_diffs", "host_signals", "security_events"] as const;
 
 /** Union of advertised agent capability names. */
 export type AgentCapability = (typeof AGENT_CAPABILITIES)[number];

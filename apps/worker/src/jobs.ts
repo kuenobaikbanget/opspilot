@@ -648,6 +648,7 @@ export function operationalRetentionConfig() {
     auditDays: retentionDays("AUDIT_RETENTION_DAYS", 90),
     configSnapshotDays: retentionDays("CONFIG_SNAPSHOT_RETENTION_DAYS", 90),
     evidenceDays: retentionDays("EVIDENCE_RETENTION_DAYS", 90),
+    securityEventDays: retentionDays("SECURITY_EVENT_RETENTION_DAYS", 30),
   };
 }
 
@@ -669,9 +670,12 @@ export function operationalRetentionConfig() {
  *    EXCEPT any row whose incident is still unresolved (incidents.status != 'resolved')
  *    or that has a non-terminal investigation (queued/running) — evidence belonging to
  *    an open investigation is never pruned (guard indexes from migration 022).
+ *  - `security_events`: rows older than SECURITY_EVENT_RETENTION_DAYS (default 30,
+ *    clamped 7..3650) EXCEPT rows linked to an unresolved incident — escalated security
+ *    evidence is kept while its incident is open (migration 025).
  */
 export async function runOperationalRetention(db: SQL): Promise<boolean> {
-  const { auditDays, configSnapshotDays, evidenceDays } = operationalRetentionConfig();
+  const { auditDays, configSnapshotDays, evidenceDays, securityEventDays } = operationalRetentionConfig();
 
   // Single bounded statements; counts come from CTEs so no row payloads are materialized.
   const [sessions] = await db<{ n: number }[]>`WITH deleted AS (
@@ -738,11 +742,19 @@ export async function runOperationalRetention(db: SQL): Promise<boolean> {
         AND NOT EXISTS (SELECT 1 FROM investigations v WHERE v.incident_id = e.incident_id AND v.status IN ('queued','running'))
       RETURNING 1
     ) SELECT COUNT(*)::int AS n FROM deleted`;
+  const [securityEvents] = await db<{ n: number }[]>`WITH deleted AS (
+      DELETE FROM security_events se
+      WHERE se.observed_at < NOW() - make_interval(days => ${securityEventDays})
+        -- Retention guard: security events linked to an unresolved incident are kept
+        -- while that incident is open (migration 025).
+        AND NOT EXISTS (SELECT 1 FROM incidents i WHERE i.id = se.incident_id AND i.status <> 'resolved')
+      RETURNING 1
+    ) SELECT COUNT(*)::int AS n FROM deleted`;
 
   const removed =
     (sessions?.n ?? 0) + (audit?.n ?? 0) + (snapshots?.n ?? 0) +
     (rateWindows?.n ?? 0) + (replayRows?.n ?? 0) + (transportRows?.n ?? 0) +
-    (evidence?.n ?? 0);
+    (evidence?.n ?? 0) + (securityEvents?.n ?? 0);
   if (removed > 0) {
     console.log(
       "Operational retention pruned",
@@ -752,7 +764,8 @@ export async function runOperationalRetention(db: SQL): Promise<boolean> {
       rateWindows?.n ?? 0, "rate-limit windows,",
       replayRows?.n ?? 0, "replay rows,",
       transportRows?.n ?? 0, "transport sessions,",
-      evidence?.n ?? 0, "evidence rows",
+      evidence?.n ?? 0, "evidence rows,",
+      securityEvents?.n ?? 0, "security events",
     );
   }
   return removed > 0;

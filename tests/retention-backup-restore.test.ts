@@ -149,8 +149,9 @@ test("operational retention windows default to 90d and clamp to 7..3650", () => 
   delete process.env.AUDIT_RETENTION_DAYS;
   delete process.env.CONFIG_SNAPSHOT_RETENTION_DAYS;
   delete process.env.EVIDENCE_RETENTION_DAYS;
+  delete process.env.SECURITY_EVENT_RETENTION_DAYS;
   expect(retentionDays("AUDIT_RETENTION_DAYS", 90)).toBe(90);
-  expect(operationalRetentionConfig()).toEqual({ auditDays: 90, configSnapshotDays: 90, evidenceDays: 90 });
+  expect(operationalRetentionConfig()).toEqual({ auditDays: 90, configSnapshotDays: 90, evidenceDays: 90, securityEventDays: 30 });
   process.env.AUDIT_RETENTION_DAYS = "not-a-number";
   expect(retentionDays("AUDIT_RETENTION_DAYS", 90)).toBe(90);
   process.env.AUDIT_RETENTION_DAYS = "1";
@@ -160,12 +161,14 @@ test("operational retention windows default to 90d and clamp to 7..3650", () => 
   process.env.AUDIT_RETENTION_DAYS = "45";
   process.env.CONFIG_SNAPSHOT_RETENTION_DAYS = "60";
   process.env.EVIDENCE_RETENTION_DAYS = "30";
-  expect(operationalRetentionConfig()).toEqual({ auditDays: 45, configSnapshotDays: 60, evidenceDays: 30 });
+  process.env.SECURITY_EVENT_RETENTION_DAYS = "14";
+  expect(operationalRetentionConfig()).toEqual({ auditDays: 45, configSnapshotDays: 60, evidenceDays: 30, securityEventDays: 14 });
   process.env.EVIDENCE_RETENTION_DAYS = "0";
   expect(retentionDays("EVIDENCE_RETENTION_DAYS", 90)).toBe(7); // clamped up to the minimum
   delete process.env.AUDIT_RETENTION_DAYS;
   delete process.env.CONFIG_SNAPSHOT_RETENTION_DAYS;
   delete process.env.EVIDENCE_RETENTION_DAYS;
+  delete process.env.SECURITY_EVENT_RETENTION_DAYS;
 });
 
 integration("operational retention prunes sessions, audit events and superseded config snapshots but keeps protected rows", async () => {

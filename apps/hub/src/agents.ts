@@ -6,6 +6,7 @@ import {
   MAX_CONFIG_SNAPSHOT_BYTES,
   MAX_HOST_SIGNALS_BYTES,
   MAX_QUEUED_TELEMETRY_AGE_MS,
+  MAX_SECURITY_EVENTS_BYTES,
   MAX_SYSTEMD_REPORT_BYTES,
   MAX_TELEMETRY_AGE_MS,
   MAX_WS_MESSAGE_BYTES,
@@ -27,6 +28,7 @@ import {
   parseDiagnosticResult,
   parseFrameEnvelope,
   parseHostSignals,
+  parseSecurityEventsFrame,
   parseSystemdReport,
   parseTelemetry,
   parseWorkloadInventory,
@@ -41,6 +43,7 @@ import { recordConfigTransition, type ConfigTransitionOptions } from "./drift";
 import { invalid, j, urlUUID } from "./http";
 import { checkThresholds, addEvidence } from "./incidents";
 import { storeHostSignals } from "./host-signals";
+import { recordAgentSecurityEvents } from "./security";
 import { storeSystemdReport } from "./systemd";
 import { storeWorkloadInventory } from "./workloads";
 import {
@@ -61,6 +64,8 @@ export type SocketData = {
   expiresAtMs: number;
   /** Wire protocol version for this session (from agent record / hello; undefined for legacy). */
   protocolVersion?: number;
+  /** Negotiated capabilities for this session (from the agent record, refreshed on hello). */
+  capabilities?: AgentCapability[];
 };
 
 /** Re-exported so the HTTP upgrade path can size new transport sessions. */
@@ -247,7 +252,7 @@ export async function enrollAgent(
  */
 export async function authenticateAgentSession(
   req: Request,
-): Promise<{ agentId: string; protocolVersion: number | null } | null> {
+): Promise<{ agentId: string; protocolVersion: number | null; capabilities: AgentCapability[] } | null> {
   const id = req.headers.get("x-opspilot-agent-id") || "";
   const bearer = req.headers.get("authorization") || "";
   if (
@@ -258,8 +263,8 @@ export async function authenticateAgentSession(
   }
 
   const rows =
-    await db<{ id: string; token_hash: string; revoked_at: Date | null; protocol_version: number | null }[]>`
-      SELECT id,token_hash,revoked_at,protocol_version FROM agents WHERE id=${id}`;
+    await db<{ id: string; token_hash: string; revoked_at: Date | null; protocol_version: number | null; capabilities: AgentCapability[] }[]>`
+      SELECT id,token_hash,revoked_at,protocol_version,capabilities FROM agents WHERE id=${id}`;
   const row = rows[0];
   if (!row || row.revoked_at !== null) {
     return null;
@@ -269,7 +274,11 @@ export async function authenticateAgentSession(
   if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
     return null;
   }
-  return { agentId: row.id, protocolVersion: row.protocol_version };
+  return {
+    agentId: row.id,
+    protocolVersion: row.protocol_version,
+    capabilities: Array.isArray(row.capabilities) ? row.capabilities : [],
+  };
 }
 
 export async function authenticateAgent(req: Request): Promise<string | null> {
@@ -452,6 +461,7 @@ export async function socketMessage(
     if (!hello || connections.get(agentId) !== ws) return;
     ws.data.protocolVersion = Math.max(ws.data.protocolVersion ?? 0, hello.protocolVersion);
     const negotiated = negotiateCapabilities(hello.capabilities);
+    ws.data.capabilities = negotiated;
     await db`UPDATE agents SET version=${hello.agentVersion},protocol_version=${hello.protocolVersion},capabilities=${capsLiteral(negotiated)}::text[],last_seen_at=NOW() WHERE id=${agentId}`;
     const ack: HelloAck = { type: "hello_ack", protocolVersion: PROTOCOL_VERSION, capabilities: negotiated };
     ws.send(JSON.stringify(ack));
@@ -500,6 +510,20 @@ export async function socketMessage(
         : { frameStatus: "hash_only", unavailableReason: parsed.unavailableReason };
       const content = parsed.status === "redacted_snapshot" ? parsed.contentRedacted : null;
       await recordConfigTransition(agentId, parsed.filePath, parsed.checksumSha256, content, options);
+    } finally {
+      writingFrames.delete(key);
+    }
+  } else if (frame.type === "security_events") {
+    // Opt-in ack-gated capability: frames from agents that never negotiated
+    // `security_events` are ignored (same opt-in model as config_diffs).
+    const key = frameKey(agentId, "security_events");
+    if (bytes > MAX_SECURITY_EVENTS_BYTES || connections.get(agentId) !== ws || writingFrames.has(key)) return;
+    if (!ws.data.capabilities?.includes("security_events")) return;
+    const parsed = parseSecurityEventsFrame(frame);
+    if (!parsed) return;
+    writingFrames.add(key);
+    try {
+      await recordAgentSecurityEvents(agentId, parsed.events);
     } finally {
       writingFrames.delete(key);
     }
