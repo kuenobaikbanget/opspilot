@@ -508,25 +508,53 @@ async function securitySummary(req: Request): Promise<Response> {
 
 async function escalateSecurityEventRoute(id: string): Promise<Response> {
   if (!urlUUID(id)) return invalid("Invalid security event id");
-  const rows = await db<SecurityEventRow[]>`SELECT ${db.unsafe(SECURITY_EVENT_COLUMNS)} FROM security_events WHERE id=${id}`;
-  const row = rows[0];
-  if (!row) return invalid("Security event not found", 404);
-  if (row.incident_id !== null) {
-    // Idempotent: an already-escalated event returns its existing incident.
-    const response: EscalateSecurityEventResponse = { ok: true, id: row.id, incident_id: row.incident_id, created: false };
-    return j(response);
-  }
-  if (row.agent_id === null) {
-    return apiError(
-      "Hub-level security events cannot be escalated to a host incident (incidents require an agent)",
-      "not_escalatable",
-      400,
-    );
-  }
   try {
-    const stored: StoredSecurityEvent = { id: row.id, summary: row.summary, details: parseDetails(row.details) };
-    const incidentId = await escalateHostSecurityEvent(stored, rowToNewEvent(row), db, false);
-    const response: EscalateSecurityEventResponse = { ok: true, id: row.id, incident_id: incidentId, created: true };
+    const outcome = await db.begin(async (tx): Promise<
+      | { kind: "not_found" }
+      | { kind: "not_escalatable" }
+      | { kind: "existing"; id: string; incidentId: string }
+      | { kind: "created"; id: string; incidentId: string }
+    > => {
+      const rows = await tx<SecurityEventRow[]>`SELECT
+          id,agent_id,source,category,severity,rule_name,src_ip,target_service,event_count,window_seconds,summary,details,incident_id,observed_at,created_at
+        FROM security_events WHERE id=${id} FOR UPDATE`;
+      const row = rows[0];
+      if (!row) return { kind: "not_found" };
+      if (row.incident_id !== null) {
+        // Idempotent: an already-escalated event returns its existing incident.
+        return { kind: "existing", id: row.id, incidentId: row.incident_id };
+      }
+      if (row.agent_id === null) {
+        return { kind: "not_escalatable" };
+      }
+      const stored: StoredSecurityEvent = { id: row.id, summary: row.summary, details: parseDetails(row.details) };
+      const incidentId = await escalateHostSecurityEvent(stored, rowToNewEvent(row), tx, false);
+      return { kind: "created", id: row.id, incidentId };
+    });
+
+    if (outcome.kind === "not_found") return invalid("Security event not found", 404);
+    if (outcome.kind === "not_escalatable") {
+      return apiError(
+        "Hub-level security events cannot be escalated to a host incident (incidents require an agent)",
+        "not_escalatable",
+        400,
+      );
+    }
+    if (outcome.kind === "existing") {
+      const response: EscalateSecurityEventResponse = {
+        ok: true,
+        id: outcome.id,
+        incident_id: outcome.incidentId,
+        created: false,
+      };
+      return j(response);
+    }
+    const response: EscalateSecurityEventResponse = {
+      ok: true,
+      id: outcome.id,
+      incident_id: outcome.incidentId,
+      created: true,
+    };
     return j(response, 201);
   } catch (error) {
     console.error("security event escalation failed", error);

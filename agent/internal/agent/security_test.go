@@ -479,6 +479,7 @@ func newTestCrowdSec(t *testing.T, handler http.HandlerFunc) (*crowdsecCollector
 func TestCrowdSecMappingAndCursorDedup(t *testing.T) {
 	var requests int
 	var sawKey bool
+	var sawSince []string
 	c, server := newTestCrowdSec(t, func(w http.ResponseWriter, r *http.Request) {
 		requests++
 		if r.URL.Path != "/v1/alerts" {
@@ -487,6 +488,7 @@ func TestCrowdSecMappingAndCursorDedup(t *testing.T) {
 		if r.Header.Get("X-Api-Key") == "test-api-key" {
 			sawKey = true
 		}
+		sawSince = append(sawSince, r.URL.Query().Get("since"))
 		w.Header().Set("Content-Type", "application/json")
 		switch requests {
 		case 1:
@@ -545,6 +547,116 @@ func TestCrowdSecMappingAndCursorDedup(t *testing.T) {
 	// Third poll: nothing new.
 	if events := c.collect(); len(events) != 0 {
 		t.Fatalf("empty poll must emit nothing, got %d", len(events))
+	}
+	for i, s := range sawSince {
+		d, err := time.ParseDuration(s)
+		if err != nil {
+			t.Fatalf("poll %d ?since=%q must be a valid Go duration: %v", i+1, s, err)
+		}
+		if d < 30*time.Second {
+			t.Fatalf("poll %d ?since=%s must cover the 30s interval", i+1, d)
+		}
+	}
+}
+
+func TestCrowdSecSinceQueryDurationWindow(t *testing.T) {
+	now := fixedSecurityTime()
+	var gotSince []string
+	c, server := newTestCrowdSec(t, func(w http.ResponseWriter, r *http.Request) {
+		gotSince = append(gotSince, r.URL.Query().Get("since"))
+		fmt.Fprint(w, "[]")
+	})
+	defer server.Close()
+	c.now = func() time.Time { return now }
+
+	// Poll 1: initial poll uses interval (30s) + overlap.
+	c.collect()
+	// Advance clock by a non-integer duration > interval (45.2s) before poll 2.
+	now = now.Add(45*time.Second + 200*time.Millisecond)
+	c.collect()
+
+	if len(gotSince) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(gotSince))
+	}
+	d1, err := time.ParseDuration(gotSince[0])
+	if err != nil || d1 < 30*time.Second {
+		t.Fatalf("poll 1 ?since=%q -> (%v, %v), want valid duration >= 30s", gotSince[0], d1, err)
+	}
+	d2, err := time.ParseDuration(gotSince[1])
+	if err != nil || d2 < 46*time.Second {
+		t.Fatalf("poll 2 ?since=%q -> (%v, %v), want valid duration >= 46s covering 45.2s", gotSince[1], d2, err)
+	}
+}
+
+func TestCrowdSecPaginationDrainWhenTruncated(t *testing.T) {
+	t0 := fixedSecurityTime()
+	now := t0
+	// 100 alerts all created before t0 (at t0 - 10s), exceeding maxSecurityCrowdSecPerPoll (64).
+	alertTime := t0.Add(-10 * time.Second)
+	var seenSince []time.Duration
+
+	c, server := newTestCrowdSec(t, func(w http.ResponseWriter, r *http.Request) {
+		d, err := time.ParseDuration(r.URL.Query().Get("since"))
+		if err != nil {
+			t.Errorf("invalid ?since=%q: %v", r.URL.Query().Get("since"), err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		seenSince = append(seenSince, d)
+		// Simulate LAPI filtering alerts with created_at >= now - d.
+		if alertTime.Before(now.Add(-d)) {
+			fmt.Fprint(w, "[]")
+			return
+		}
+		var b strings.Builder
+		b.WriteByte('[')
+		for i := 1; i <= 100; i++ {
+			if i > 1 {
+				b.WriteByte(',')
+			}
+			// Distinct IP per alert so aggregation doesn't collapse them.
+			ip := fmt.Sprintf("192.0.2.%d", i)
+			b.WriteString(crowdsecAlertJSON(i, "http-probing", 1, ip, ""))
+		}
+		b.WriteByte(']')
+		fmt.Fprint(w, b.String())
+	})
+	defer server.Close()
+	c.now = func() time.Time { return now }
+
+	// Poll 1 at t0: returns 100 fresh alerts, truncated to 64. lastPoll must stay anchored
+	// before t0 so alerts 65..100 (created at t0-10s) remain in ?since= on poll 2.
+	events1 := c.collect()
+	if len(events1) != maxSecurityCrowdSecPerPoll {
+		t.Fatalf("poll 1 emitted %d events, want %d", len(events1), maxSecurityCrowdSecPerPoll)
+	}
+	if c.maxID != maxSecurityCrowdSecPerPoll {
+		t.Fatalf("poll 1 maxID = %d, want %d", c.maxID, maxSecurityCrowdSecPerPoll)
+	}
+
+	// Poll 2 at t0 + 60s: ?since= must still reach back past alertTime (t0 - 10s), i.e. >= 70s,
+	// draining alerts 65..100.
+	now = t0.Add(60 * time.Second)
+	events2 := c.collect()
+	if len(events2) != 100-maxSecurityCrowdSecPerPoll {
+		t.Fatalf("poll 2 emitted %d events, want %d (alerts 65..100 were lost!)", len(events2), 100-maxSecurityCrowdSecPerPoll)
+	}
+	if c.maxID != 100 {
+		t.Fatalf("poll 2 maxID = %d, want 100", c.maxID)
+	}
+	if len(seenSince) < 2 || seenSince[1] < 70*time.Second {
+		t.Fatalf("poll 2 ?since=%v must reach back to before t0", seenSince)
+	}
+
+	// Poll 3 at t0 + 90s: backlog drained on poll 2, so lastPoll advanced to t0 + 60s
+	// and ?since= returns to the normal ~30s window.
+	now = t0.Add(90 * time.Second)
+	events3 := c.collect()
+	if len(events3) != 0 {
+		t.Fatalf("poll 3 expected 0 events after drain, got %d", len(events3))
+	}
+	if len(seenSince) != 3 || seenSince[2] > 35*time.Second {
+		t.Fatalf("poll 3 ?since=%v should reset to ~30s after backlog drains", seenSince[2])
 	}
 }
 

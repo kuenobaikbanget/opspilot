@@ -453,6 +453,24 @@ integration("security events: hub auth recording, capability-gated ingestion, es
       expect(escalated2.created).toBe(false);
       expect(escalated2.incident_id).toBe(escalated1.incident_id);
 
+      // Concurrent escalation requests serialize on FOR UPDATE and create exactly one incident.
+      const mediumRow = (await db<{ id: string; incident_id: string | null }[]>`
+        SELECT id,incident_id FROM security_events WHERE rule_name='medium_event'`)[0];
+      expect(mediumRow.incident_id).toBeNull();
+      const incidentsBeforeRace = await incidentCount();
+      const raceResponses = await Promise.all(
+        Array.from({ length: 5 }, () => api(`/api/security/events/${mediumRow.id}/escalate`, "POST", {})),
+      );
+      const raceBodies = await Promise.all(raceResponses.map(async (res) => ({ status: res.status, body: await res.json() })));
+      const createdOnes = raceBodies.filter((r) => r.status === 201 && r.body.created === true);
+      const existingOnes = raceBodies.filter((r) => r.status === 200 && r.body.created === false);
+      expect(createdOnes).toHaveLength(1);
+      expect(existingOnes).toHaveLength(4);
+      const raceIncidentId = createdOnes[0].body.incident_id;
+      expect(raceIncidentId).toBeString();
+      expect(raceBodies.every((r) => r.body.incident_id === raceIncidentId)).toBe(true);
+      expect(await incidentCount()).toBe(incidentsBeforeRace + 1);
+
       const hubLevelId = (await db<{ id: string }[]>`SELECT id FROM security_events WHERE rule_name='admin_login_failed' LIMIT 1`)[0].id;
       expect((await api(`/api/security/events/${hubLevelId}/escalate`, "POST", {})).status).toBe(400);
       expect((await api("/api/security/events/not-a-uuid/escalate", "POST", {})).status).toBe(400);

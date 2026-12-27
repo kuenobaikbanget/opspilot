@@ -995,7 +995,18 @@ func (c *crowdsecCollector) collect() []securityEventItem {
 	if since.IsZero() {
 		since = now.Add(-c.interval)
 	}
-	endpoint := c.baseURL + "/v1/alerts?since=" + url.QueryEscape(since.Format(time.RFC3339))
+	window := now.Sub(since)
+	if window < c.interval {
+		window = c.interval
+	}
+	secs := int64(math.Ceil(window.Seconds()))
+	if secs < 1 {
+		secs = 1
+	}
+	// Add 1s overlap beyond the measured window so alerts on the boundary are not
+	// dropped by sub-second truncation in LAPI; c.maxID deduplicates any overlap.
+	secs++
+	endpoint := c.baseURL + "/v1/alerts?since=" + url.QueryEscape(fmt.Sprintf("%ds", secs))
 	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil
@@ -1022,7 +1033,6 @@ func (c *crowdsecCollector) collect() []securityEventItem {
 		log.Printf("crowdsec response invalid: %v", err)
 		return nil
 	}
-	c.lastPoll = now
 
 	var fresh []crowdsecAlert
 	for _, a := range alerts {
@@ -1031,7 +1041,8 @@ func (c *crowdsecCollector) collect() []securityEventItem {
 		}
 	}
 	sort.Slice(fresh, func(i, j int) bool { return fresh[i].id < fresh[j].id })
-	if len(fresh) > maxSecurityCrowdSecPerPoll {
+	truncated := len(fresh) > maxSecurityCrowdSecPerPoll
+	if truncated {
 		fresh = fresh[:maxSecurityCrowdSecPerPoll]
 	}
 
@@ -1109,6 +1120,13 @@ func (c *crowdsecCollector) collect() []securityEventItem {
 	}
 	if maxEmitted > c.maxID {
 		c.maxID = maxEmitted
+	}
+	if !truncated {
+		c.lastPoll = now
+	} else if c.lastPoll.IsZero() {
+		// Anchor the first poll's window start so subsequent drain polls keep reaching
+		// back to alerts created before `now` until the >64 backlog finishes draining.
+		c.lastPoll = since
 	}
 	return events
 }
