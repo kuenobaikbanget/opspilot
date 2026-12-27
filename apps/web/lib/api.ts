@@ -12,6 +12,7 @@ import type {
   CreateNotificationChannelRequest,
   DriftDetailResponse,
   DriftTimelineResponse,
+  EscalateSecurityEventResponse,
   EvidenceRelevance,
   EndpointMonitor,
   HostThresholds,
@@ -23,6 +24,11 @@ import type {
   NotificationDelivery,
   PrivacyConsentSettings,
   ProviderProtocol,
+  SecurityEventCategory,
+  SecurityEventSource,
+  SecurityEventsListResponse,
+  SecuritySeverity,
+  SecuritySummaryResponse,
   UpdateAiPersonaRequest,
   UpdateAiSkillRequest,
   UpdateChatThreadRequest,
@@ -308,6 +314,50 @@ export async function listNotificationDeliveries(
   const suffix = query.size ? `?${query.toString()}` : "";
   const data = await api(`/notifications/deliveries${suffix}`, "GET", undefined, signal) as { deliveries: NotificationDelivery[] };
   return data.deliveries;
+}
+
+// ---------------------------------------------------------------------------
+// Security monitoring: measured signals, summary and incident escalation
+// ---------------------------------------------------------------------------
+
+/** Lists measured security signals (`GET /api/security/events`), optionally filtered. */
+export async function getSecurityEvents(
+  params: {
+    agentId?: string;
+    severity?: SecuritySeverity;
+    source?: SecurityEventSource;
+    category?: SecurityEventCategory;
+    escalated?: boolean;
+    limit?: number;
+    offset?: number;
+  } = {},
+  signal?: AbortSignal,
+): Promise<SecurityEventsListResponse> {
+  const query = new URLSearchParams();
+  if (params.agentId) query.set("agentId", params.agentId);
+  if (params.severity) query.set("severity", params.severity);
+  if (params.source) query.set("source", params.source);
+  if (params.category) query.set("category", params.category);
+  if (params.escalated !== undefined) query.set("escalated", String(params.escalated));
+  if (params.limit) query.set("limit", String(params.limit));
+  if (params.offset) query.set("offset", String(params.offset));
+  const suffix = query.size ? `?${query.toString()}` : "";
+  return api(`/security/events${suffix}`, "GET", undefined, signal) as Promise<SecurityEventsListResponse>;
+}
+
+/** Counts measured security signals over the trailing window (`GET /api/security/summary?hours=N`). */
+export async function getSecuritySummary(hours = 24, signal?: AbortSignal): Promise<SecuritySummaryResponse> {
+  return api(`/security/summary?hours=${hours}`, "GET", undefined, signal) as Promise<SecuritySummaryResponse>;
+}
+
+/**
+ * Escalates one host-scoped measured signal to an incident
+ * (`POST /api/security/events/:id/escalate`, CSRF-authenticated). Idempotent: an
+ * already-escalated event returns its existing incident with `created: false`.
+ * Hub-level (`hub_auth`) signals are refused server-side (`not_escalatable`).
+ */
+export async function escalateSecurityEvent(id: string): Promise<EscalateSecurityEventResponse> {
+  return api(`/security/events/${encodeURIComponent(id)}/escalate`, "POST") as Promise<EscalateSecurityEventResponse>;
 }
 
 export async function api(path: string, method = "GET", payload?: unknown, signal?: AbortSignal) {

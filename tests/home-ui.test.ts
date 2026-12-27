@@ -422,7 +422,7 @@ test("slim header keeps brand, scope pill and only the account menu; the right i
   expect(addPop.trigger).toBe("Quick add");
   expect(addPop.links.map((link: { href: string }) => link.href)).toEqual(["/connect", "/new-monitor"]);
   expect(opsPop.trigger).toBe("Operations and settings");
-  expect(opsPop.links.map((link: { href: string }) => link.href)).toEqual(["/drift", "/memory", "/notifications", "/providers", "/skills"]);
+  expect(opsPop.links.map((link: { href: string }) => link.href)).toEqual(["/drift", "/security", "/memory", "/notifications", "/providers", "/skills"]);
 });
 
 test("dock popovers close on Escape, outside click and route navigation", async () => {
@@ -456,7 +456,7 @@ test("the operations island highlights the settings trigger on secondary routes"
   expect(nav.activeHref).toBeNull();
   expect(nav.coreLinks.filter((link: { current: string | null }) => link.current === "page")).toEqual([]);
   expect(nav.popovers[1].triggerCurrent).toBe("page");
-  expect(nav.popovers[1].links.map((link: { href: string }) => link.href)).toEqual(["/drift", "/memory", "/notifications", "/providers", "/skills"]);
+  expect(nav.popovers[1].links.map((link: { href: string }) => link.href)).toEqual(["/drift", "/security", "/memory", "/notifications", "/providers", "/skills"]);
   expect(nav.popovers[1].links[0].current).toBe("page");
 });
 

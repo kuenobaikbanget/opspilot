@@ -20,6 +20,7 @@ const icons = {
   back: "M20 12H4m6-6-6 6 6 6",
   clock: "M12 6v6l4 2 M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0z",
   drift: "M14 2H5v20h14V7z M14 2v5h5 M8 12h8 M8 16h5",
+  shield: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z",
   memory: "M12 5v16 M3 3h5l4 2 4-2h5v16h-5l-4 2-4-2H3z",
   bell: "M6 8a6 6 0 0 1 12 0c0 7 3 7 3 9H3c0-2 3-2 3-9 M10.3 21a1.94 1.94 0 0 0 3.4 0",
   providers: "M3 7h4m4 0h10M3 17h10m4 0h4M7 4v6m10 4v6",
@@ -44,6 +45,7 @@ const quickAdd = [
 
 const opsRoutes = [
   { href: "/drift", icon: "drift", label: "Configuration drift" },
+  { href: "/security", icon: "shield", label: "Security signals" },
   { href: "/memory", icon: "memory", label: "Incident memory" },
   { href: "/notifications", icon: "bell", label: "Notification channels" },
   { href: "/providers", icon: "providers", label: "Provider settings" },
