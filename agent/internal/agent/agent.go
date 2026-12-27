@@ -72,15 +72,19 @@ var advertisedCapabilities = []string{"telemetry", "systemd_status", "diagnostic
 
 // capabilitiesFor returns the capabilities this agent advertises for the given config:
 // the base set, then "workloads" when either workload collector is enabled, then
-// "config_diffs" when controlled config diffs are enabled.
+// "config_diffs" when controlled config diffs are enabled, then "security_events" when at
+// least one opt-in security collector is configured.
 func capabilitiesFor(cfg config) []string {
-	caps := make([]string, 0, len(advertisedCapabilities)+2)
+	caps := make([]string, 0, len(advertisedCapabilities)+3)
 	caps = append(caps, advertisedCapabilities...)
 	if cfg.WorkloadDocker || cfg.WorkloadSystemd {
 		caps = append(caps, "workloads")
 	}
 	if cfg.ConfigDiffs {
 		caps = append(caps, "config_diffs")
+	}
+	if securityCollectorsEnabled(cfg) {
+		caps = append(caps, "security_events")
 	}
 	return caps
 }
@@ -102,9 +106,10 @@ type helloAck struct {
 // hello_ack before the agent emits their frames. A missing ack leaves these off and keeps
 // the base advertised set; older Hubs that omit the name never receive the frames.
 var capabilitiesRequiringAck = map[string]bool{
-	"workloads":    true,
-	"config_diffs": true,
-	"host_signals": true,
+	"workloads":       true,
+	"config_diffs":    true,
+	"host_signals":    true,
+	"security_events": true,
 }
 
 // capabilitySet tracks the negotiated capabilities; before any ack it defaults to all
@@ -171,6 +176,12 @@ type config struct {
 	QueuePath                             string
 	MaxQueueEntries                       int
 	MaxQueueAge                           time.Duration
+	SecurityPortDrift                     bool
+	SecurityInterval                      time.Duration
+	SecurityFail2BanLog                   string
+	SecurityCrowdSecURL                   string
+	SecurityCrowdSecAPIKey                string
+	SecurityFIMPaths                      []string
 }
 type safeConn struct {
 	mu sync.Mutex
@@ -340,10 +351,28 @@ func readConfig() config {
 		allowed[unit] = true
 	}
 	statePath := env("OPSPILOT_AGENT_STATE_PATH", filepath.Join(home, ".local", "share", "opspilot-agent", "identity.json"))
+	// Stage 2 security collectors: all opt-in, all read-only. Invalid values disable the
+	// specific collector with a logged warning instead of failing the agent startup.
+	securityFail2BanLog := strings.TrimSpace(os.Getenv("OPSPILOT_SECURITY_FAIL2BAN_LOG"))
+	if securityFail2BanLog != "" && !filepath.IsAbs(securityFail2BanLog) {
+		log.Printf("ignoring OPSPILOT_SECURITY_FAIL2BAN_LOG: must be an absolute path")
+		securityFail2BanLog = ""
+	}
+	securityCrowdSecURL := strings.TrimSpace(os.Getenv("OPSPILOT_SECURITY_CROWDSEC_URL"))
+	if securityCrowdSecURL != "" && !validLoopbackCrowdSecURL(securityCrowdSecURL) {
+		log.Printf("ignoring OPSPILOT_SECURITY_CROWDSEC_URL: only loopback http(s) URLs are allowed")
+		securityCrowdSecURL = ""
+	}
 	return config{HubURL: strings.TrimRight(env("OPSPILOT_HUB_URL", "http://localhost:3001"), "/"), StatePath: statePath, ProcRoot: env("OPSPILOT_PROC_ROOT", "/proc"), DiskPath: env("OPSPILOT_DISK_PATH", "/"), Interval: time.Duration(seconds) * time.Second, AllowedServices: allowed, ConfigFiles: splitCSV(env("OPSPILOT_CONFIG_FILES", "")), ConfigDiffs: env("OPSPILOT_CONFIG_DIFFS", "false") == "true", Docker: env("OPSPILOT_ENABLE_DOCKER", "false") == "true", WorkloadDocker: env("OPSPILOT_WORKLOADS_DOCKER", "false") == "true", WorkloadSystemd: env("OPSPILOT_WORKLOADS_SYSTEMD", "false") == "true", SystemdUnit: unit,
 		QueuePath:       env("OPSPILOT_QUEUE_PATH", filepath.Join(filepath.Dir(statePath), "queue.jsonl")),
 		MaxQueueEntries: clampInt(env("OPSPILOT_QUEUE_MAX_ENTRIES", "2000"), 1, 100_000, 2000),
 		MaxQueueAge:     time.Duration(clampInt(env("OPSPILOT_QUEUE_MAX_AGE_SECONDS", "86400"), 60, 604_800, 86_400)) * time.Second,
+		SecurityPortDrift:      env("OPSPILOT_SECURITY_PORT_DRIFT", "false") == "true",
+		SecurityInterval:       time.Duration(clampInt(env("OPSPILOT_SECURITY_INTERVAL_SECONDS", "30"), 10, 300, 30)) * time.Second,
+		SecurityFail2BanLog:    securityFail2BanLog,
+		SecurityCrowdSecURL:    securityCrowdSecURL,
+		SecurityCrowdSecAPIKey: os.Getenv("OPSPILOT_SECURITY_CROWDSEC_API_KEY"),
+		SecurityFIMPaths:       parseSecurityFIMPaths(os.Getenv("OPSPILOT_SECURITY_FIM_PATHS")),
 	}
 }
 
@@ -840,6 +869,7 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 		return true
 	}
 	hostSignals := newHostSignalCollector(cfg.ProcRoot, cfg.Interval)
+	security := newSecurityCollector(cfg)
 	tasks := []scheduledTask{
 		{
 			interval:   cfg.Interval,
@@ -911,6 +941,30 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 				return true
 			},
 		},
+	}
+	// Stage 2 security signals: only when at least one collector is configured, and the
+	// scheduler's capability gate holds every frame until hello_ack negotiates
+	// "security_events" (capabilitiesRequiringAck). First ticks only establish baselines
+	// (port drift, FIM) or seek to EOF (fail2ban), so connect-time firing is silent.
+	if security != nil {
+		tasks = append(tasks, scheduledTask{
+			interval:   cfg.SecurityInterval,
+			capability: "security_events",
+			run: func() bool {
+				if ctx.Err() != nil {
+					return false
+				}
+				items := security.collect()
+				if ctx.Err() != nil {
+					return false
+				}
+				if err := sendSecurityEvents(conn, items); err != nil {
+					log.Printf("security events send failed: %v", err)
+					return false
+				}
+				return true
+			},
+		})
 	}
 	bgWG.Add(1)
 	go func() {

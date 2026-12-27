@@ -3,6 +3,7 @@ import { CSRF_COOKIE, CSRF_HEADER } from "@opspilot/contracts";
 import { audit, db, hashSecret } from "./db";
 import { invalid, j, jsonBody, urlUUID } from "./http";
 import { resolveClientIp } from "./ratelimit";
+import { recordHubAuthEvent } from "./security";
 
 export { CSRF_COOKIE, CSRF_HEADER };
 
@@ -407,8 +408,25 @@ export async function authRoutes(
 async function login(req: Request, remote?: { remoteAddress?: string | null }): Promise<Response> {
   const data = await jsonBody(req);
   const password = String(data.password || "");
-  if (password.length > 256) return invalid("Invalid credentials", 401);
+  if (password.length > 256) {
+    // Fail-safe: security logging never changes the rejection response.
+    await recordHubAuthEvent({
+      category: "auth_failure",
+      severity: "medium",
+      ruleName: "admin_login_failed",
+      srcIp: clientIp(req, remote),
+      summary: "Admin login failed (oversized password)",
+    });
+    return invalid("Invalid credentials", 401);
+  }
   if (!(await checkPassword(password))) {
+    await recordHubAuthEvent({
+      category: "auth_failure",
+      severity: "medium",
+      ruleName: "admin_login_failed",
+      srcIp: clientIp(req, remote),
+      summary: "Admin login failed",
+    });
     await new Promise((resolve) => setTimeout(resolve, 300));
     return invalid("Invalid credentials", 401);
   }

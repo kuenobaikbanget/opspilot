@@ -12,7 +12,7 @@ import {
   socketOpened,
   type SocketData,
 } from "./agents";
-import { authenticateRequest, authRoutes, checkCsrfToken, isAuthDisabled } from "./auth";
+import { authenticateRequest, authRoutes, checkCsrfToken, clientIp, isAuthDisabled } from "./auth";
 import { changeRoutes } from "./changes";
 import { chatRoutes } from "./chat";
 import { db } from "./db";
@@ -28,6 +28,7 @@ import { privacyRoutes } from "./privacy";
 import { providerRoutes } from "./providers";
 import { assistantRoutes } from "./skills";
 import { adminWriteBucket, enrollBucket, loginBucket, notificationTestBucket, rateLimitKey, sharedRateLimitStore, type RateLimitBucket } from "./ratelimit";
+import { recordAgentWsAuthFailure, recordHubAuthEvent, securityRoutes } from "./security";
 import { serviceRoutes } from "./services";
 import { systemdRoutes } from "./systemd";
 import { workloadRoutes } from "./workloads";
@@ -110,7 +111,17 @@ async function router(req: Request, remote?: RemoteInfo): Promise<Response> {
 
   if (path === "/api/auth/login" && method === "POST") {
     const limited = await rateLimited(loginBucketCfg, rateLimitKey(req, "login", remote));
-    if (limited) return limited;
+    if (limited) {
+      // Fail-safe: security logging never changes the 429 response.
+      await recordHubAuthEvent({
+        category: "auth_failure",
+        severity: "high",
+        ruleName: "admin_login_rate_limited",
+        srcIp: clientIp(req, remote),
+        summary: "Admin login rate limit triggered",
+      });
+      return limited;
+    }
     const login = await authRoutes(req, path, method, null, remote);
     if (login) return login;
   }
@@ -171,6 +182,8 @@ async function router(req: Request, remote?: RemoteInfo): Promise<Response> {
   if (hostResponse) return hostResponse;
   const incidentResponse = await incidentRoutes(req, path, method);
   if (incidentResponse) return incidentResponse;
+  const securityResponse = await securityRoutes(req, path, method);
+  if (securityResponse) return securityResponse;
   const notificationResponse = await notificationRoutes(req, path, method);
   if (notificationResponse) return notificationResponse;
   const agentResponse = await agentAdminRoutes(req, path, method);
@@ -226,7 +239,16 @@ const server = Bun.serve<SocketData>({
           enrollment.protocolVersion,
           enrollment.capabilities,
         );
-        return result ? j(result, 201) : invalid("Invalid/expired token", 401);
+        if (result) return j(result, 201);
+        // Fail-safe: security logging never changes the 401 rejection.
+        await recordHubAuthEvent({
+          category: "agent_auth_failure",
+          severity: "medium",
+          ruleName: "enrollment_token_invalid",
+          srcIp: clientIp(req, remoteOf(server, req)),
+          summary: "Invalid or expired enrollment token attempted",
+        });
+        return invalid("Invalid/expired token", 401);
       }
 
       if (url.pathname === "/api/agents/connect") {
@@ -236,6 +258,11 @@ const server = Bun.serve<SocketData>({
         }
         const auth = await authenticateAgentSession(req);
         if (!auth) {
+          // Fail-safe: security logging never changes the 401 rejection.
+          await recordAgentWsAuthFailure(
+            req.headers.get("x-opspilot-agent-id"),
+            clientIp(req, remoteOf(server, req)),
+          );
           return invalid("Invalid agent identity", 401);
         }
         if (
@@ -246,6 +273,7 @@ const server = Bun.serve<SocketData>({
               connectedAtMs: Date.now(),
               expiresAtMs: Date.now() + agentTransportTtlMs(),
               protocolVersion: auth.protocolVersion ?? undefined,
+              capabilities: auth.capabilities,
             },
           })
         ) {

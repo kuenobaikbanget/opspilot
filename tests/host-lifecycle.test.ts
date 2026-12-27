@@ -435,6 +435,6 @@ test("the slim header account menu holds only Sessions and Sign out while ops ro
   expect(typeof paletteTrigger.controls).toBe("string");
   expect(popovers.map((pop: { trigger: string | null }) => pop.trigger)).toEqual(["Quick add", "Operations and settings"]);
   expect(popovers[0].links.map((link: { href: string }) => link.href)).toEqual(["/connect", "/new-monitor"]);
-  expect(popovers[1].links.map((link: { href: string }) => link.href)).toEqual(["/drift", "/memory", "/notifications", "/providers", "/skills"]);
+  expect(popovers[1].links.map((link: { href: string }) => link.href)).toEqual(["/drift", "/security", "/memory", "/notifications", "/providers", "/skills"]);
   expect(popovers[1].triggerCurrent).toBeNull();
 });

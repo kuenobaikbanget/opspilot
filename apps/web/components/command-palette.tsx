@@ -31,6 +31,7 @@ const icons = {
   overview: "M3 3h7v10H3z M14 3h7v5h-7z M14 12h7v9h-7z M3 17h7v4H3z",
   services: "m12 2 10 5-10 5L2 7z M2 12l10 5 10-5 M2 17l10 5 10-5",
   drift: "M14 2H5v20h14V7z M14 2v5h5 M8 12h8 M8 16h5",
+  shield: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z",
   assistant: "M12 3a4 4 0 0 1 4 4v2a4 4 0 0 1-8 0V7a4 4 0 0 1 4-4z M5 11a7 7 0 0 0 14 0 M12 18v3 M8.5 21h7",
   skills: "M4 5a2 2 0 0 1 2-2h13v16H6a2 2 0 0 0-2 2z M4 19a2 2 0 0 1 2-2h13 M9 7h6 M9 11h4",
 } as const;
@@ -58,6 +59,7 @@ const pages = [
   page("/skills", "Skills & Persona", "Manage assistant persona and skill playbooks", "skills", "soul persona playbooks import export markdown"),
   page("/new-monitor", "New monitor", "Open Add service setup", "enroll", "add service endpoint"),
   page("/drift", "Configuration drift", "Review recorded configuration hash changes", "drift"),
+  page("/security", "Security signals", "Review measured IDS and auth signals", "shield", "ids fail2ban crowdsec fim port drift auth bruteforce"),
 ];
 const actions = [...quickActions, ...pages];
 

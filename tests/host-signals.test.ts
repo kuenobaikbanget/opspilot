@@ -27,7 +27,7 @@ const ok = {
 };
 
 test("host_signals is appended after config_diffs and is not workloads", () => {
-  expect(AGENT_CAPABILITIES).toEqual(["telemetry", "systemd_status", "diagnostics", "workloads", "config_diffs", "host_signals"]);
+  expect(AGENT_CAPABILITIES).toEqual(["telemetry", "systemd_status", "diagnostics", "workloads", "config_diffs", "host_signals", "security_events"]);
   expect(parseAgentHello({
     type: "hello",
     protocolVersion: 2,
@@ -103,14 +103,14 @@ test("hostSignalsCurrent enforces !failed and client-side staleness against HOST
   expect(hostSignalsCurrent(snapshot, Date.parse(freshAt) + HOST_SIGNALS_STALE_AFTER_SECONDS * 1000, false)).toBe(false);
 });
 
-test("024_ai_chat_messages_desc_index.sql is the last listed migration and 019/020/021/022/023/024 do not touch metric samples", async () => {
+test("025_security_events.sql is the last listed migration and 019/020/021/022/023/024/025 do not touch metric samples", async () => {
   const names = (await readdir(join(root, "infra/db"))).filter((name) => /^\d+_.+\.sql$/.test(name)).sort();
-  expect(names.at(-1)).toBe("024_ai_chat_messages_desc_index.sql");
+  expect(names.at(-1)).toBe("025_security_events.sql");
   expect(names).not.toContain("018_host_signals.sql");
   const source = await Bun.file(join(root, "tests/ai-provider-migrations.integration.test.ts")).text();
   const list = source.match(/const migrationNames = \[([\s\S]*?)\];/)?.[1] ?? "";
   const listed = [...list.matchAll(/"(\d+_[^"]+\.sql)"/g)].map((match) => match[1]);
-  expect(listed.at(-1)).toBe("024_ai_chat_messages_desc_index.sql");
+  expect(listed.at(-1)).toBe("025_security_events.sql");
   expect(listed).toEqual(names);
   const sql019 = await Bun.file(join(root, "infra/db/019_host_signals.sql")).text();
   expect(sql019).toContain("host_signal_reports");
@@ -142,6 +142,10 @@ test("024_ai_chat_messages_desc_index.sql is the last listed migration and 019/0
   expect(sql024).toContain("ai_chat_messages(thread_id, created_at DESC, id DESC)");
   expect(sql024.toLowerCase()).not.toContain("metric_samples");
   expect(sql024.toLowerCase()).not.toContain("host_signal_reports");
+  const sql025 = await Bun.file(join(root, "infra/db/025_security_events.sql")).text();
+  expect(sql025).toContain("security_events");
+  expect(sql025.toLowerCase()).not.toContain("metric_samples");
+  expect(sql025.toLowerCase()).not.toContain("host_signal_reports");
 });
 
 test("unauthenticated GET /api/hosts/:id/signals is 401", async () => {

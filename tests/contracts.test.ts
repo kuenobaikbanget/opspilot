@@ -261,10 +261,10 @@ test("hello requires supported protocol version and filters capabilities to the 
 });
 
 test("workloads is a known capability and an unknown hello name is ignored", () => {
-  expect(AGENT_CAPABILITIES).toEqual(["telemetry", "systemd_status", "diagnostics", "workloads", "config_diffs", "host_signals"]);
+  expect(AGENT_CAPABILITIES).toEqual(["telemetry", "systemd_status", "diagnostics", "workloads", "config_diffs", "host_signals", "security_events"]);
   expect(negotiateCapabilities(["config_diffs", "workloads", "telemetry"])).toEqual(["telemetry", "workloads", "config_diffs"]);
-  expect(parseAgentCapabilities(["telemetry", "systemd_status", "diagnostics", "workloads", "config_diffs", "host_signals"])).toEqual([
-    "telemetry", "systemd_status", "diagnostics", "workloads", "config_diffs", "host_signals",
+  expect(parseAgentCapabilities(["telemetry", "systemd_status", "diagnostics", "workloads", "config_diffs", "host_signals", "security_events"])).toEqual([
+    "telemetry", "systemd_status", "diagnostics", "workloads", "config_diffs", "host_signals", "security_events",
   ]);
   // Enrollment rejects an unknown name even when workloads is also present.
   expect(parseEnrollRequest({ token: "t", hostname: "h", version: "0.1.0", protocolVersion: 2, capabilities: ["workloads"] }))
