@@ -830,7 +830,7 @@ func TestSecurityCapabilityGating(t *testing.T) {
 	if securityCollectorsEnabled(config{}) {
 		t.Fatal("no collector may be enabled by default")
 	}
-	if c := newSecurityCollector(config{}); c != nil {
+	if c := newSecurityCollector(config{}, nil); c != nil {
 		t.Fatal("newSecurityCollector must be nil when everything is off")
 	}
 	// Each opt-in enables the capability.
@@ -1155,23 +1155,27 @@ func TestSecurityEventsWireParityDump(t *testing.T) {
 }
 
 // TestRunConnectionHoldsSecurityEventsUntilAck verifies end-to-end that the run loop
-// emits no security_events frame before hello_ack negotiates the capability, and emits
-// one after (using the port drift collector with a fixture proc root).
+// never transmits queued security_events before hello_ack negotiates the capability,
+// flushes the durable queue right after a negotiating ack, and leaves the queue
+// untouched when the ack omits security_events.
 func TestRunConnectionHoldsSecurityEventsUntilAck(t *testing.T) {
-	runCase := func(t *testing.T, ackCaps []string, expectEvents bool) {
+	runCase := func(t *testing.T, ackCaps []string, expectFlush bool) {
 		t.Helper()
-		// Fresh fixture per subtest: the port-drift baseline is per collector, and a
-		// port written by a previous subtest would already be baselined here.
 		dir := t.TempDir()
-		procRoot := filepath.Join(dir, "proc")
-		writeProcFile(t, procRoot, "net/tcp", procNetTCPHeader+"\n")
-		writeProcFile(t, procRoot, "net/tcp6", procNetTCPHeader+"\n")
 		cfg := config{
 			Interval:          time.Hour,
-			ProcRoot:          procRoot,
+			ProcRoot:          dir,
 			DiskPath:          dir,
-			SecurityPortDrift: true,
+			SecurityPortDrift: true, // advertises the ack-gated security_events capability
 			SecurityInterval:  50 * time.Millisecond,
+		}
+		// Pre-load the durable queue with one event, as the independent collector
+		// loop would have buffered while the socket was down.
+		secQueue := openMemorySecurityEventQueue(10, securityQueueMaxEventAge)
+		event := newSecurityEvent("agent_port_drift", "port_exposed", "high", "listening_port_opened", nil, nil, 1, 0,
+			"new listening tcp port 8080 on 0.0.0.0", map[string]any{"proto": "tcp", "port": 8080}, time.Now().UTC())
+		if err := secQueue.push(event); err != nil {
+			t.Fatal(err)
 		}
 		received := make(chan string, 32)
 		sendAck := make(chan struct{}, 1)
@@ -1206,7 +1210,7 @@ func TestRunConnectionHoldsSecurityEventsUntilAck(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			runConnection(context.Background(), ws, cfg, nil, nil)
+			runConnection(context.Background(), ws, cfg, nil, secQueue, nil)
 		}()
 		defer func() {
 			ws.Close()
@@ -1229,8 +1233,7 @@ func TestRunConnectionHoldsSecurityEventsUntilAck(t *testing.T) {
 				t.Fatal("timed out waiting for hello")
 			}
 		}
-		// Hold hello_ack briefly and verify no security_events slips through. The
-		// collector never runs pre-ack (capability gate), so nothing can emit.
+		// Hold hello_ack briefly and verify nothing is flushed pre-ack.
 		preAck := time.After(150 * time.Millisecond)
 	preAckLoop:
 		for {
@@ -1243,30 +1246,37 @@ func TestRunConnectionHoldsSecurityEventsUntilAck(t *testing.T) {
 				break preAckLoop
 			}
 		}
+		if secQueue.len() != 1 {
+			t.Fatalf("queue must still hold the event pre-ack, len=%d", secQueue.len())
+		}
 
 		sendAck <- struct{}{}
-		// A new listening port appears only now. When the capability was negotiated,
-		// the first post-ack ticks establish the port-drift baseline (silent) and the
-		// following tick must emit the new port; when it was not negotiated, the
-		// collector never runs at all.
-		if expectEvents {
-			time.Sleep(250 * time.Millisecond) // let post-ack ticks establish the baseline
-		}
-		writeProcFile(t, procRoot, "net/tcp", procNetTCPHeader+"\n"+procNetTCPLine("00000000", "1F90")+"\n")
-		if expectEvents {
+		if expectFlush {
 			postAck := time.After(3 * time.Second)
 			for {
 				select {
 				case typ := <-received:
 					if typ == "security_events" {
+						// The flushed batch must have left the queue.
+						deadline := time.After(2 * time.Second)
+						for secQueue.len() != 0 {
+							select {
+							case <-deadline:
+								t.Fatalf("queue not drained after successful flush, len=%d", secQueue.len())
+							default:
+								time.Sleep(10 * time.Millisecond)
+							}
+						}
 						return
 					}
 				case <-postAck:
-					t.Fatal("expected security_events after hello_ack negotiated the capability")
+					t.Fatal("expected queued security_events to flush after hello_ack negotiated the capability")
 				}
 			}
 		}
-		postAck := time.After(300 * time.Millisecond)
+		// Ack omitted the capability: nothing may be transmitted and the event must
+		// stay queued for a later connection that negotiates it.
+		postAck := time.After(400 * time.Millisecond)
 		for {
 			select {
 			case typ := <-received:
@@ -1274,6 +1284,9 @@ func TestRunConnectionHoldsSecurityEventsUntilAck(t *testing.T) {
 					t.Fatal("security_events sent even though hello_ack omitted the capability")
 				}
 			case <-postAck:
+				if secQueue.len() != 1 {
+					t.Fatalf("queue must retain the event when the capability is not negotiated, len=%d", secQueue.len())
+				}
 				return
 			}
 		}
