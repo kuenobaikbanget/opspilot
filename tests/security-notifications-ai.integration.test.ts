@@ -35,7 +35,7 @@ async function seedChannel(db: SQL, eventTypes: string[] = ["security_alert"]): 
   const id = randomUUID();
   // Dummy ciphertext: the Worker (which decrypts) never runs in these tests.
   await db`INSERT INTO notification_channels(id,name,kind,target_ciphertext,target_host,event_types)
-    VALUES(${id},${"sec-channel"},${"webhook"},${"v1.dummy.nonce.ciphertext.tag"},${"hooks.example.com"},${eventTypes})`;
+    VALUES(${id},${"sec-channel"},${"webhook"},${"v1.dummy.nonce.ciphertext.tag"},${"hooks.example.com"},${`{${eventTypes.join(",")}}`}::text[])`;
   return id;
 }
 
