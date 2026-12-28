@@ -313,9 +313,18 @@ func (q *securityEventQueue) persistLocked() error {
 		buf.Write(line)
 		buf.WriteByte('\n')
 	}
-	tmp := q.path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	dir := filepath.Dir(q.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".security-events-*")
 	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
 		return err
 	}
 	if _, err := f.Write(buf.Bytes()); err != nil {
@@ -332,9 +341,9 @@ func (q *securityEventQueue) persistLocked() error {
 	if err := os.Rename(tmp, q.path); err != nil {
 		return err
 	}
-	if dir, err := os.Open(filepath.Dir(q.path)); err == nil {
-		_ = dir.Sync()
-		_ = dir.Close()
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
 	}
 	return nil
 }
@@ -485,13 +494,13 @@ func startSecurityCollectorLoop(ctx context.Context, cfg config, collector *secu
 			return
 		}
 		items := collector.collect()
-		if loopCtx.Err() != nil || len(items) == 0 {
+		if len(items) == 0 {
 			return
 		}
 		if err := queue.push(items...); err != nil {
 			log.Printf("security event queue push failed: %v", err)
 		}
-		if notify != nil {
+		if notify != nil && loopCtx.Err() == nil {
 			select {
 			case notify <- struct{}{}:
 			default:

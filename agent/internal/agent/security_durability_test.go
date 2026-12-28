@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -888,5 +889,185 @@ func TestSecurityCollectorBuffersWhileDisconnected(t *testing.T) {
 	}
 	if reopened.len() != 1 {
 		t.Fatalf("buffered event must be persisted, reloaded len=%d", reopened.len())
+	}
+}
+
+func TestSecurityQueuePersistUsesExclusiveTempFileAndCleansUp(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "security-events.queue.jsonl")
+	target := filepath.Join(dir, "target.txt")
+	const sentinel = "do-not-overwrite\n"
+	if err := os.WriteFile(target, []byte(sentinel), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-place a symlink at the old predictable ".tmp" path: persistLocked must
+	// use os.CreateTemp instead and never write through it.
+	legacyTmp := path + ".tmp"
+	if err := os.Symlink(target, legacyTmp); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	q, err := openSecurityEventQueue(path, 10, securityQueueMaxEventAge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.push(durabilityTestEvent("rule-a", time.Now().UTC())); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != sentinel {
+		t.Fatalf("symlink at .tmp was modified: %q", got)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".security-events-") {
+			t.Fatalf("unexpected leftover temp file %q", e.Name())
+		}
+	}
+}
+
+func TestSecurityStateEmptyBaselinePreservedAcrossRestart(t *testing.T) {
+	t.Run("empty port-drift baseline detects offline new port on restart", func(t *testing.T) {
+		dir := t.TempDir()
+		statePath := filepath.Join(dir, "security-baseline.json")
+		procRoot := filepath.Join(dir, "proc")
+		writeProcFile(t, procRoot, "net/tcp", procNetTCPHeader+"\n")
+		writeProcFile(t, procRoot, "net/tcp6", procNetTCPHeader+"\n")
+
+		// Run 1: zero listening sockets -> silent empty baseline persisted as [].
+		pd1 := newPortDriftCollector(procRoot)
+		pd1.store = openSecurityStateStore(statePath)
+		if events := pd1.collect(); len(events) != 0 {
+			t.Fatalf("first run must be silent, got %v", events)
+		}
+		data, err := os.ReadFile(statePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var st securityBaselineState
+		if err := json.Unmarshal(data, &st); err != nil {
+			t.Fatal(err)
+		}
+		if st.PortDrift == nil || len(st.PortDrift) != 0 {
+			t.Fatalf("empty established portDrift baseline must marshal as non-nil [], got %#v (%s)", st.PortDrift, data)
+		}
+		if st.FIM != nil {
+			t.Fatalf("unestablished FIM section must remain nil/omitted, got %#v (%s)", st.FIM, data)
+		}
+
+		// While offline, port 8080 starts listening.
+		writeProcFile(t, procRoot, "net/tcp", procNetTCPHeader+"\n"+procNetTCPLine("00000000", "1F90")+"\n")
+
+		// Run 2 (restart): must detect port 8080 immediately instead of silent first run.
+		pd2 := newPortDriftCollector(procRoot)
+		pd2.store = openSecurityStateStore(statePath)
+		events := pd2.collect()
+		if len(events) != 1 || events[0].RuleName != "listening_port_opened" || !strings.Contains(events[0].Summary, "8080") {
+			t.Fatalf("expected offline port 8080 alert against empty baseline, got %+v", events)
+		}
+	})
+
+	t.Run("empty FIM baseline remains established across restart", func(t *testing.T) {
+		dir := t.TempDir()
+		statePath := filepath.Join(dir, "security-baseline.json")
+		missing := filepath.Join(dir, "does-not-exist.conf")
+
+		fim1 := newFIMCollector([]string{missing})
+		fim1.store = openSecurityStateStore(statePath)
+		if events := fim1.collect(); len(events) != 0 {
+			t.Fatalf("first run must be silent, got %v", events)
+		}
+		data, err := os.ReadFile(statePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var st securityBaselineState
+		if err := json.Unmarshal(data, &st); err != nil {
+			t.Fatal(err)
+		}
+		if st.FIM == nil || len(st.FIM) != 0 {
+			t.Fatalf("empty established FIM baseline must marshal as non-nil {}, got %#v (%s)", st.FIM, data)
+		}
+		if st.PortDrift != nil {
+			t.Fatalf("unestablished portDrift section must remain nil/omitted, got %#v (%s)", st.PortDrift, data)
+		}
+
+		store2 := openSecurityStateStore(statePath)
+		m, ok := store2.fimBaseline()
+		if !ok || m == nil || len(m) != 0 {
+			t.Fatalf("reloaded empty FIM baseline = (%#v, %v), want (non-nil empty, true)", m, ok)
+		}
+	})
+}
+
+func TestSecurityCollectorLoopPushesCollectedItemsOnCancel(t *testing.T) {
+	dir := t.TempDir()
+	procRoot := filepath.Join(dir, "proc")
+	writeProcFile(t, procRoot, "net/tcp", procNetTCPHeader+"\n"+procNetTCPLine("00000000", "1F90")+"\n")
+	writeProcFile(t, procRoot, "net/tcp6", procNetTCPHeader+"\n")
+
+	statePath := filepath.Join(dir, "security-baseline.json")
+	store := openSecurityStateStore(statePath)
+	// Pre-establish an empty port-drift baseline so the first collect() detects
+	// port 8080 and persists the updated baseline to disk before CrowdSec runs.
+	if err := store.savePortDrift([]string{}); err != nil {
+		t.Fatal(err)
+	}
+
+	inCollect := make(chan struct{})
+	releaseCollect := make(chan struct{})
+	var once sync.Once
+	cs, server := newTestCrowdSec(t, func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(inCollect) })
+		<-releaseCollect
+		fmt.Fprint(w, "["+crowdsecAlertJSON(1, "ssh-bf", 3, "198.51.100.9", "ban")+"]")
+	})
+	defer server.Close()
+
+	cfg := config{
+		Interval:               time.Hour,
+		ProcRoot:               procRoot,
+		DiskPath:               dir,
+		SecurityPortDrift:      true,
+		SecurityCrowdSecURL:    cs.baseURL,
+		SecurityCrowdSecAPIKey: "test-key",
+		SecurityInterval:       time.Hour,
+	}
+	queuePath := filepath.Join(dir, "security-events.queue.jsonl")
+	secQueue, err := openSecurityEventQueue(queuePath, 50, securityQueueMaxEventAge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collector := newSecurityCollector(cfg, store)
+	notify := make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	stop := startSecurityCollectorLoop(ctx, cfg, collector, secQueue, notify)
+
+	// Cancel context while collector.collect() is in flight after portDrift already
+	// persisted its updated baseline.
+	<-inCollect
+	cancel()
+	close(releaseCollect)
+	stop()
+
+	// Both the port-drift event (matching the persisted baseline) and the CrowdSec
+	// alert must have been pushed and persisted; notify must be skipped on cancel.
+	if secQueue.len() != 2 {
+		t.Fatalf("collected items must be pushed despite cancel mid-collect, queue len=%d", secQueue.len())
+	}
+	reopened, err := openSecurityEventQueue(queuePath, 50, securityQueueMaxEventAge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened.len() != 2 {
+		t.Fatalf("collected items must be persisted on disk, reopened len=%d", reopened.len())
+	}
+	if len(notify) != 0 {
+		t.Fatalf("notify must be skipped when loopCtx is cancelled, got len=%d", len(notify))
 	}
 }

@@ -46,8 +46,8 @@ const (
 // empty baseline, so first-run silence is distinguishable from a real empty baseline.
 type securityBaselineState struct {
 	SchemaVersion int               `json:"schemaVersion"`
-	PortDrift     []string          `json:"portDrift,omitempty"`
-	FIM           map[string]string `json:"fim,omitempty"`
+	PortDrift     []string          `json:"portDrift,omitzero"`
+	FIM           map[string]string `json:"fim,omitzero"`
 	UpdatedAt     string            `json:"updatedAt,omitempty"`
 }
 
