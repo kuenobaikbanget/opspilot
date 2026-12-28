@@ -103,16 +103,16 @@ function makeCtx(db: SQL, seed: Seed, overrides: Partial<ChatToolContext> = {}):
   };
 }
 
-integration("tool definitions: 8 DB read tools without live checks, all 16 with them", async () => {
+integration("tool definitions: 10 DB read tools without live checks, all 18 with them", async () => {
   await withAuthTestDb(async (db, url) => {
     await migrate(url);
     const restricted = getToolDefinitionsForThread(false);
     expect(restricted.map((d) => d.name).sort()).toEqual([...CHAT_DB_READ_TOOLS].sort());
     expect(restricted.every((d) => d.parameters.type === "object" && d.parameters.additionalProperties === false)).toBe(true);
     const full = getToolDefinitionsForThread(true);
-    expect(full).toHaveLength(16);
+    expect(full).toHaveLength(18);
     expect(full.map((d) => d.name).sort()).toEqual([...CHAT_READ_ONLY_TOOLS].sort());
-    expect(CHAT_TOOL_DEFINITIONS).toHaveLength(16);
+    expect(CHAT_TOOL_DEFINITIONS).toHaveLength(18);
     // Every definition is strict JSON schema with a bounded parameter set.
     for (const def of CHAT_TOOL_DEFINITIONS) {
       expect(typeof def.description).toBe("string");

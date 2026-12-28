@@ -41,6 +41,7 @@ const eventLabels: Record<NotificationEventType, string> = {
   endpoint_down: "Endpoint down",
   incident_created: "Other incidents",
   channel_test: "Channel tests (internal)",
+  security_alert: "Security alert",
 };
 const statusTone: Record<string, "success" | "danger" | "warning" | "neutral"> = {
   sent: "success", failed: "danger", pending: "warning", running: "neutral",
