@@ -25,6 +25,8 @@ import type {
   PrivacyConsentSettings,
   ProviderProtocol,
   SecurityEventCategory,
+  SecurityEventRecord,
+  SecurityEventResponse,
   SecurityEventSource,
   SecurityEventsListResponse,
   SecuritySeverity,
@@ -354,6 +356,12 @@ export async function getSecurityEvents(
   if (params.offset) query.set("offset", String(params.offset));
   const suffix = query.size ? `?${query.toString()}` : "";
   return api(`/security/events${suffix}`, "GET", undefined, signal) as Promise<SecurityEventsListResponse>;
+}
+
+/** Fetches one measured security signal by id (`GET /api/security/events/:id`). */
+export async function getSecurityEvent(id: string, signal?: AbortSignal): Promise<SecurityEventRecord> {
+  const data = await api(`/security/events/${encodeURIComponent(id)}`, "GET", undefined, signal) as SecurityEventResponse;
+  return data.event;
 }
 
 /** Counts measured security signals over the trailing window (`GET /api/security/summary?hours=N`), optionally per host. */

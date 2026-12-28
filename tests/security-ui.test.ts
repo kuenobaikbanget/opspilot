@@ -205,3 +205,51 @@ test("?event= deep link pre-selects the matching signal", async () => {
   expect(initial.detailPanel).toContain("fail2ban_ban:sshd");
   expect(initial.detailPanel).toContain("Signal detail");
 });
+
+test("partial source IP shows hint and does not send invalid srcIp query until complete", async () => {
+  const { partial, valid, requests } = await scenario("partial-src-ip");
+
+  expect(partial.ariaInvalid).toBe("true");
+  expect(partial.hint).toContain("Enter a full IPv4 or IPv6 address");
+  expect(requests.some((r: string) => r.includes("srcIp=192.0&") || r.endsWith("srcIp=192.0"))).toBe(false);
+
+  expect(valid.ariaInvalid).toBeNull();
+  expect(valid.hint).toBeNull();
+  expect(requests.some((r: string) => r.includes("srcIp=192.0.2.10"))).toBe(true);
+  expect(valid.rowLabels).toHaveLength(1);
+  expect(valid.rowLabels[0]).toContain("admin_login_failed");
+});
+
+test("summary window change does not refetch or reset events page, and page clamps when total shrinks", async () => {
+  const { onPage2, afterHoursRequests, afterHours, afterShrink } = await scenario("pagination-shrink");
+
+  expect(onPage2.pagination).toContain("page 2 of 2");
+  // Changing summary window only fetches /api/security/summary?hours=72 and keeps page 2.
+  expect(afterHoursRequests).toEqual(["GET /api/security/summary?hours=72"]);
+  expect(afterHours.pagination).toContain("page 2 of 2");
+
+  // When total shrinks from 34 to 20, page clamps to 1 of 1 with 1-20 (never 26-20).
+  expect(afterShrink.pagination).toContain("Showing 1–20 of 20 · page 1 of 1");
+  expect(afterShrink.pagination).not.toContain("26–20");
+});
+
+test("changing a filter from page 2 resets to offset=0 in a single events request", async () => {
+  const { afterFilterRequests, after } = await scenario("filter-reset");
+
+  const eventRequests = afterFilterRequests.filter((r: string) => r.startsWith("GET /api/security/events"));
+  expect(eventRequests).toHaveLength(1);
+  expect(eventRequests[0]).toContain("severity=high");
+  expect(eventRequests[0]).not.toContain("offset=25");
+  expect(after.pagination).toContain("page 1 of");
+});
+
+test("?event= deep link fetches and selects a signal on page 2+ and supports triage updates", async () => {
+  const { selected, afterTriage, requests } = await scenario("deep-link-page2");
+
+  expect(requests).toContain("GET /api/security/events/e0000000-0000-4000-8000-000000000129");
+  expect(selected.detailPanel).toContain("pagination_rule_29");
+  expect(selected.detailPanel).toContain("Signal detail");
+
+  expect(requests).toContain("POST /api/security/events/e0000000-0000-4000-8000-000000000129/triage");
+  expect(afterTriage.detailPanel).toContain("acknowledged");
+});

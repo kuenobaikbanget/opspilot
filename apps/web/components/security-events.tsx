@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Host } from "@opspilot/contracts";
 import {
+  isValidSecuritySrcIp,
   SECURITY_EVENT_CATEGORIES,
   SECURITY_TRIAGE_STATUSES,
   type SecurityEventCategory,
@@ -19,6 +20,7 @@ import { useCitationParam } from "../lib/use-citation-param";
 import {
   ApiError,
   escalateSecurityEvent,
+  getSecurityEvent,
   getSecurityEvents,
   getSecuritySummary,
   triageSecurityEvent,
@@ -95,53 +97,101 @@ export function SecurityEvents({ hosts, onOpenIncident }: SecurityEventsProps) {
   const [escalatedFilter, setEscalatedFilter] = useState("");
   const [page, setPage] = useState(0);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [deepLinkedEvent, setDeepLinkedEvent] = useState<SecurityEventRecord | null>(null);
   const [escalatingId, setEscalatingId] = useState<string | null>(null);
   const [triagingId, setTriagingId] = useState<string | null>(null);
   const [triageNote, setTriageNote] = useState("");
   const [actionError, setActionError] = useState("");
-  const reads = useRef<AbortController | null>(null);
+  const summaryReads = useRef<AbortController | null>(null);
+  const eventsReads = useRef<AbortController | null>(null);
+  const eventsRef = useRef<SecurityEventRecord[] | null>(null);
+  eventsRef.current = events;
 
   // Citation deep link (`/security?event=<uuid>`): pre-select the event once loaded.
   const eventParam = useCitationParam("event");
   const appliedEventParam = useRef<string | null>(null);
+  const eventsLoaded = events !== null;
 
-  // Debounce free-text filters so typing does not spam the API.
+  const trimmedSrcIp = srcIpFilter.trim();
+  const srcIpInvalid = trimmedSrcIp.length > 0 && !isValidSecuritySrcIp(trimmedSrcIp);
+
+  // Debounce free-text filters so typing does not spam the API, and only commit
+  // valid IPv4/IPv6 addresses for srcIp so partial typing never triggers a 400.
+  // Reset page directly on commit instead of a separate effect to avoid double-fetches.
   useEffect(() => {
-    const timer = setTimeout(() => setAppliedSrcIp(srcIpFilter.trim()), 300);
+    const nextValid = isValidSecuritySrcIp(trimmedSrcIp) ? trimmedSrcIp : "";
+    if (nextValid === appliedSrcIp) return;
+    const timer = setTimeout(() => {
+      setAppliedSrcIp(nextValid);
+      setPage(0);
+    }, 300);
     return () => clearTimeout(timer);
-  }, [srcIpFilter]);
+  }, [trimmedSrcIp, appliedSrcIp]);
+
   useEffect(() => {
-    const timer = setTimeout(() => setAppliedQuery(queryText.trim()), 300);
+    const nextQuery = queryText.trim();
+    if (nextQuery === appliedQuery) return;
+    const timer = setTimeout(() => {
+      setAppliedQuery(nextQuery);
+      setPage(0);
+    }, 300);
     return () => clearTimeout(timer);
-  }, [queryText]);
+  }, [queryText, appliedQuery]);
 
-  // Reset to the first page whenever a filter changes.
+  // Apply the deep-link selection once the event list has loaded; if the referenced
+  // signal is not on the active page (e.g. page 2+ or filtered out), fetch it by id.
   useEffect(() => {
-    setPage(0);
-  }, [hours, hostFilter, severityFilter, sourceFilter, categoryFilter, triageFilter, appliedSrcIp, appliedQuery, escalatedFilter]);
+    if (!eventParam) {
+      appliedEventParam.current = null;
+      setDeepLinkedEvent(null);
+      return;
+    }
+    if (appliedEventParam.current === eventParam) return;
+    if (!eventsLoaded) return;
 
-  // Apply the deep-link selection once the matching event is loaded.
-  useEffect(() => {
-    if (!eventParam || appliedEventParam.current === eventParam) return;
-    if (!events?.some((event) => event.id === eventParam)) return;
-    appliedEventParam.current = eventParam;
-    setSelectedId(eventParam);
-  }, [eventParam, events]);
+    const inActivePage = eventsRef.current?.find((event) => event.id === eventParam);
+    if (inActivePage) {
+      appliedEventParam.current = eventParam;
+      setDeepLinkedEvent(null);
+      setSelectedId(eventParam);
+      return;
+    }
 
-  const load = useCallback(
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const record = await getSecurityEvent(eventParam, controller.signal);
+        if (controller.signal.aborted) return;
+        appliedEventParam.current = eventParam;
+        setDeepLinkedEvent(record);
+        setSelectedId(record.id);
+      } catch (cause) {
+        if (controller.signal.aborted || (cause instanceof ApiError && cause.status === 401)) return;
+        appliedEventParam.current = eventParam;
+        setActionError(cause instanceof Error ? cause.message : "Referenced security signal could not be loaded.");
+      }
+    })();
+    return () => controller.abort();
+  }, [eventParam, eventsLoaded]);
+
+  const loadSummary = useCallback(
     async (signal: AbortSignal) => {
-      const isAbort = (cause: unknown) =>
-        signal.aborted || (cause instanceof ApiError && cause.status === 401);
       try {
         const data = await getSecuritySummary(hours, signal);
         if (signal.aborted) return;
         setSummary(data);
         setSummaryError("");
       } catch (cause) {
-        if (!isAbort(cause)) {
+        if (!signal.aborted && !(cause instanceof ApiError && cause.status === 401)) {
           setSummaryError(cause instanceof Error ? cause.message : "Summary could not be loaded.");
         }
       }
+    },
+    [hours],
+  );
+
+  const loadEvents = useCallback(
+    async (signal: AbortSignal) => {
       try {
         const data = await getSecurityEvents(
           {
@@ -151,7 +201,7 @@ export function SecurityEvents({ hosts, onOpenIncident }: SecurityEventsProps) {
             source: (sourceFilter || undefined) as SecurityEventSource | undefined,
             category: (categoryFilter || undefined) as SecurityEventCategory | undefined,
             triageStatus: (triageFilter || undefined) as SecurityTriageStatus | undefined,
-            srcIp: appliedSrcIp || undefined,
+            srcIp: appliedSrcIp && isValidSecuritySrcIp(appliedSrcIp) ? appliedSrcIp : undefined,
             q: appliedQuery || undefined,
             escalated: escalatedFilter === "" ? undefined : escalatedFilter === "true",
             limit: PAGE_SIZE,
@@ -163,25 +213,38 @@ export function SecurityEvents({ hosts, onOpenIncident }: SecurityEventsProps) {
         setEvents(data.events);
         setTotal(data.total);
         setEventsError("");
+        const maxPage = Math.max(0, Math.ceil(data.total / PAGE_SIZE) - 1);
+        setPage((current) => (current > maxPage ? maxPage : current));
       } catch (cause) {
-        if (!isAbort(cause)) {
+        if (!signal.aborted && !(cause instanceof ApiError && cause.status === 401)) {
           setEventsError(cause instanceof Error ? cause.message : "Security signals could not be loaded.");
         }
       }
     },
-    [hours, hostFilter, severityFilter, sourceFilter, categoryFilter, triageFilter, appliedSrcIp, appliedQuery, escalatedFilter, page],
+    [hostFilter, severityFilter, sourceFilter, categoryFilter, triageFilter, appliedSrcIp, appliedQuery, escalatedFilter, page],
   );
 
   useEffect(() => {
     const controller = new AbortController();
-    reads.current = controller;
-    void load(controller.signal);
-    const timer = setInterval(() => void load(controller.signal), 10_000);
+    summaryReads.current = controller;
+    void loadSummary(controller.signal);
+    const timer = setInterval(() => void loadSummary(controller.signal), 10_000);
     return () => {
       controller.abort();
       clearInterval(timer);
     };
-  }, [load]);
+  }, [loadSummary]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    eventsReads.current = controller;
+    void loadEvents(controller.signal);
+    const timer = setInterval(() => void loadEvents(controller.signal), 10_000);
+    return () => {
+      controller.abort();
+      clearInterval(timer);
+    };
+  }, [loadEvents]);
 
   async function escalate(event: SecurityEventRecord) {
     setEscalatingId(event.id);
@@ -190,6 +253,9 @@ export function SecurityEvents({ hosts, onOpenIncident }: SecurityEventsProps) {
       const result = await escalateSecurityEvent(event.id);
       setEvents((current) =>
         current?.map((item) => (item.id === event.id ? { ...item, incident_id: result.incident_id } : item)) ?? null,
+      );
+      setDeepLinkedEvent((current) =>
+        current?.id === event.id ? { ...current, incident_id: result.incident_id } : current,
       );
     } catch (cause) {
       if (!(cause instanceof ApiError && cause.status === 401)) {
@@ -209,19 +275,17 @@ export function SecurityEvents({ hosts, onOpenIncident }: SecurityEventsProps) {
         status,
         ...(note ? { note } : {}),
       });
+      const applyTriage = (item: SecurityEventRecord): SecurityEventRecord => ({
+        ...item,
+        triage_status: result.triage_status,
+        triaged_at: result.triaged_at,
+        triaged_by: result.triaged_by,
+        triage_note: result.triage_note,
+      });
       setEvents((current) =>
-        current?.map((item) =>
-          item.id === event.id
-            ? {
-                ...item,
-                triage_status: result.triage_status,
-                triaged_at: result.triaged_at,
-                triaged_by: result.triaged_by,
-                triage_note: result.triage_note,
-              }
-            : item,
-        ) ?? null,
+        current?.map((item) => (item.id === event.id ? applyTriage(item) : item)) ?? null,
       );
+      setDeepLinkedEvent((current) => (current?.id === event.id ? applyTriage(current) : current));
       setTriageNote("");
     } catch (cause) {
       if (!(cause instanceof ApiError && cause.status === 401)) {
@@ -234,11 +298,14 @@ export function SecurityEvents({ hosts, onOpenIncident }: SecurityEventsProps) {
 
   // All filtering is server-side; the loaded page is exactly what the API returned.
   const visibleEvents = events ?? [];
-  const selected = visibleEvents.find((event) => event.id === selectedId) ?? null;
+  const selected =
+    visibleEvents.find((event) => event.id === selectedId) ??
+    (deepLinkedEvent?.id === selectedId ? deepLinkedEvent : null);
   const highCritical = summary ? summary.by_severity.high + summary.by_severity.critical : 0;
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-  const pageStart = total === 0 ? 0 : page * PAGE_SIZE + 1;
-  const pageEnd = Math.min(total, (page + 1) * PAGE_SIZE);
+  const effectivePage = Math.min(page, totalPages - 1);
+  const pageStart = total === 0 ? 0 : effectivePage * PAGE_SIZE + 1;
+  const pageEnd = Math.min(total, (effectivePage + 1) * PAGE_SIZE);
 
   function actionFor(event: SecurityEventRecord) {
     if (event.incident_id !== null) {
@@ -281,7 +348,7 @@ export function SecurityEvents({ hosts, onOpenIncident }: SecurityEventsProps) {
       </label>
       <label className="security-filter">
         <span>Host</span>
-        <Select value={hostFilter} onChange={(e) => setHostFilter(e.target.value)} aria-label="Filter by host">
+        <Select value={hostFilter} onChange={(e) => { setHostFilter(e.target.value); setPage(0); }} aria-label="Filter by host">
           <option value="">All hosts</option>
           <option value="hub">Hub-only</option>
           {hosts.map((host) => <option key={host.id} value={host.id}>{host.hostname}</option>)}
@@ -289,7 +356,7 @@ export function SecurityEvents({ hosts, onOpenIncident }: SecurityEventsProps) {
       </label>
       <label className="security-filter">
         <span>Severity</span>
-        <Select value={severityFilter} onChange={(e) => setSeverityFilter(e.target.value)} aria-label="Filter by severity">
+        <Select value={severityFilter} onChange={(e) => { setSeverityFilter(e.target.value); setPage(0); }} aria-label="Filter by severity">
           <option value="">All</option>
           <option value="critical">critical</option>
           <option value="high">high</option>
@@ -299,28 +366,28 @@ export function SecurityEvents({ hosts, onOpenIncident }: SecurityEventsProps) {
       </label>
       <label className="security-filter">
         <span>Source</span>
-        <Select value={sourceFilter} onChange={(e) => setSourceFilter(e.target.value)} aria-label="Filter by source">
+        <Select value={sourceFilter} onChange={(e) => { setSourceFilter(e.target.value); setPage(0); }} aria-label="Filter by source">
           <option value="">All</option>
           {SUMMARY_SOURCES.map((source) => <option key={source} value={source}>{source}</option>)}
         </Select>
       </label>
       <label className="security-filter">
         <span>Category</span>
-        <Select value={categoryFilter} onChange={(e) => setCategoryFilter(e.target.value)} aria-label="Filter by category">
+        <Select value={categoryFilter} onChange={(e) => { setCategoryFilter(e.target.value); setPage(0); }} aria-label="Filter by category">
           <option value="">All</option>
           {SECURITY_EVENT_CATEGORIES.map((category) => <option key={category} value={category}>{category}</option>)}
         </Select>
       </label>
       <label className="security-filter">
         <span>Triage</span>
-        <Select value={triageFilter} onChange={(e) => setTriageFilter(e.target.value)} aria-label="Filter by triage status">
+        <Select value={triageFilter} onChange={(e) => { setTriageFilter(e.target.value); setPage(0); }} aria-label="Filter by triage status">
           <option value="">All</option>
           {SECURITY_TRIAGE_STATUSES.map((status) => <option key={status} value={status}>{status}</option>)}
         </Select>
       </label>
       <label className="security-filter">
         <span>Status</span>
-        <Select value={escalatedFilter} onChange={(e) => setEscalatedFilter(e.target.value)} aria-label="Filter by escalation status">
+        <Select value={escalatedFilter} onChange={(e) => { setEscalatedFilter(e.target.value); setPage(0); }} aria-label="Filter by escalation status">
           <option value="">All</option>
           <option value="true">Escalated</option>
           <option value="false">Signals only</option>
@@ -335,8 +402,15 @@ export function SecurityEvents({ hosts, onOpenIncident }: SecurityEventsProps) {
           onChange={(e) => setSrcIpFilter(e.target.value)}
           placeholder="e.g. 192.0.2.10"
           aria-label="Filter by source IP"
+          aria-invalid={srcIpInvalid || undefined}
+          aria-describedby={srcIpInvalid ? "security-src-ip-hint" : undefined}
           maxLength={64}
         />
+        {srcIpInvalid && (
+          <span id="security-src-ip-hint" className="security-filter-hint">
+            Enter a full IPv4 or IPv6 address
+          </span>
+        )}
       </label>
       <label className="security-filter">
         <span>Rule search</span>
@@ -350,7 +424,14 @@ export function SecurityEvents({ hosts, onOpenIncident }: SecurityEventsProps) {
           maxLength={120}
         />
       </label>
-      <Button size="sm" onClick={() => { const c = reads.current; if (c) void load(c.signal); }}>
+      <Button
+        size="sm"
+        className="security-controls-refresh"
+        onClick={() => {
+          if (summaryReads.current) void loadSummary(summaryReads.current.signal);
+          if (eventsReads.current) void loadEvents(eventsReads.current.signal);
+        }}
+      >
         <WorkspaceIcon name="refresh" />Refresh
       </Button>
     </div>
@@ -466,23 +547,23 @@ export function SecurityEvents({ hosts, onOpenIncident }: SecurityEventsProps) {
               <Button
                 size="sm"
                 variant="secondary"
-                disabled={page === 0 || events === null}
+                disabled={effectivePage === 0 || events === null}
                 aria-label="Previous page"
-                onClick={() => setPage((current) => Math.max(0, current - 1))}
+                onClick={() => setPage((current) => Math.max(0, Math.min(current, totalPages - 1) - 1))}
               >
                 Previous
               </Button>
               <span className="security-pagination-status" role="status">
                 {total === 0
                   ? "No matching signals"
-                  : `Showing ${pageStart}–${pageEnd} of ${total} · page ${page + 1} of ${totalPages}`}
+                  : `Showing ${pageStart}–${pageEnd} of ${total} · page ${effectivePage + 1} of ${totalPages}`}
               </span>
               <Button
                 size="sm"
                 variant="secondary"
                 disabled={events === null || pageEnd >= total}
                 aria-label="Next page"
-                onClick={() => setPage((current) => current + 1)}
+                onClick={() => setPage((current) => Math.min(totalPages - 1, current + 1))}
               >
                 Next
               </Button>

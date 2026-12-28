@@ -20,6 +20,7 @@ import {
   type EscalateSecurityEventResponse,
   type SecurityEventCategory,
   type SecurityEventRecord,
+  type SecurityEventResponse,
   type SecurityEventSource,
   type SecurityEventsListResponse,
   type SecuritySeverity,
@@ -650,13 +651,14 @@ async function escalateSecurityEventRoute(id: string): Promise<Response> {
 
 /**
  * `POST /api/security/events/:id/triage` — records a human triage decision on one
- * measured security event. The update is atomic (SELECT ... FOR UPDATE inside
- * db.begin): acknowledging/dismissing stamps triaged_at=NOW() and triaged_by='admin';
- * reopening to 'open' clears both back to NULL. An optional note is sanitized and
- * redacted per the workspace privacy settings and capped at
- * MAX_SECURITY_TRIAGE_NOTE_CHARS before storage. A non-secret audit_events row
- * (security.event_triaged) records { eventId, previousStatus, status, hasNote } —
- * never the raw note content.
+ * measured security event. The update and its non-secret `audit_events` row are
+ * atomic (`SELECT ... FOR UPDATE` + `audit(..., tx)` inside `db.begin`):
+ * acknowledging/dismissing stamps triaged_at=NOW() and triaged_by='admin';
+ * reopening to 'open' clears both back to NULL. An optional note is sanitized,
+ * redacted per the workspace privacy settings, trimmed, and capped at
+ * MAX_SECURITY_TRIAGE_NOTE_CHARS (stored as NULL if nothing remains after
+ * sanitization). The audit row (`security.event_triaged`) records
+ * { eventId, previousStatus, status, hasNote } — never the raw note content.
  */
 async function triageSecurityEventRoute(req: Request, id: string): Promise<Response> {
   if (!urlUUID(id)) return invalid("Invalid security event id");
@@ -671,51 +673,62 @@ async function triageSecurityEventRoute(req: Request, id: string): Promise<Respo
   }
 
   try {
-    // Sanitize + redact the optional note per workspace privacy settings before storage.
-    let storedNote: string | null = null;
-    if (triage.note !== undefined) {
-      const privacy = await getPrivacySettings(db);
-      const options = { redactEmail: privacy.redactPii, redactIp: privacy.redactPii };
-      storedNote = redactText(sanitizeEvidenceText(triage.note).text, options).text.slice(0, MAX_SECURITY_TRIAGE_NOTE_CHARS);
-    }
-
     const outcome = await db.begin(async (tx): Promise<
       | { kind: "not_found" }
-      | { kind: "updated"; previousStatus: SecurityTriageStatus; triagedAt: Date | null; triagedBy: string | null }
+      | { kind: "updated"; triagedAt: Date | null; triagedBy: string | null; storedNote: string | null }
     > => {
       const rows = await tx<{ triage_status: SecurityTriageStatus }[]>`
         SELECT triage_status FROM security_events WHERE id=${id} FOR UPDATE`;
       const row = rows[0];
       if (!row) return { kind: "not_found" };
       const previousStatus = row.triage_status;
+
+      // Sanitize + redact the optional note per workspace privacy settings before storage.
+      // Trim after sanitization/slicing so control/ANSI-only notes normalize to null.
+      let storedNote: string | null = null;
+      if (triage.note !== undefined) {
+        const privacy = await getPrivacySettings(tx);
+        const options = { redactEmail: privacy.redactPii, redactIp: privacy.redactPii };
+        const cleaned = redactText(sanitizeEvidenceText(triage.note).text, options).text
+          .trim()
+          .slice(0, MAX_SECURITY_TRIAGE_NOTE_CHARS)
+          .trim();
+        storedNote = cleaned.length > 0 ? cleaned : null;
+      }
+
+      let triagedAt: Date | null = null;
+      let triagedBy: string | null = null;
       if (triage.status === "open") {
         await tx`UPDATE security_events
           SET triage_status='open', triaged_at=NULL, triaged_by=NULL, triage_note=${storedNote}
           WHERE id=${id}`;
-        return { kind: "updated", previousStatus, triagedAt: null, triagedBy: null };
+      } else {
+        const updated = await tx<{ triaged_at: Date; triaged_by: string }[]>`
+          UPDATE security_events
+          SET triage_status=${triage.status}, triaged_at=NOW(), triaged_by='admin', triage_note=${storedNote}
+          WHERE id=${id}
+          RETURNING triaged_at, triaged_by`;
+        triagedAt = updated[0]?.triaged_at ?? null;
+        triagedBy = updated[0]?.triaged_by ?? null;
       }
-      const updated = await tx<{ triaged_at: Date; triaged_by: string }[]>`
-        UPDATE security_events
-        SET triage_status=${triage.status}, triaged_at=NOW(), triaged_by='admin', triage_note=${storedNote}
-        WHERE id=${id}
-        RETURNING triaged_at, triaged_by`;
-      return {
-        kind: "updated",
-        previousStatus,
-        triagedAt: updated[0]?.triaged_at ?? null,
-        triagedBy: updated[0]?.triaged_by ?? null,
-      };
+
+      // Non-secret audit row in the same transaction: never the raw note content.
+      await audit(
+        "security.event_triaged",
+        id,
+        {
+          eventId: id,
+          previousStatus,
+          status: triage.status,
+          hasNote: storedNote !== null,
+        },
+        tx,
+      );
+
+      return { kind: "updated", triagedAt, triagedBy, storedNote };
     });
 
     if (outcome.kind === "not_found") return invalid("Security event not found", 404);
-
-    // Non-secret audit row: never the raw note content, only whether one was provided.
-    await audit("security.event_triaged", id, {
-      eventId: id,
-      previousStatus: outcome.previousStatus,
-      status: triage.status,
-      hasNote: storedNote !== null,
-    });
 
     const response: TriageSecurityEventResponse = {
       ok: true,
@@ -723,7 +736,7 @@ async function triageSecurityEventRoute(req: Request, id: string): Promise<Respo
       triage_status: triage.status,
       triaged_at: outcome.triagedAt ? outcome.triagedAt.toISOString() : null,
       triaged_by: outcome.triagedBy,
-      triage_note: storedNote,
+      triage_note: outcome.storedNote,
     };
     return j(response);
   } catch (error) {
@@ -732,10 +745,20 @@ async function triageSecurityEventRoute(req: Request, id: string): Promise<Respo
   }
 }
 
+async function getSecurityEventRoute(id: string): Promise<Response> {
+  if (!urlUUID(id)) return invalid("Invalid security event id");
+  const rows = await db<SecurityEventRow[]>`SELECT ${db.unsafe(SECURITY_EVENT_COLUMNS)} FROM security_events WHERE id=${id}`;
+  if (!rows.length) return invalid("Security event not found", 404);
+  const response: SecurityEventResponse = { event: rowToRecord(rows[0]) };
+  return j(response);
+}
+
 /** Security admin HTTP. Called only behind the admin auth and CSRF guards. */
 export async function securityRoutes(req: Request, path: string, method: string): Promise<Response | null> {
   if (path === "/api/security/events" && method === "GET") return listSecurityEvents(req);
   if (path === "/api/security/summary" && method === "GET") return securitySummary(req);
+  const detail = path.match(/^\/api\/security\/events\/([^/]+)$/);
+  if (detail && method === "GET") return getSecurityEventRoute(detail[1]);
   const escalate = path.match(/^\/api\/security\/events\/([^/]+)\/escalate$/);
   if (escalate && method === "POST") return escalateSecurityEventRoute(escalate[1]);
   const triage = path.match(/^\/api\/security\/events\/([^/]+)\/triage$/);

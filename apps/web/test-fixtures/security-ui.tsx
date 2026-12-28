@@ -187,6 +187,18 @@ const fixtureFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     const page = filtered.slice(offset, offset + limit);
     return json({ events: page, total: filtered.length, limit, offset });
   }
+  const singleEvent = /^\/api\/security\/events\/([^/]+)$/.exec(path);
+  if (singleEvent && (init?.method ?? "GET") === "GET") {
+    if (hangSecurity) return new Promise<Response>(() => {});
+    if (securityStatus !== 200) return json({ error: "Fixture security outage" }, securityStatus);
+    const id = singleEvent[1];
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+      return json({ error: "Invalid security event id", code: "invalid_request" }, 400);
+    }
+    const found = mutableEvents.find((e) => e.id === id);
+    if (!found) return json({ error: "Security event not found", code: "invalid_request" }, 404);
+    return json({ event: found });
+  }
   const escalate = /^\/api\/security\/events\/([^/]+)\/escalate$/.exec(path);
   if (escalate && init?.method === "POST") {
     if (escalateStatus !== 201) return json({ error: "Fixture escalation outage" }, escalateStatus);
@@ -305,12 +317,17 @@ async function setInputByLabel(label: string, value: string) {
 }
 
 try {
-  // Pagination scenario: inflate the fixture with enough events to span pages.
-  if (scenario === "pagination") {
+  // Pagination / shrink / page-2 deep-link scenarios: inflate with enough events to span pages.
+  if (
+    scenario === "pagination" ||
+    scenario === "pagination-shrink" ||
+    scenario === "filter-reset" ||
+    scenario === "deep-link-page2"
+  ) {
     for (let i = 0; i < 30; i++) {
       mutableEvents.push({
         ...fixtureEvents[1],
-        id: `e0000000-0000-4000-8000-0000000000${String(100 + i).padStart(2, "0")}`,
+        id: `e0000000-0000-4000-8000-000000000${String(100 + i).padStart(3, "0")}`,
         rule_name: `pagination_rule_${i}`,
         observed_at: iso(now() - (300_000 + i * 1000)),
         created_at: iso(now() - (300_000 + i * 1000)),
@@ -405,6 +422,67 @@ try {
       // Allow the effect chain (param -> events loaded -> selection) to settle.
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });
       console.log(JSON.stringify({ initial: snapshot(), requests }));
+      break;
+    }
+    case "partial-src-ip": {
+      await setInputByLabel("Filter by source IP", "192.0");
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 350)); });
+      const inputPartial = [...document.querySelectorAll<HTMLInputElement>("input")].find(
+        (element) => element.getAttribute("aria-label") === "Filter by source IP",
+      );
+      const partial = {
+        ...snapshot(),
+        ariaInvalid: inputPartial?.getAttribute("aria-invalid") ?? null,
+        hint: document.querySelector("#security-src-ip-hint")?.textContent ?? null,
+        requestCount: requests.length,
+      };
+      await setInputByLabel("Filter by source IP", "192.0.2.10");
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 350)); });
+      const valid = {
+        ...snapshot(),
+        ariaInvalid: inputPartial?.getAttribute("aria-invalid") ?? null,
+        hint: document.querySelector("#security-src-ip-hint")?.textContent ?? null,
+      };
+      console.log(JSON.stringify({ partial, valid, requests }));
+      break;
+    }
+    case "pagination-shrink": {
+      await clickAria("Next page");
+      const onPage2 = snapshot();
+      // Changing summary window only fetches summary; stays on page 2 with no events refetch.
+      const beforeHoursChange = requests.length;
+      await setSelectByLabel("Summary window", "72");
+      const afterHoursRequests = requests.slice(beforeHoursChange);
+      const afterHours = snapshot();
+      // Shrink dataset below page size while on page 2, then trigger Refresh.
+      mutableEvents.length = 20;
+      await clickText("Refresh");
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+      const afterShrink = snapshot();
+      console.log(JSON.stringify({ onPage2, afterHoursRequests, afterHours, afterShrink, requests }));
+      break;
+    }
+    case "filter-reset": {
+      await clickAria("Next page");
+      const beforeFilter = requests.length;
+      await setSelectByLabel("Filter by severity", "high");
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+      const afterFilterRequests = requests.slice(beforeFilter);
+      console.log(JSON.stringify({ afterFilterRequests, after: snapshot(), requests }));
+      break;
+    }
+    case "deep-link-page2": {
+      // Event 129 is on page 2 (index 33, outside the first 25 events on page 1).
+      const page2Id = "e0000000-0000-4000-8000-000000000129";
+      await act(async () => {
+        window.history.pushState(null, "", `/security?event=${page2Id}`);
+        window.dispatchEvent(new window.PopStateEvent("popstate"));
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });
+      const selected = snapshot();
+      await clickAria("Acknowledge signal: pagination_rule_29");
+      const afterTriage = snapshot();
+      console.log(JSON.stringify({ selected, afterTriage, requests }));
       break;
     }
     default:

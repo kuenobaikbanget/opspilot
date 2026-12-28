@@ -412,6 +412,15 @@ integration("security events: hub auth recording, capability-gated ingestion, es
       expect(list.events.length).toBe(total);
       expect(list.events[0].observed_at).toBeString();
 
+      // Single-event lookup endpoint (used by deep links for page 2+ signals).
+      const firstId = list.events[0].id as string;
+      expect((await api(`/api/security/events/${firstId}`, "GET", undefined, false)).status).toBe(401);
+      expect((await api("/api/security/events/not-a-uuid")).status).toBe(400);
+      expect((await api(`/api/security/events/${crypto.randomUUID()}`)).status).toBe(404);
+      const singleRes = await api(`/api/security/events/${firstId}`);
+      expect(singleRes.status).toBe(200);
+      expect((await singleRes.json()).event.id).toBe(firstId);
+
       const highOnly = await (await api("/api/security/events?severity=high")).json();
       expect(highOnly.events.length).toBeGreaterThan(0);
       expect(highOnly.events.every((e: { severity: string }) => e.severity === "high")).toBe(true);
@@ -602,6 +611,51 @@ integration("security events: hub auth recording, capability-gated ingestion, es
       expect(reopenedRow.triage_status).toBe("open");
       expect(reopenedRow.triaged_at).toBeNull();
       expect(reopenedRow.triaged_by).toBeNull();
+
+      // ANSI/control-only note normalizes to null with hasNote=false in audit_events.
+      const ansiNoteRes = await api(`/api/security/events/${triageTargetId}/triage`, "POST", {
+        status: "dismissed",
+        note: "\u001b[31m\u0007\u001b[0m",
+      });
+      expect(ansiNoteRes.status).toBe(200);
+      const ansiNoteBody = await ansiNoteRes.json();
+      expect(ansiNoteBody.triage_note).toBeNull();
+      const ansiRow = (await db<{ triage_note: string | null }[]>`
+        SELECT triage_note FROM security_events WHERE id=${triageTargetId}`)[0];
+      expect(ansiRow.triage_note).toBeNull();
+      const ansiAudit = await db<{ data: Record<string, unknown> }[]>`
+        SELECT data FROM audit_events WHERE action='security.event_triaged' AND target_id=${triageTargetId}
+        ORDER BY created_at DESC LIMIT 1`;
+      expect(ansiAudit[0].data.hasNote).toBe(false);
+
+      // Atomicity: if audit_events insert fails inside the transaction, the triage update rolls back.
+      await db.unsafe(`
+        CREATE OR REPLACE FUNCTION fail_security_triage_audit() RETURNS trigger AS $$
+        BEGIN
+          IF NEW.action = 'security.event_triaged' THEN
+            RAISE EXCEPTION 'simulated audit failure';
+          END IF;
+          RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql;
+        CREATE TRIGGER trg_fail_security_triage_audit
+        BEFORE INSERT ON audit_events
+        FOR EACH ROW EXECUTE FUNCTION fail_security_triage_audit();
+      `);
+      try {
+        const rolledBackRes = await api(`/api/security/events/${triageTargetId}/triage`, "POST", {
+          status: "open",
+        });
+        expect(rolledBackRes.status).toBe(500);
+        const stillDismissed = (await db<{ triage_status: string }[]>`
+          SELECT triage_status FROM security_events WHERE id=${triageTargetId}`)[0];
+        expect(stillDismissed.triage_status).toBe("dismissed");
+      } finally {
+        await db.unsafe(`
+          DROP TRIGGER IF EXISTS trg_fail_security_triage_audit ON audit_events;
+          DROP FUNCTION IF EXISTS fail_security_triage_audit();
+        `);
+      }
     } finally {
       hub.kill();
     }

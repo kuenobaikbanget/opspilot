@@ -127,6 +127,11 @@ export type SecurityEventsListResponse = {
   offset: number;
 };
 
+/** `GET /api/security/events/:id` response. */
+export type SecurityEventResponse = {
+  event: SecurityEventRecord;
+};
+
 /** `GET /api/security/summary` response: counts over the requested trailing window. */
 export type SecuritySummaryResponse = {
   window_hours: number;
