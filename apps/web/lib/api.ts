@@ -29,6 +29,9 @@ import type {
   SecurityEventsListResponse,
   SecuritySeverity,
   SecuritySummaryResponse,
+  SecurityTriageStatus,
+  TriageSecurityEventRequest,
+  TriageSecurityEventResponse,
   UpdateAiPersonaRequest,
   UpdateAiSkillRequest,
   UpdateChatThreadRequest,
@@ -317,16 +320,20 @@ export async function listNotificationDeliveries(
 }
 
 // ---------------------------------------------------------------------------
-// Security monitoring: measured signals, summary and incident escalation
+// Security monitoring: measured signals, summary, triage and incident escalation
 // ---------------------------------------------------------------------------
 
 /** Lists measured security signals (`GET /api/security/events`), optionally filtered. */
 export async function getSecurityEvents(
   params: {
     agentId?: string;
+    scope?: "hub" | "host";
     severity?: SecuritySeverity;
     source?: SecurityEventSource;
     category?: SecurityEventCategory;
+    triageStatus?: SecurityTriageStatus;
+    srcIp?: string;
+    q?: string;
     escalated?: boolean;
     limit?: number;
     offset?: number;
@@ -335,9 +342,13 @@ export async function getSecurityEvents(
 ): Promise<SecurityEventsListResponse> {
   const query = new URLSearchParams();
   if (params.agentId) query.set("agentId", params.agentId);
+  if (params.scope) query.set("scope", params.scope);
   if (params.severity) query.set("severity", params.severity);
   if (params.source) query.set("source", params.source);
   if (params.category) query.set("category", params.category);
+  if (params.triageStatus) query.set("triageStatus", params.triageStatus);
+  if (params.srcIp) query.set("srcIp", params.srcIp);
+  if (params.q) query.set("q", params.q);
   if (params.escalated !== undefined) query.set("escalated", String(params.escalated));
   if (params.limit) query.set("limit", String(params.limit));
   if (params.offset) query.set("offset", String(params.offset));
@@ -345,9 +356,11 @@ export async function getSecurityEvents(
   return api(`/security/events${suffix}`, "GET", undefined, signal) as Promise<SecurityEventsListResponse>;
 }
 
-/** Counts measured security signals over the trailing window (`GET /api/security/summary?hours=N`). */
-export async function getSecuritySummary(hours = 24, signal?: AbortSignal): Promise<SecuritySummaryResponse> {
-  return api(`/security/summary?hours=${hours}`, "GET", undefined, signal) as Promise<SecuritySummaryResponse>;
+/** Counts measured security signals over the trailing window (`GET /api/security/summary?hours=N`), optionally per host. */
+export async function getSecuritySummary(hours = 24, signal?: AbortSignal, agentId?: string): Promise<SecuritySummaryResponse> {
+  const query = new URLSearchParams({ hours: String(hours) });
+  if (agentId) query.set("agentId", agentId);
+  return api(`/security/summary?${query.toString()}`, "GET", undefined, signal) as Promise<SecuritySummaryResponse>;
 }
 
 /**
@@ -358,6 +371,21 @@ export async function getSecuritySummary(hours = 24, signal?: AbortSignal): Prom
  */
 export async function escalateSecurityEvent(id: string): Promise<EscalateSecurityEventResponse> {
   return api(`/security/events/${encodeURIComponent(id)}/escalate`, "POST") as Promise<EscalateSecurityEventResponse>;
+}
+
+/**
+ * Records a human triage decision on one measured signal
+ * (`POST /api/security/events/:id/triage`, CSRF-authenticated). `status` is
+ * open|acknowledged|dismissed; `note` is an optional bounded human note that the
+ * Hub sanitizes and redacts per workspace privacy settings before storage.
+ * Triage state stays distinct from the measured severity and from escalated
+ * incidents — it is a human review annotation, not a resolution.
+ */
+export async function triageSecurityEvent(
+  id: string,
+  req: TriageSecurityEventRequest,
+): Promise<TriageSecurityEventResponse> {
+  return api(`/security/events/${encodeURIComponent(id)}/triage`, "POST", req) as Promise<TriageSecurityEventResponse>;
 }
 
 export async function api(path: string, method = "GET", payload?: unknown, signal?: AbortSignal) {

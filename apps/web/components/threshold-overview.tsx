@@ -5,6 +5,7 @@ import { ENDPOINT_STALE_AFTER_MS, endpointBadgeText, endpointBadgeTone, endpoint
 import { categoryForResource, hasFreshSample, nearLimitHeadroom, percent, pressure, resourcePressure, resources, type Pressure, type Resource } from "../lib/host-pressure";
 import { EndpointMonitorRow, EndpointProbeDetails } from "./endpoint-monitors";
 import { HostSystemd, systemdCollection, systemdStates } from "./host-systemd";
+import { SecuritySignalsStrip } from "./security-strip";
 import { AsciiCardReveal, AsciiCardSkeleton, AsciiLoading, AsciiPressureTrack, OVERVIEW_CARD_REVEAL, OVERVIEW_FAST_REVEAL } from "./ascii-card-reveal";
 import { Badge, Button, ButtonLink } from "./ui";
 
@@ -687,6 +688,8 @@ export function ThresholdOverview({
           {summarySection}
         </AsciiCardReveal>
       )}
+
+      <SecuritySignalsStrip refreshKey={refreshKey} />
 
       <div className="overview-pressure-workspace">
         <div className="overview-pressure-sources">

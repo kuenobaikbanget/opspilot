@@ -145,8 +145,10 @@ integration("security events: hub auth recording, capability-gated ingestion, es
       expect((await api("/api/security/events", "GET", undefined, false)).status).toBe(401);
       expect((await api("/api/security/summary", "GET", undefined, false)).status).toBe(401);
       expect((await api(`/api/security/events/${crypto.randomUUID()}/escalate`, "POST", {}, false)).status).toBe(401);
-      // Authenticated but missing the CSRF header on the state-changing route.
+      expect((await api(`/api/security/events/${crypto.randomUUID()}/triage`, "POST", { status: "open" }, false)).status).toBe(401);
+      // Authenticated but missing the CSRF header on the state-changing routes.
       expect((await api(`/api/security/events/${crypto.randomUUID()}/escalate`, "POST", {}, true, false)).status).toBe(403);
+      expect((await api(`/api/security/events/${crypto.randomUUID()}/triage`, "POST", { status: "open" }, true, false)).status).toBe(403);
 
       // --- Phase 2: invalid query params are rejected with 400 ---
       for (const bad of [
@@ -160,9 +162,17 @@ integration("security events: hub auth recording, capability-gated ingestion, es
         "/api/security/events?category=nope",
         "/api/security/events?escalated=maybe",
         "/api/security/events?agentId=not-a-uuid",
+        "/api/security/events?scope=invalid",
+        "/api/security/events?scope=hub&agentId=" + crypto.randomUUID(),
+        "/api/security/events?triageStatus=nope",
+        "/api/security/events?srcIp=999.1.1.1",
+        "/api/security/events?srcIp=not-an-ip",
+        "/api/security/events?q=",
+        "/api/security/events?q=" + "x".repeat(121),
         "/api/security/summary?hours=0",
         "/api/security/summary?hours=721",
         "/api/security/summary?hours=abc",
+        "/api/security/summary?agentId=not-a-uuid",
       ]) {
         expect((await api(bad)).status).toBe(400);
       }
@@ -420,6 +430,40 @@ integration("security events: hub auth recording, capability-gated ingestion, es
       expect(agentOnly.events.length).toBeGreaterThan(0);
       expect(agentOnly.events.every((e: { agent_id: string | null }) => e.agent_id === agentA.agentId)).toBe(true);
 
+      // Server-side scope filters: hub = agent_id IS NULL, host = agent_id IS NOT NULL.
+      const scopeHub = await (await api("/api/security/events?scope=hub")).json();
+      expect(scopeHub.events.length).toBeGreaterThan(0);
+      expect(scopeHub.events.every((e: { agent_id: string | null }) => e.agent_id === null)).toBe(true);
+      const scopeHost = await (await api("/api/security/events?scope=host")).json();
+      expect(scopeHost.events.length).toBeGreaterThan(0);
+      expect(scopeHost.events.every((e: { agent_id: string | null }) => e.agent_id !== null)).toBe(true);
+
+      // srcIp filter: only events from that exact IP.
+      const srcIpFiltered = await (await api("/api/security/events?srcIp=198.51.100.23")).json();
+      expect(srcIpFiltered.events.length).toBeGreaterThan(0);
+      expect(srcIpFiltered.events.every((e: { src_ip: string | null }) => e.src_ip === "198.51.100.23")).toBe(true);
+
+      // q filter: case-insensitive rule_name substring search.
+      const qFiltered = await (await api("/api/security/events?q=SSHD_BRUTEFORCE")).json();
+      expect(qFiltered.events.length).toBeGreaterThan(0);
+      expect(qFiltered.events.every((e: { rule_name: string }) => e.rule_name.toLowerCase().includes("sshd_bruteforce"))).toBe(true);
+      // LIKE wildcards in q are escaped (literal match, not pattern).
+      const qWildcard = await (await api("/api/security/events?q=" + encodeURIComponent("100%"))).json();
+      expect(qWildcard.events.every((e: { rule_name: string }) => e.rule_name.includes("100%"))).toBe(true);
+
+      // triageStatus filter: all events start as 'open'.
+      const triageOpen = await (await api("/api/security/events?triageStatus=open")).json();
+      expect(triageOpen.total).toBe(total);
+      const triageAcked = await (await api("/api/security/events?triageStatus=acknowledged")).json();
+      expect(triageAcked.total).toBe(0);
+
+      // Per-host summary via agentId filter.
+      const hostSummary = await (await api(`/api/security/summary?agentId=${agentA.agentId}`)).json();
+      expect(hostSummary.total).toBe(agentOnly.total);
+      expect(hostSummary.by_triage.open).toBe(agentOnly.total);
+      expect(hostSummary.by_triage.acknowledged).toBe(0);
+      expect(hostSummary.by_triage.dismissed).toBe(0);
+
       const page1 = await (await api("/api/security/events?limit=5&offset=0")).json();
       const page2 = await (await api("/api/security/events?limit=5&offset=5")).json();
       expect(page1.events).toHaveLength(5);
@@ -433,6 +477,7 @@ integration("security events: hub auth recording, capability-gated ingestion, es
       expect(summary.escalated).toBe(escalated.total);
       expect(summary.by_severity.low + summary.by_severity.medium + summary.by_severity.high + summary.by_severity.critical).toBe(total);
       expect(summary.by_source.hub_auth).toBeGreaterThan(0);
+      expect(summary.by_triage.open + summary.by_triage.acknowledged + summary.by_triage.dismissed).toBe(total);
       expect(Array.isArray(summary.top_categories)).toBe(true);
       const summary1h = await (await api("/api/security/summary?hours=1")).json();
       expect(summary1h.window_hours).toBe(1);
@@ -475,6 +520,88 @@ integration("security events: hub auth recording, capability-gated ingestion, es
       expect((await api(`/api/security/events/${hubLevelId}/escalate`, "POST", {})).status).toBe(400);
       expect((await api("/api/security/events/not-a-uuid/escalate", "POST", {})).status).toBe(400);
       expect((await api(`/api/security/events/${crypto.randomUUID()}/escalate`, "POST", {})).status).toBe(404);
+
+      // --- Phase 13: triage workflow (acknowledge, note redaction, reopen, audit) ---
+      const triageTargetId = (await db<{ id: string }[]>`SELECT id FROM security_events WHERE rule_name='low_event'`)[0].id;
+
+      // Negative: invalid UUID, unknown id, invalid bodies.
+      expect((await api("/api/security/events/not-a-uuid/triage", "POST", { status: "open" })).status).toBe(400);
+      expect((await api(`/api/security/events/${crypto.randomUUID()}/triage`, "POST", { status: "open" })).status).toBe(404);
+      for (const badBody of [
+        {},
+        { status: "invalid" },
+        { status: "open", extra: "unknown-key" },
+        { status: "open", note: "" },
+        { status: "open", note: "x".repeat(501) },
+        { status: "open", note: 42 },
+        { status: 1 },
+      ]) {
+        expect((await api(`/api/security/events/${triageTargetId}/triage`, "POST", badBody)).status).toBe(400);
+      }
+
+      // Happy path: acknowledge with a note containing a secret (redacted at rest).
+      const ackResponse = await api(`/api/security/events/${triageTargetId}/triage`, "POST", {
+        status: "acknowledged",
+        note: "Investigating — key AKIAIOSFODNN7EXAMPLE visible in logs",
+      });
+      expect(ackResponse.status).toBe(200);
+      const ackBody = await ackResponse.json();
+      expect(ackBody.ok).toBe(true);
+      expect(ackBody.triage_status).toBe("acknowledged");
+      expect(ackBody.triaged_at).toBeString();
+      expect(ackBody.triaged_by).toBe("admin");
+      expect(ackBody.triage_note).not.toContain("AKIAIOSFODNN7EXAMPLE");
+
+      // The stored row reflects the triage state; the note is redacted.
+      const triagedRow = (await db<{
+        triage_status: string;
+        triaged_at: Date | null;
+        triaged_by: string | null;
+        triage_note: string | null;
+      }[]>`SELECT triage_status,triaged_at,triaged_by,triage_note FROM security_events WHERE id=${triageTargetId}`)[0];
+      expect(triagedRow.triage_status).toBe("acknowledged");
+      expect(triagedRow.triaged_at).not.toBeNull();
+      expect(triagedRow.triaged_by).toBe("admin");
+      expect(triagedRow.triage_note).not.toContain("AKIAIOSFODNN7EXAMPLE");
+
+      // Audit row written with non-secret metadata only (never the raw note).
+      const auditRows = await db<{ action: string; target_id: string; data: Record<string, unknown> }[]>`
+        SELECT action,target_id,data FROM audit_events WHERE action='security.event_triaged' AND target_id=${triageTargetId}`;
+      expect(auditRows.length).toBeGreaterThan(0);
+      const auditData = auditRows[auditRows.length - 1].data;
+      expect(auditData.eventId).toBe(triageTargetId);
+      expect(auditData.previousStatus).toBe("open");
+      expect(auditData.status).toBe("acknowledged");
+      expect(auditData.hasNote).toBe(true);
+      expect(JSON.stringify(auditData)).not.toContain("AKIAIOSFODNN7EXAMPLE");
+      expect(JSON.stringify(auditData)).not.toContain("Investigating");
+
+      // The triageStatus filter now finds the acknowledged event.
+      const ackedList = await (await api("/api/security/events?triageStatus=acknowledged")).json();
+      expect(ackedList.events.some((e: { id: string }) => e.id === triageTargetId)).toBe(true);
+      // Summary by_triage reflects the change.
+      const summaryAfterTriage = await (await api("/api/security/summary")).json();
+      expect(summaryAfterTriage.by_triage.acknowledged).toBeGreaterThanOrEqual(1);
+
+      // Dismiss without a note.
+      const dismissResponse = await api(`/api/security/events/${triageTargetId}/triage`, "POST", { status: "dismissed" });
+      expect(dismissResponse.status).toBe(200);
+      const dismissBody = await dismissResponse.json();
+      expect(dismissBody.triage_status).toBe("dismissed");
+      expect(dismissBody.triage_note).toBeNull();
+
+      // Reopen to 'open': triaged_at/triaged_by clear back to NULL.
+      const reopenResponse = await api(`/api/security/events/${triageTargetId}/triage`, "POST", { status: "open" });
+      expect(reopenResponse.status).toBe(200);
+      const reopenBody = await reopenResponse.json();
+      expect(reopenBody.triage_status).toBe("open");
+      expect(reopenBody.triaged_at).toBeNull();
+      expect(reopenBody.triaged_by).toBeNull();
+      const reopenedRow = (await db<{ triage_status: string; triaged_at: Date | null; triaged_by: string | null }[]>`
+        SELECT triage_status,triaged_at,triaged_by FROM security_events WHERE id=${triageTargetId}`)[0];
+      expect(reopenedRow.triage_status).toBe("open");
+      expect(reopenedRow.triaged_at).toBeNull();
+      expect(reopenedRow.triaged_by).toBeNull();
     } finally {
       hub.kill();
     }
