@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.9.0](https://github.com/kuenobaikbanget/opspilot/compare/v0.8.0...v0.9.0) (2026-12-27)
+
+
+### Features
+
+* add opt-in IDS and security monitoring ([4a33d81](https://github.com/kuenobaikbanget/opspilot/commit/4a33d819ac8edb25eb41ef5d9a7ddc18d6c4ec0b))
+* add Stage 1 IDS & security monitoring foundation ([80005ed](https://github.com/kuenobaikbanget/opspilot/commit/80005eddb4ed5d004f88bc7836a1bc651ccc9621))
+* **agent:** add opt-in security collectors and IDS adapters ([6cb63e7](https://github.com/kuenobaikbanget/opspilot/commit/6cb63e7797abeae53825c0ada7c367565bf9a01b))
+* **web:** add security monitoring dashboard and IDS deployment docs ([8ac97ae](https://github.com/kuenobaikbanget/opspilot/commit/8ac97aebbb6d2e1976df881babbf40574a33b5ca))
+
+
+### Bug Fixes
+
+* **security:** fix CrowdSec LAPI polling window/drain and atomic manual escalation ([e640a9f](https://github.com/kuenobaikbanget/opspilot/commit/e640a9fb6d8ee7f66b35bf07a697110949e48b8e))
+
 ## [0.8.0](https://github.com/kuenobaikbanget/opspilot/compare/v0.7.0...v0.8.0) (2026-12-21)
 
 
