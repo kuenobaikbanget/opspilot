@@ -207,6 +207,30 @@ test("enqueueHubSecurityAlertNotification enqueues a security_alert delivery wit
   expect(summary).toBeDefined();
   expect(summary).toContain("admin_login_rate_limited");
   expect(summary).toContain(EVENT_ID);
+  expect(summary).toContain("src=203.0.113.9");
+});
+
+test("enqueueHubSecurityAlertNotification redacts srcIp in the payload when redactPii is on", async () => {
+  const { executor, calls } = fakeExecutor(() => [{ id: "delivery-1" }]);
+  await enqueueHubSecurityAlertNotification(executor, {
+    source: "hub_auth",
+    category: "auth_failure",
+    ruleName: "admin_login_failed",
+    srcIp: "203.0.113.9",
+    severity: "high",
+    summary: "Admin login failed from [REDACTED_IP]",
+    eventId: EVENT_ID,
+    now: NOW,
+    cooldownSeconds: 900,
+    redactPii: true,
+  });
+  const values = calls[0]!.values;
+  const summary = values.find((v): v is string => typeof v === "string" && v.startsWith("Security alert (high)"));
+  expect(summary).toBeDefined();
+  expect(summary).toContain("src=[REDACTED_IP]");
+  expect(summary).not.toContain("203.0.113.9");
+  // Dedup still keys on the raw source IP so distinct attackers do not collapse.
+  expect(values).toContain(hubSecurityAlertDedupKey("hub_auth", "auth_failure", "admin_login_failed", "203.0.113.9", NOW, 900));
 });
 
 test("enqueueHubSecurityAlertNotification is fail-safe: a broken executor never throws", async () => {

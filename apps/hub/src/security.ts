@@ -47,7 +47,8 @@ import { getPrivacySettings } from "./privacy";
  *    (enqueueHubSecurityAlertNotification, fail-safe);
  *  - auth-failure bursts (>= SECURITY_AUTH_FAIL_BURST_THRESHOLD failures within
  *    SECURITY_AUTH_FAIL_BURST_WINDOW_SECONDS from the same src_ip, or same rule_name
- *    when no IP is known) are treated as high severity;
+ *    when no IP is known) promote low/medium events to high severity (critical is
+ *    never downgraded) and persist that effective severity on the stored row;
  *  - auto-escalation is cooldown-deduplicated per (agent_id, source, category,
  *    rule_name): repeats within SECURITY_ESCALATION_COOLDOWN_SECONDS reuse the still-open
  *    incident instead of creating duplicates.
@@ -156,7 +157,13 @@ async function escalateIfNeeded(stored: StoredSecurityEvent, event: NewSecurityE
   let severity = event.severity;
   if (event.category === "auth_failure" || event.category === "agent_auth_failure") {
     const burst = await countRecentAuthFailures(event, executor);
-    if (burst >= securityAuthFailBurstThreshold()) severity = "high";
+    // Promote low/medium bursts to high, but never downgrade an already-critical event.
+    if (burst >= securityAuthFailBurstThreshold() && severity !== "critical" && severity !== "high") {
+      severity = "high";
+    }
+  }
+  if (severity !== event.severity) {
+    await executor`UPDATE security_events SET severity=${severity} WHERE id=${stored.id}`;
   }
   if (severity !== "high" && severity !== "critical") return;
   // Hub-level events (agent_id IS NULL) never auto-open incidents: incidents.agent_id
@@ -165,6 +172,7 @@ async function escalateIfNeeded(stored: StoredSecurityEvent, event: NewSecurityE
   // escalations reach channels through createIncident -> enqueueIncidentNotifications,
   // which routes the `security_*` incident category to `security_alert`).
   if (event.agentId === null) {
+    const privacy = await getPrivacySettings(executor);
     await enqueueHubSecurityAlertNotification(executor, {
       source: event.source,
       category: event.category,
@@ -174,10 +182,11 @@ async function escalateIfNeeded(stored: StoredSecurityEvent, event: NewSecurityE
       summary: stored.summary,
       eventId: stored.id,
       cooldownSeconds: securityEscalationCooldownSeconds(),
+      redactPii: privacy.redactPii,
     });
     return;
   }
-  await escalateHostSecurityEvent(stored, { ...event, agentId: event.agentId }, executor, true);
+  await escalateHostSecurityEvent(stored, { ...event, agentId: event.agentId, severity }, executor, true);
 }
 
 /** Counts trailing-window auth failures sharing the src_ip (or rule_name when no IP). */

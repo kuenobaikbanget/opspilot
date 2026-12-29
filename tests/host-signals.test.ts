@@ -149,6 +149,8 @@ test("026_security_notifications_and_skill.sql is the last listed migration and 
   const sql026 = await Bun.file(join(root, "infra/db/026_security_notifications_and_skill.sql")).text();
   expect(sql026).toContain("security_alert");
   expect(sql026).toContain("notification_deliveries");
+  expect(sql026).toContain("incident_created");
+  expect(sql026).toContain("array_append(event_types, 'security_alert')");
   expect(sql026).toContain("security-triage");
   expect(sql026).toContain("ai_skills");
   expect(sql026.toLowerCase()).not.toContain("metric_samples");

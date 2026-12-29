@@ -1,4 +1,5 @@
 import type { SQL } from "bun";
+import { redactText } from "@opspilot/ai";
 import { redactNotificationText } from "@opspilot/ai/notifications";
 import {
   eventTypeForIncidentCategory,
@@ -146,7 +147,16 @@ export type HubSecurityAlertInput = {
   eventId?: string;
   now?: Date;
   cooldownSeconds?: number;
+  /** When true, the outbound payload redacts srcIp; the dedup key still uses the raw value. */
+  redactPii?: boolean;
 };
+
+/** Payload-safe source IP: raw when PII redaction is off, otherwise the IP placeholder. */
+function payloadSrcIp(srcIp: string | null, redactPii: boolean): string | null {
+  if (srcIp === null || srcIp === "") return srcIp;
+  if (!redactPii) return srcIp;
+  return redactText(srcIp, { redactIp: true }).text;
+}
 
 /**
  * Enqueues `security_alert` deliveries for a Hub-level (agent_id IS NULL) high/critical
@@ -169,10 +179,11 @@ export async function enqueueHubSecurityAlertNotification(
     );
     // redactNotificationText re-redacts and hard-caps at 1000 chars (the payload_summary
     // CHECK bound), so the composed summary can never violate the constraint.
+    const displaySrcIp = payloadSrcIp(input.srcIp, input.redactPii === true);
     const payloadSummary = [
       `Security alert (${input.severity}) [${input.source}/${input.category}]`,
       `rule=${input.ruleName}`,
-      input.srcIp !== null ? `src=${input.srcIp}` : null,
+      displaySrcIp !== null && displaySrcIp !== "" ? `src=${displaySrcIp}` : null,
       input.eventId ? `event=${input.eventId}` : null,
       input.summary,
     ]

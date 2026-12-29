@@ -156,6 +156,43 @@ integration("Hub-level high/critical and burst-promoted hub_auth events enqueue 
     expect(rows).toHaveLength(3);
     expect(rows[2]!.payload_summary).toContain("Security alert (high)");
     expect(rows[2]!.dedup_key.startsWith("security_alert:hub_auth:auth_failure:admin_login_failed:192.0.2.55:")).toBe(true);
+    const burstStored = await db<{ severity: string }[]>`SELECT severity FROM security_events WHERE id=${burstId}`;
+    expect(burstStored[0]!.severity).toBe("high");
+
+    // 5b) A critical auth-failure burst stays critical (never downgraded to high).
+    for (let i = 0; i < 9; i += 1) {
+      await db`INSERT INTO security_events(agent_id,source,category,severity,rule_name,src_ip,summary,details,observed_at)
+        VALUES(${null},${"hub_auth"},${"auth_failure"},${"critical"},${"admin_login_failed"},${"192.0.2.77"},${"Admin login failed"},${"{}"}::jsonb,NOW())`;
+    }
+    const criticalBurstId = await security.recordHubAuthEvent({
+      category: "auth_failure",
+      severity: "critical",
+      ruleName: "admin_login_failed",
+      srcIp: "192.0.2.77",
+      summary: "Admin login failed",
+    }, db);
+    expect(criticalBurstId).toBeTruthy();
+    const criticalStored = await db<{ severity: string }[]>`SELECT severity FROM security_events WHERE id=${criticalBurstId}`;
+    expect(criticalStored[0]!.severity).toBe("critical");
+    rows = await deliveries();
+    expect(rows.at(-1)!.payload_summary).toContain("Security alert (critical)");
+
+    // 5c) When redact_pii is on, the outbound payload redacts src_ip but dedup still uses the raw IP.
+    await db`UPDATE privacy_settings SET redact_pii=TRUE WHERE id=1`;
+    const piiId = await security.recordHubAuthEvent({
+      category: "auth_failure",
+      severity: "critical",
+      ruleName: "admin_login_rate_limited",
+      srcIp: "203.0.113.88",
+      summary: "Admin login rate limit triggered",
+    }, db);
+    expect(piiId).toBeTruthy();
+    rows = await deliveries();
+    const piiDelivery = rows.at(-1)!;
+    expect(piiDelivery.payload_summary).toContain("src=[REDACTED_IP]");
+    expect(piiDelivery.payload_summary).not.toContain("203.0.113.88");
+    expect(piiDelivery.dedup_key).toContain("203.0.113.88");
+    await db`UPDATE privacy_settings SET redact_pii=FALSE WHERE id=1`;
 
     // 6) Fail-safe: even with the deliveries table gone, recording the security event
     //    itself succeeds and never throws (the auth path must not break).
@@ -312,5 +349,75 @@ integration("list_security_events output is redacted and hard-capped under MAX_T
     expect(res.citations).toHaveLength(30);
     expect(res.output.length).toBeLessThanOrEqual(MAX_TOOL_OUTPUT_CHARS + 64);
     expect(res.output).toContain("[truncated");
+  });
+}, 60_000);
+
+async function applySqlFiles(databaseUrl: string, names: string[]): Promise<void> {
+  const { SQL } = await import("bun");
+  const sql = new SQL(databaseUrl);
+  try {
+    for (const name of names) {
+      const raw = await Bun.file(new URL(`../infra/db/${name}`, import.meta.url)).text();
+      const statements = raw.split("-- statement-breakpoint").map((statement) => statement.trim()).filter(Boolean);
+      for (const statement of statements) await sql.unsafe(statement);
+    }
+  } finally {
+    await sql.close();
+  }
+}
+
+integration("migration 026 backfills security_alert onto channels that already subscribe to incident_created", async () => {
+  await withProviderTestDb(async (db, url) => {
+    const names = (await Array.fromAsync(new Bun.Glob("*.sql").scan({ cwd: new URL("../infra/db", import.meta.url).pathname })))
+      .filter((name) => /^\d+_.+\.sql$/.test(name))
+      .sort();
+    const before = names.filter((name) => name < "026_");
+    await applySqlFiles(url, before);
+
+    const subscribedId = randomUUID();
+    const unrelatedId = randomUUID();
+    await db`INSERT INTO notification_channels(id,name,kind,target_ciphertext,target_host,event_types)
+      VALUES(${subscribedId},${"incidents"},${"webhook"},${"v1.dummy.nonce.ciphertext.tag"},${"hooks.example.com"},${"{incident_created}"}::text[])`;
+    await db`INSERT INTO notification_channels(id,name,kind,target_ciphertext,target_host,event_types)
+      VALUES(${unrelatedId},${"thresholds"},${"webhook"},${"v1.dummy.nonce.ciphertext.tag"},${"hooks.example.com"},${"{threshold_breach}"}::text[])`;
+
+    await applySqlFiles(url, ["026_security_notifications_and_skill.sql"]);
+
+    const subscribed = await db<{ event_types: string[] }[]>`SELECT event_types FROM notification_channels WHERE id=${subscribedId}`;
+    expect(subscribed[0]!.event_types).toContain("incident_created");
+    expect(subscribed[0]!.event_types).toContain("security_alert");
+    const unrelated = await db<{ event_types: string[] }[]>`SELECT event_types FROM notification_channels WHERE id=${unrelatedId}`;
+    expect(unrelated[0]!.event_types).toEqual(["threshold_breach"]);
+  });
+}, 60_000);
+
+integration("host-scoped security incidents notify security_alert channels and skip incident_created-only channels", async () => {
+  await withProviderTestDb(async (db, url) => {
+    await migrate(url);
+    const securityChannel = await seedChannel(db, ["security_alert"]);
+    const incidentChannel = await seedChannel(db, ["incident_created"]);
+    const hostId = randomUUID();
+    await db`INSERT INTO agents(id,hostname,token_hash) VALUES(${hostId},${"web-01"},${"hash-a"})`;
+
+    await security.recordAgentSecurityEvents(hostId, [{
+      source: "ids_fail2ban",
+      category: "ssh_bruteforce",
+      severity: "high",
+      ruleName: "sshd_bruteforce",
+      srcIp: "198.51.100.23",
+      targetService: "sshd",
+      eventCount: 5,
+      windowSeconds: 60,
+      summary: "5 failed SSH logins",
+      details: {},
+      observedAt: new Date().toISOString(),
+    }], db);
+
+    const deliveries = await db<{ channel_id: string; event_type: string }[]>`
+      SELECT channel_id,event_type FROM notification_deliveries ORDER BY created_at`;
+    expect(deliveries).toHaveLength(1);
+    expect(deliveries[0]!.channel_id).toBe(securityChannel);
+    expect(deliveries[0]!.event_type).toBe("security_alert");
+    expect(deliveries.some((row) => row.channel_id === incidentChannel)).toBe(false);
   });
 }, 60_000);

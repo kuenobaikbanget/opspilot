@@ -7,12 +7,24 @@
 --    (cooldown-deduplicated, see apps/hub/src/notification-enqueue.ts).
 -- 2) Seeds the protected builtin 'security-triage' skill (source='builtin', slug protected
 --    at the API layer) whose allowed_tools stay strictly inside the read-only allowlist.
--- This migration only alters the notification_deliveries event_type CHECK and seeds one
--- ai_skills row; it creates no tables and modifies no telemetry or signal tables.
+-- This migration alters the notification_deliveries event_type CHECK, backfills
+-- security_alert onto channels that already received security incidents via
+-- incident_created, and seeds one ai_skills row; it creates no tables and modifies
+-- no telemetry or signal tables.
 ALTER TABLE notification_deliveries DROP CONSTRAINT IF EXISTS notification_deliveries_event_type_check;
 -- statement-breakpoint
 ALTER TABLE notification_deliveries ADD CONSTRAINT notification_deliveries_event_type_check
   CHECK (event_type IN ('threshold_breach','config_drift','endpoint_down','incident_created','channel_test','security_alert'));
+-- statement-breakpoint
+-- Host-scoped security incidents previously notified as incident_created. After this
+-- migration they route to security_alert, so channels that already subscribed to
+-- incident_created keep receiving those alerts without a manual edit.
+UPDATE notification_channels
+SET event_types = array_append(event_types, 'security_alert'),
+    updated_at = NOW()
+WHERE 'incident_created' = ANY(event_types)
+  AND NOT ('security_alert' = ANY(event_types))
+  AND COALESCE(array_length(event_types, 1), 0) < 8;
 -- statement-breakpoint
 INSERT INTO ai_skills(slug,title,description,triggers,content_md,allowed_tools,source,enabled)
 VALUES(

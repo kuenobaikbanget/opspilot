@@ -30,6 +30,7 @@ test("incident_created renders as Other incidents and post-mutation refresh queu
   const result = await runNotificationsScenario();
 
   expect(result.editorText).toContain("Other incidents");
+  expect(result.editorText).toContain("Security alert");
   expect(result.editorText).not.toContain("Any incident");
   expect(result.tableAndDeliveryText).toContain("Other incidents");
   expect(result.tableAndDeliveryText).not.toContain("Any incident");
