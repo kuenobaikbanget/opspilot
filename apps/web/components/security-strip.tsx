@@ -56,6 +56,7 @@ export function SecuritySignalsStrip({
   }, [agentId, refreshKey]);
 
   const scopeLabel = agentId ? "This host" : "Fleet";
+  const dashboardHref = agentId ? `/security?host=${encodeURIComponent(agentId)}` : "/security";
 
   if (result.state === "loading") {
     return (
@@ -71,7 +72,7 @@ export function SecuritySignalsStrip({
         <span className="security-strip-unavailable">
           {scopeLabel} security signals unavailable ({result.message}) — unavailable is not zero.
         </span>
-        <a href="/security">Open security dashboard</a>
+        <a href={dashboardHref}>Open security dashboard</a>
       </div>
     );
   }
@@ -91,7 +92,7 @@ export function SecuritySignalsStrip({
           security_events collector not active on this host
         </span>
       )}
-      <a href="/security">Open security dashboard</a>
+      <a href={dashboardHref}>Open security dashboard</a>
     </div>
   );
 }

@@ -54,6 +54,7 @@ const WINDOW_OPTIONS = [
 ] as const;
 
 const PAGE_SIZE = 25;
+const EVENT_UUID_PATTERN = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
 type SecurityEventsProps = {
   hosts: Host[];
@@ -112,6 +113,24 @@ export function SecurityEvents({ hosts, onOpenIncident }: SecurityEventsProps) {
   const appliedEventParam = useRef<string | null>(null);
   const eventsLoaded = events !== null;
 
+  // Optional host deep link (`/security?host=<uuid>` from host workspace strip).
+  const hostParam = useCitationParam("host");
+  const appliedHostParam = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!hostParam || !EVENT_UUID_PATTERN.test(hostParam)) return;
+    if (appliedHostParam.current === hostParam) return;
+    appliedHostParam.current = hostParam;
+    setHostFilter(hostParam);
+    setPage(0);
+  }, [hostParam]);
+
+  // Clear any draft triage note when switching the inspected signal so a note
+  // typed for one event cannot accidentally be submitted against another.
+  useEffect(() => {
+    setTriageNote("");
+  }, [selectedId]);
+
   const trimmedSrcIp = srcIpFilter.trim();
   const srcIpInvalid = trimmedSrcIp.length > 0 && !isValidSecuritySrcIp(trimmedSrcIp);
 
@@ -147,6 +166,14 @@ export function SecurityEvents({ hosts, onOpenIncident }: SecurityEventsProps) {
       return;
     }
     if (appliedEventParam.current === eventParam) return;
+    // Match PR #72's citationHref UUID guard so malformed ?event= tokens never
+    // trigger a spurious 400 GET /api/security/events/<invalid> request.
+    if (!EVENT_UUID_PATTERN.test(eventParam)) {
+      appliedEventParam.current = eventParam;
+      setDeepLinkedEvent(null);
+      setActionError("Referenced security signal link is invalid (expected a UUID).");
+      return;
+    }
     if (!eventsLoaded) return;
 
     const inActivePage = eventsRef.current?.find((event) => event.id === eventParam);
@@ -287,6 +314,9 @@ export function SecurityEvents({ hosts, onOpenIncident }: SecurityEventsProps) {
       );
       setDeepLinkedEvent((current) => (current?.id === event.id ? applyTriage(current) : current));
       setTriageNote("");
+      // Refresh summary counts immediately so by_triage reflects the human update
+      // without waiting for the next background polling interval.
+      if (summaryReads.current) void loadSummary(summaryReads.current.signal);
     } catch (cause) {
       if (!(cause instanceof ApiError && cause.status === 401)) {
         setActionError(cause instanceof Error ? cause.message : "Triage update failed.");
