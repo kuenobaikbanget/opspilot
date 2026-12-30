@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.0](https://github.com/kuenobaikbanget/opspilot/compare/v0.9.0...v0.10.0) (2026-12-30)
+
+
+### Features
+
+* **agent:** add durable security event queue and persistent FIM/port-drift baselines ([a98d631](https://github.com/kuenobaikbanget/opspilot/commit/a98d631358df13155f552bd866215389022198ef))
+
 ## [0.9.0](https://github.com/kuenobaikbanget/opspilot/compare/v0.8.0...v0.9.0) (2026-12-27)
 
 
