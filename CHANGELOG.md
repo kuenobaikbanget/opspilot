@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.0](https://github.com/kuenobaikbanget/opspilot/compare/v0.10.0...v0.11.0) (2026-12-30)
+
+
+### Features
+
+* **security:** add security alert notifications and AI assistant security tools ([ecfc7ae](https://github.com/kuenobaikbanget/opspilot/commit/ecfc7ae44b9fd86a8a82b64e4ac45873616f68b3))
+
 ## [0.10.0](https://github.com/kuenobaikbanget/opspilot/compare/v0.9.0...v0.10.0) (2026-12-30)
 
 
