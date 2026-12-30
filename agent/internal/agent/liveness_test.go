@@ -187,7 +187,7 @@ func TestRunConnectionPingPongAndGracefulShutdown(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runConnection(ctx, ws, cfg, nil, nil)
+		runConnection(ctx, ws, cfg, nil, nil, nil)
 	}()
 
 	// Let the connection run well past pongWait (150ms): only possible if inbound pings

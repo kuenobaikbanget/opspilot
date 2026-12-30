@@ -401,7 +401,7 @@ func TestRunConnectionWaitsForHelloAckBeforeConfigSnapshot(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			runConnection(context.Background(), ws, cfg, nil, nil)
+			runConnection(context.Background(), ws, cfg, nil, nil, nil)
 		}()
 		defer func() {
 			ws.Close()
