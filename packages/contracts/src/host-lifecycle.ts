@@ -184,6 +184,9 @@ const DOCKER_CONTAINER_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
  * Plans the allowlisted read-only diagnostics for an investigation from the incident
  * category and the host's observed services (`host_services` rows):
  * - disk incidents probe disk usage only;
+ * - `security_*` incidents (opened by security-event escalation) probe listening ports
+ *   and top processes first — network exposure and process evidence — skipping the
+ *   generic disk/OOM probes;
  * - other incidents probe disk usage, listening ports, top processes and kernel
  *   OOM signals, plus `service_status` and `recent_logs` for up to
  *   MAX_SERVICE_STATUS_PROBES distinct observed systemd units;
@@ -193,11 +196,14 @@ const DOCKER_CONTAINER_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
  * Callers should order observed services with failed/stopped units first; this
  * function keeps the given order. When no allowlisted service is known, the plan
  * falls back to the generic probes only — it never guesses a hardcoded service
- * or container name.
+ * or container name, and it never plans anything outside the read-only
+ * diagnostic allowlist (no shell).
  */
 export function planInvestigationTools(category: string, services: readonly ObservedService[]): DiagnosticPlan {
   if (category === "disk") return [["disk_usage"]];
-  const plan: DiagnosticPlan = [["disk_usage"], ["listening_ports"], ["top_processes"], ["oom_events"]];
+  const plan: DiagnosticPlan = category.startsWith("security_")
+    ? [["listening_ports"], ["top_processes"]]
+    : [["disk_usage"], ["listening_ports"], ["top_processes"], ["oom_events"]];
   const seen = new Set<string>();
   for (const service of services) {
     if (service.runtime !== "systemd") continue;

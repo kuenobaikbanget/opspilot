@@ -18,6 +18,7 @@ export const NOTIFICATION_EVENT_TYPES = [
   "endpoint_down",
   "incident_created",
   "channel_test",
+  "security_alert",
 ] as const;
 export type NotificationEventType = (typeof NOTIFICATION_EVENT_TYPES)[number];
 
@@ -143,9 +144,15 @@ export function parseCreateNotificationChannelRequest(value: unknown): CreateNot
   return parsed as CreateNotificationChannelRequest;
 }
 
-/** Maps an incident category to the notification event type used for enqueueing. */
+/**
+ * Maps an incident category to the notification event type used for enqueueing.
+ * Security-event escalations open incidents with category `security_<category>`
+ * (see apps/hub/src/security.ts); any `security_*` category routes to
+ * `security_alert` so channels subscribed to measured security signals are notified.
+ */
 export function eventTypeForIncidentCategory(category: string): NotificationEventType {
   if (category === "cpu" || category === "memory" || category === "disk") return "threshold_breach";
   if (category === "config_drift") return "config_drift";
+  if (category.startsWith("security_")) return "security_alert";
   return "incident_created";
 }

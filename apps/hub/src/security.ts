@@ -24,6 +24,7 @@ import {
 import { db } from "./db";
 import { apiError, invalid, j, urlUUID } from "./http";
 import { createIncident } from "./incidents";
+import { enqueueHubSecurityAlertNotification } from "./notification-enqueue";
 import { getPrivacySettings } from "./privacy";
 
 /**
@@ -41,10 +42,13 @@ import { getPrivacySettings } from "./privacy";
  *  - high/critical events auto-escalate to an incident ONLY when host-scoped
  *    (agent_id IS NOT NULL): `incidents.agent_id` is NOT NULL (migration 001), so
  *    Hub-level events surface through /api/security/events and /api/security/summary
- *    instead of opening incidents;
+ *    instead of opening incidents — and additionally page operators through
+ *    cooldown-deduplicated `security_alert` outbound notifications
+ *    (enqueueHubSecurityAlertNotification, fail-safe);
  *  - auth-failure bursts (>= SECURITY_AUTH_FAIL_BURST_THRESHOLD failures within
  *    SECURITY_AUTH_FAIL_BURST_WINDOW_SECONDS from the same src_ip, or same rule_name
- *    when no IP is known) are treated as high severity;
+ *    when no IP is known) promote low/medium events to high severity (critical is
+ *    never downgraded) and persist that effective severity on the stored row;
  *  - auto-escalation is cooldown-deduplicated per (agent_id, source, category,
  *    rule_name): repeats within SECURITY_ESCALATION_COOLDOWN_SECONDS reuse the still-open
  *    incident instead of creating duplicates.
@@ -148,18 +152,41 @@ async function insertSecurityEvent(event: NewSecurityEvent, executor: SQL): Prom
   return id ? { id, summary, details } : null;
 }
 
-/** Applies burst detection and the high/critical host-scoped auto-escalation rule. */
+/** Applies burst detection, the high/critical host-scoped auto-escalation rule and the Hub-level alert notification hook. */
 async function escalateIfNeeded(stored: StoredSecurityEvent, event: NewSecurityEvent, executor: SQL): Promise<void> {
   let severity = event.severity;
   if (event.category === "auth_failure" || event.category === "agent_auth_failure") {
     const burst = await countRecentAuthFailures(event, executor);
-    if (burst >= securityAuthFailBurstThreshold()) severity = "high";
+    // Promote low/medium bursts to high, but never downgrade an already-critical event.
+    if (burst >= securityAuthFailBurstThreshold() && severity !== "critical" && severity !== "high") {
+      severity = "high";
+    }
+  }
+  if (severity !== event.severity) {
+    await executor`UPDATE security_events SET severity=${severity} WHERE id=${stored.id}`;
   }
   if (severity !== "high" && severity !== "critical") return;
   // Hub-level events (agent_id IS NULL) never auto-open incidents: incidents.agent_id
-  // is NOT NULL. They remain first-class in /api/security/events and /api/security/summary.
-  if (event.agentId === null) return;
-  await escalateHostSecurityEvent(stored, { ...event, agentId: event.agentId }, executor, true);
+  // is NOT NULL. Operators still get paged: a cooldown-deduplicated, fail-safe
+  // security_alert notification is enqueued for subscribed channels (host-scoped
+  // escalations reach channels through createIncident -> enqueueIncidentNotifications,
+  // which routes the `security_*` incident category to `security_alert`).
+  if (event.agentId === null) {
+    const privacy = await getPrivacySettings(executor);
+    await enqueueHubSecurityAlertNotification(executor, {
+      source: event.source,
+      category: event.category,
+      ruleName: event.ruleName,
+      srcIp: event.srcIp,
+      severity,
+      summary: stored.summary,
+      eventId: stored.id,
+      cooldownSeconds: securityEscalationCooldownSeconds(),
+      redactPii: privacy.redactPii,
+    });
+    return;
+  }
+  await escalateHostSecurityEvent(stored, { ...event, agentId: event.agentId, severity }, executor, true);
 }
 
 /** Counts trailing-window auth failures sharing the src_ip (or rule_name when no IP). */

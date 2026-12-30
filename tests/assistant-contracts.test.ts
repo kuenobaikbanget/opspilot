@@ -25,6 +25,8 @@ test("chat read-only tools are exactly the enumerated DB read set plus the agent
     "get_recent_drift",
     "search_incident_memory",
     "get_incident_detail",
+    "list_security_events",
+    "get_security_summary",
     "load_skill",
   ]);
   expect([...CHAT_READ_ONLY_TOOLS]).toEqual([...CHAT_DB_READ_TOOLS, ...ALLOWED_TOOLS]);

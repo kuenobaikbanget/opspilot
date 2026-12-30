@@ -328,12 +328,12 @@ integration("SSE chat turn: status -> tool_start/tool_result -> delta -> citatio
     expect(done.stopReason).toBe("stop");
     expect(done.usage).toMatchObject({ inputTokens: 30, outputTokens: 12, thinkingTokens: 0, totalTokens: 42, estimatedCostUsd: 0.000123 });
 
-    // The model saw: system prompt with catalog + disabled live checks, 8 DB-only tools,
+    // The model saw: system prompt with catalog + disabled live checks, 10 DB-only tools,
     // and the user message last on the first turn.
     expect(calls).toHaveLength(2);
     expect(calls[0]!.systemPrompt).toContain("Skill catalog");
     expect(calls[0]!.systemPrompt).toContain("Live agent checks: DISABLED");
-    expect(calls[0]!.tools).toHaveLength(8);
+    expect(calls[0]!.tools).toHaveLength(10);
     expect(calls[0]!.messages.at(-1)).toEqual({ role: "user", content: "Why is disk high on web-01?" });
     // Second turn carries the assistant tool calls plus framed, untrusted tool results.
     const toolTurns = calls[1]!.messages.filter((m) => m.role === "tool");
@@ -565,8 +565,8 @@ integration("live agent tools fail closed when allowLiveAgentChecks=false and di
     expect(onResult.ok).toBe(true);
     expect(onResult.tool).toBe("disk_usage");
     expect(dispatched).toEqual([{ hostId, tool: "disk_usage", service: undefined }]);
-    // 16 tools offered when live checks are enabled.
-    expect(calls[0]!.tools).toHaveLength(16);
+    // 18 tools offered when live checks are enabled.
+    expect(calls[0]!.tools).toHaveLength(18);
     const toolMsg = calls[1]!.messages.find((m) => m.role === "tool");
     expect(toolMsg).toBeDefined();
     if (toolMsg?.role === "tool") {
