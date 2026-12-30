@@ -7,22 +7,29 @@ import {
   type RedactionSummary,
 } from "@opspilot/ai";
 import {
+  isValidSecuritySrcIp,
   MAX_SECURITY_DETAIL_VALUE_CHARS,
   MAX_SECURITY_RULE_NAME_CHARS,
+  MAX_SECURITY_TRIAGE_NOTE_CHARS,
+  parseTriageSecurityEventRequest,
   SECURITY_EVENT_CATEGORIES,
   SECURITY_EVENT_SOURCES,
   SECURITY_SEVERITIES,
+  SECURITY_TRIAGE_STATUSES,
   type AgentSecurityEventItem,
   type EscalateSecurityEventResponse,
   type SecurityEventCategory,
   type SecurityEventRecord,
+  type SecurityEventResponse,
   type SecurityEventSource,
   type SecurityEventsListResponse,
   type SecuritySeverity,
   type SecuritySummaryResponse,
+  type SecurityTriageStatus,
+  type TriageSecurityEventResponse,
 } from "@opspilot/contracts";
-import { db } from "./db";
-import { apiError, invalid, j, urlUUID } from "./http";
+import { audit, db } from "./db";
+import { apiError, invalid, j, parseJsonBody, urlUUID } from "./http";
 import { createIncident } from "./incidents";
 import { enqueueHubSecurityAlertNotification } from "./notification-enqueue";
 import { getPrivacySettings } from "./privacy";
@@ -375,11 +382,15 @@ type SecurityEventRow = {
   summary: string;
   details: Record<string, string | number | boolean | null> | string;
   incident_id: string | null;
+  triage_status: SecurityTriageStatus;
+  triaged_at: Date | null;
+  triaged_by: string | null;
+  triage_note: string | null;
   observed_at: Date;
   created_at: Date;
 };
 
-const SECURITY_EVENT_COLUMNS = `id,agent_id,source,category,severity,rule_name,src_ip,target_service,event_count,window_seconds,summary,details,incident_id,observed_at,created_at`;
+const SECURITY_EVENT_COLUMNS = `id,agent_id,source,category,severity,rule_name,src_ip,target_service,event_count,window_seconds,summary,details,incident_id,triage_status,triaged_at,triaged_by,triage_note,observed_at,created_at`;
 
 function parseDetails(value: SecurityEventRow["details"]): Record<string, string | number | boolean | null> {
   if (typeof value === "string") {
@@ -411,6 +422,10 @@ function rowToRecord(row: SecurityEventRow): SecurityEventRecord {
     summary: row.summary,
     details: parseDetails(row.details),
     incident_id: row.incident_id,
+    triage_status: row.triage_status,
+    triaged_at: row.triaged_at ? row.triaged_at.toISOString() : null,
+    triaged_by: row.triaged_by,
+    triage_note: row.triage_note,
     observed_at: row.observed_at.toISOString(),
     created_at: row.created_at.toISOString(),
   };
@@ -441,11 +456,26 @@ function parseIntParam(raw: string | null, min: number, max: number, fallback: n
   return Number.isSafeInteger(value) && value >= min && value <= max ? value : null;
 }
 
+/** Maximum chars accepted for the `q` rule-name search param. */
+const MAX_SECURITY_QUERY_CHARS = 120;
+
+/** Escapes LIKE wildcards so a user-supplied search term matches literally. */
+function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
 async function listSecurityEvents(req: Request): Promise<Response> {
   const params = new URL(req.url).searchParams;
   const agentId = params.get("agentId");
   if (agentId !== null && !urlUUID(agentId)) {
     return apiError("agentId must be a UUID", "invalid_request");
+  }
+  const scope = params.get("scope");
+  if (scope !== null && scope !== "hub" && scope !== "host") {
+    return apiError("scope must be 'hub' or 'host'", "invalid_request");
+  }
+  if (scope === "hub" && agentId !== null) {
+    return apiError("scope=hub cannot be combined with agentId", "invalid_request");
   }
   const severity = params.get("severity");
   if (severity !== null && !(SECURITY_SEVERITIES as readonly string[]).includes(severity)) {
@@ -459,6 +489,23 @@ async function listSecurityEvents(req: Request): Promise<Response> {
   if (category !== null && !(SECURITY_EVENT_CATEGORIES as readonly string[]).includes(category)) {
     return apiError(`category must be one of ${SECURITY_EVENT_CATEGORIES.join(",")}`, "invalid_request");
   }
+  const triageStatus = params.get("triageStatus");
+  if (triageStatus !== null && !(SECURITY_TRIAGE_STATUSES as readonly string[]).includes(triageStatus)) {
+    return apiError(`triageStatus must be one of ${SECURITY_TRIAGE_STATUSES.join(",")}`, "invalid_request");
+  }
+  const srcIp = params.get("srcIp");
+  if (srcIp !== null && !isValidSecuritySrcIp(srcIp)) {
+    return apiError("srcIp must be a plain IPv4 or IPv6 address", "invalid_request");
+  }
+  const q = params.get("q");
+  let searchPattern: string | null = null;
+  if (q !== null) {
+    const trimmed = q.trim();
+    if (trimmed.length < 1 || trimmed.length > MAX_SECURITY_QUERY_CHARS) {
+      return apiError(`q must be between 1 and ${MAX_SECURITY_QUERY_CHARS} characters`, "invalid_request");
+    }
+    searchPattern = `%${escapeLikePattern(trimmed)}%`;
+  }
   const escalatedRaw = params.get("escalated");
   if (escalatedRaw !== null && escalatedRaw !== "true" && escalatedRaw !== "false") {
     return apiError("escalated must be 'true' or 'false'", "invalid_request");
@@ -470,19 +517,30 @@ async function listSecurityEvents(req: Request): Promise<Response> {
 
   // Filters are strictly validated above; every value stays bound as a SQL parameter.
   // The WHERE clause is inlined in both statements (bun SQL interpolations bind values,
-  // they never splice raw fragments).
+  // they never splice raw fragments). scope=hub filters agent_id IS NULL; scope=host
+  // filters agent_id IS NOT NULL — expressed as bound-parameter comparisons so no SQL
+  // fragment is ever interpolated. The q search uses a parameterized ILIKE with escaped
+  // %/_ wildcards so user input matches literally.
   const [countRows, rows] = await Promise.all([
     db<{ count: string }[]>`SELECT COUNT(*)::text AS count FROM security_events
       WHERE (${agentId}::text IS NULL OR agent_id=${agentId})
+        AND (${scope}::text IS NULL OR (${scope}::text = 'hub' AND agent_id IS NULL) OR (${scope}::text = 'host' AND agent_id IS NOT NULL))
         AND (${severity}::text IS NULL OR severity=${severity})
         AND (${source}::text IS NULL OR source=${source})
         AND (${category}::text IS NULL OR category=${category})
+        AND (${triageStatus}::text IS NULL OR triage_status=${triageStatus})
+        AND (${srcIp}::text IS NULL OR src_ip=${srcIp})
+        AND (${searchPattern}::text IS NULL OR rule_name ILIKE ${searchPattern})
         AND (${escalatedRaw}::text IS NULL OR (incident_id IS NOT NULL)::text=${escalatedRaw})`,
     db<SecurityEventRow[]>`SELECT ${db.unsafe(SECURITY_EVENT_COLUMNS)} FROM security_events
       WHERE (${agentId}::text IS NULL OR agent_id=${agentId})
+        AND (${scope}::text IS NULL OR (${scope}::text = 'hub' AND agent_id IS NULL) OR (${scope}::text = 'host' AND agent_id IS NOT NULL))
         AND (${severity}::text IS NULL OR severity=${severity})
         AND (${source}::text IS NULL OR source=${source})
         AND (${category}::text IS NULL OR category=${category})
+        AND (${triageStatus}::text IS NULL OR triage_status=${triageStatus})
+        AND (${srcIp}::text IS NULL OR src_ip=${srcIp})
+        AND (${searchPattern}::text IS NULL OR rule_name ILIKE ${searchPattern})
         AND (${escalatedRaw}::text IS NULL OR (incident_id IS NOT NULL)::text=${escalatedRaw})
       ORDER BY observed_at DESC, id DESC LIMIT ${limit} OFFSET ${offset}`,
   ]);
@@ -499,20 +557,44 @@ async function securitySummary(req: Request): Promise<Response> {
   const params = new URL(req.url).searchParams;
   const hours = parseIntParam(params.get("hours"), 1, 720, 24);
   if (hours === null) return apiError("hours must be an integer between 1 and 720", "invalid_request");
+  const agentId = params.get("agentId");
+  if (agentId !== null && !urlUUID(agentId)) {
+    return apiError("agentId must be a UUID", "invalid_request");
+  }
 
   const [totals] = await db<
-    { total: number; escalated: number; low: number; medium: number; high: number; critical: number }[]
+    {
+      total: number;
+      escalated: number;
+      low: number;
+      medium: number;
+      high: number;
+      critical: number;
+      triage_open: number;
+      triage_acknowledged: number;
+      triage_dismissed: number;
+    }[]
   >`SELECT COUNT(*)::int AS total,
       COUNT(*) FILTER (WHERE incident_id IS NOT NULL)::int AS escalated,
       COUNT(*) FILTER (WHERE severity='low')::int AS low,
       COUNT(*) FILTER (WHERE severity='medium')::int AS medium,
       COUNT(*) FILTER (WHERE severity='high')::int AS high,
-      COUNT(*) FILTER (WHERE severity='critical')::int AS critical
-    FROM security_events WHERE observed_at > NOW() - make_interval(hours => ${hours})`;
+      COUNT(*) FILTER (WHERE severity='critical')::int AS critical,
+      COUNT(*) FILTER (WHERE triage_status='open')::int AS triage_open,
+      COUNT(*) FILTER (WHERE triage_status='acknowledged')::int AS triage_acknowledged,
+      COUNT(*) FILTER (WHERE triage_status='dismissed')::int AS triage_dismissed
+    FROM security_events
+    WHERE observed_at > NOW() - make_interval(hours => ${hours})
+      AND (${agentId}::text IS NULL OR agent_id=${agentId})`;
   const sourceRows = await db<{ source: SecurityEventSource; n: number }[]>`SELECT source, COUNT(*)::int AS n
-    FROM security_events WHERE observed_at > NOW() - make_interval(hours => ${hours}) GROUP BY source`;
+    FROM security_events
+    WHERE observed_at > NOW() - make_interval(hours => ${hours})
+      AND (${agentId}::text IS NULL OR agent_id=${agentId})
+    GROUP BY source`;
   const categoryRows = await db<{ category: SecurityEventCategory; n: number }[]>`SELECT category, COUNT(*)::int AS n
-    FROM security_events WHERE observed_at > NOW() - make_interval(hours => ${hours})
+    FROM security_events
+    WHERE observed_at > NOW() - make_interval(hours => ${hours})
+      AND (${agentId}::text IS NULL OR agent_id=${agentId})
     GROUP BY category ORDER BY n DESC, category ASC LIMIT 5`;
 
   const bySource = Object.fromEntries(SECURITY_EVENT_SOURCES.map((name) => [name, 0])) as Record<SecurityEventSource, number>;
@@ -528,6 +610,11 @@ async function securitySummary(req: Request): Promise<Response> {
       critical: totals?.critical ?? 0,
     },
     by_source: bySource,
+    by_triage: {
+      open: totals?.triage_open ?? 0,
+      acknowledged: totals?.triage_acknowledged ?? 0,
+      dismissed: totals?.triage_dismissed ?? 0,
+    },
     top_categories: categoryRows.map((row) => ({ category: row.category, count: row.n })),
   };
   return j(response);
@@ -543,7 +630,7 @@ async function escalateSecurityEventRoute(id: string): Promise<Response> {
       | { kind: "created"; id: string; incidentId: string }
     > => {
       const rows = await tx<SecurityEventRow[]>`SELECT
-          id,agent_id,source,category,severity,rule_name,src_ip,target_service,event_count,window_seconds,summary,details,incident_id,observed_at,created_at
+          id,agent_id,source,category,severity,rule_name,src_ip,target_service,event_count,window_seconds,summary,details,incident_id,triage_status,triaged_at,triaged_by,triage_note,observed_at,created_at
         FROM security_events WHERE id=${id} FOR UPDATE`;
       const row = rows[0];
       if (!row) return { kind: "not_found" };
@@ -589,11 +676,119 @@ async function escalateSecurityEventRoute(id: string): Promise<Response> {
   }
 }
 
+/**
+ * `POST /api/security/events/:id/triage` — records a human triage decision on one
+ * measured security event. The update and its non-secret `audit_events` row are
+ * atomic (`SELECT ... FOR UPDATE` + `audit(..., tx)` inside `db.begin`):
+ * acknowledging/dismissing stamps triaged_at=NOW() and triaged_by='admin';
+ * reopening to 'open' clears both back to NULL. An optional note is sanitized,
+ * redacted per the workspace privacy settings, trimmed, and capped at
+ * MAX_SECURITY_TRIAGE_NOTE_CHARS (stored as NULL if nothing remains after
+ * sanitization). The audit row (`security.event_triaged`) records
+ * { eventId, previousStatus, status, hasNote } — never the raw note content.
+ */
+async function triageSecurityEventRoute(req: Request, id: string): Promise<Response> {
+  if (!urlUUID(id)) return invalid("Invalid security event id");
+  const parsedBody = await parseJsonBody(req);
+  if (parsedBody instanceof Response) return parsedBody;
+  const triage = parseTriageSecurityEventRequest(parsedBody);
+  if (triage === null) {
+    return apiError(
+      `Body must be { status: ${SECURITY_TRIAGE_STATUSES.join("|")}, note?: string<=${MAX_SECURITY_TRIAGE_NOTE_CHARS} }`,
+      "invalid_request",
+    );
+  }
+
+  try {
+    const outcome = await db.begin(async (tx): Promise<
+      | { kind: "not_found" }
+      | { kind: "updated"; triagedAt: Date | null; triagedBy: string | null; storedNote: string | null }
+    > => {
+      const rows = await tx<{ triage_status: SecurityTriageStatus }[]>`
+        SELECT triage_status FROM security_events WHERE id=${id} FOR UPDATE`;
+      const row = rows[0];
+      if (!row) return { kind: "not_found" };
+      const previousStatus = row.triage_status;
+
+      // Sanitize + redact the optional note per workspace privacy settings before storage.
+      // Trim after sanitization/slicing so control/ANSI-only notes normalize to null.
+      let storedNote: string | null = null;
+      if (triage.note !== undefined) {
+        const privacy = await getPrivacySettings(tx);
+        const options = { redactEmail: privacy.redactPii, redactIp: privacy.redactPii };
+        const cleaned = redactText(sanitizeEvidenceText(triage.note).text, options).text
+          .trim()
+          .slice(0, MAX_SECURITY_TRIAGE_NOTE_CHARS)
+          .trim();
+        storedNote = cleaned.length > 0 ? cleaned : null;
+      }
+
+      let triagedAt: Date | null = null;
+      let triagedBy: string | null = null;
+      if (triage.status === "open") {
+        await tx`UPDATE security_events
+          SET triage_status='open', triaged_at=NULL, triaged_by=NULL, triage_note=${storedNote}
+          WHERE id=${id}`;
+      } else {
+        const updated = await tx<{ triaged_at: Date; triaged_by: string }[]>`
+          UPDATE security_events
+          SET triage_status=${triage.status}, triaged_at=NOW(), triaged_by='admin', triage_note=${storedNote}
+          WHERE id=${id}
+          RETURNING triaged_at, triaged_by`;
+        triagedAt = updated[0]?.triaged_at ?? null;
+        triagedBy = updated[0]?.triaged_by ?? null;
+      }
+
+      // Non-secret audit row in the same transaction: never the raw note content.
+      await audit(
+        "security.event_triaged",
+        id,
+        {
+          eventId: id,
+          previousStatus,
+          status: triage.status,
+          hasNote: storedNote !== null,
+        },
+        tx,
+      );
+
+      return { kind: "updated", triagedAt, triagedBy, storedNote };
+    });
+
+    if (outcome.kind === "not_found") return invalid("Security event not found", 404);
+
+    const response: TriageSecurityEventResponse = {
+      ok: true,
+      id,
+      triage_status: triage.status,
+      triaged_at: outcome.triagedAt ? outcome.triagedAt.toISOString() : null,
+      triaged_by: outcome.triagedBy,
+      triage_note: outcome.storedNote,
+    };
+    return j(response);
+  } catch (error) {
+    console.error("security event triage failed", error);
+    return apiError("Triage failed", "internal_error", 500);
+  }
+}
+
+async function getSecurityEventRoute(id: string): Promise<Response> {
+  if (!urlUUID(id)) return invalid("Invalid security event id");
+  const rows = await db<SecurityEventRow[]>`SELECT ${db.unsafe(SECURITY_EVENT_COLUMNS)} FROM security_events WHERE id=${id}`;
+  if (!rows.length) return invalid("Security event not found", 404);
+  const response: SecurityEventResponse = { event: rowToRecord(rows[0]) };
+  return j(response);
+}
+
 /** Security admin HTTP. Called only behind the admin auth and CSRF guards. */
 export async function securityRoutes(req: Request, path: string, method: string): Promise<Response | null> {
   if (path === "/api/security/events" && method === "GET") return listSecurityEvents(req);
   if (path === "/api/security/summary" && method === "GET") return securitySummary(req);
+  const detail = path.match(/^\/api\/security\/events\/([^/]+)$/);
+  if (detail && method === "GET") return getSecurityEventRoute(detail[1]);
   const escalate = path.match(/^\/api\/security\/events\/([^/]+)\/escalate$/);
   if (escalate && method === "POST") return escalateSecurityEventRoute(escalate[1]);
+  const triage = path.match(/^\/api\/security\/events\/([^/]+)\/triage$/);
+  if (triage && method === "POST") return triageSecurityEventRoute(req, triage[1]);
   return null;
 }

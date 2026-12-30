@@ -10,6 +10,7 @@ import { AsciiLoading } from "./ascii-card-reveal";
 import { HostControls } from "./host-controls";
 import { HostSignals } from "./host-signals";
 import { HostSystemd } from "./host-systemd";
+import { SecuritySignalsStrip } from "./security-strip";
 import { SeriesHistory } from "./series-history";
 import { Badge, Button, ButtonLink, Input, Notice, Panel } from "./ui";
 import { WorkspaceIcon } from "./workspace-shell";
@@ -474,6 +475,12 @@ export function HostWorkspace({
               <div className="inspector-context">
                 <HostSystemd key={host.id} hostId={host.id} refreshKey={refreshKey} />
                 <HostSignals key={`signals-${host.id}`} hostId={host.id} refreshKey={refreshKey} />
+                <SecuritySignalsStrip
+                  key={`security-${host.id}`}
+                  agentId={host.id}
+                  capabilityActive={host.capabilities.includes("security_events")}
+                  refreshKey={refreshKey}
+                />
                 <section className="inspector-incident" aria-labelledby="related-incident-title">
                   <h3 id="related-incident-title">Related incident</h3>
                   {relatedIncident ? (

@@ -67,6 +67,13 @@ export type SecurityEventCategory = (typeof SECURITY_EVENT_CATEGORIES)[number];
 export const SECURITY_SEVERITIES = ["low", "medium", "high", "critical"] as const;
 export type SecuritySeverity = (typeof SECURITY_SEVERITIES)[number];
 
+/** Human triage states for a measured security event (distinct from severity and incidents). */
+export const SECURITY_TRIAGE_STATUSES = ["open", "acknowledged", "dismissed"] as const;
+export type SecurityTriageStatus = (typeof SECURITY_TRIAGE_STATUSES)[number];
+
+/** Maximum UTF-16 chars of an optional human triage note. */
+export const MAX_SECURITY_TRIAGE_NOTE_CHARS = 500;
+
 /** One validated security signal inside an agent `security_events` batch. */
 export type AgentSecurityEventItem = {
   source: AgentSecurityEventSource;
@@ -104,6 +111,10 @@ export type SecurityEventRecord = {
   summary: string;
   details: Record<string, string | number | boolean | null>;
   incident_id: string | null;
+  triage_status: SecurityTriageStatus;
+  triaged_at: string | null;
+  triaged_by: string | null;
+  triage_note: string | null;
   observed_at: string;
   created_at: string;
 };
@@ -116,6 +127,11 @@ export type SecurityEventsListResponse = {
   offset: number;
 };
 
+/** `GET /api/security/events/:id` response. */
+export type SecurityEventResponse = {
+  event: SecurityEventRecord;
+};
+
 /** `GET /api/security/summary` response: counts over the requested trailing window. */
 export type SecuritySummaryResponse = {
   window_hours: number;
@@ -123,6 +139,7 @@ export type SecuritySummaryResponse = {
   escalated: number;
   by_severity: Record<SecuritySeverity, number>;
   by_source: Record<SecurityEventSource, number>;
+  by_triage: Record<SecurityTriageStatus, number>;
   top_categories: { category: SecurityEventCategory; count: number }[];
 };
 
@@ -132,6 +149,22 @@ export type EscalateSecurityEventResponse = {
   id: string;
   incident_id: string;
   created: boolean;
+};
+
+/** `POST /api/security/events/:id/triage` request body (strict: exact keys). */
+export type TriageSecurityEventRequest = {
+  status: SecurityTriageStatus;
+  note?: string;
+};
+
+/** `POST /api/security/events/:id/triage` response. */
+export type TriageSecurityEventResponse = {
+  ok: true;
+  id: string;
+  triage_status: SecurityTriageStatus;
+  triaged_at: string | null;
+  triaged_by: string | null;
+  triage_note: string | null;
 };
 
 const SECURITY_EVENT_ITEM_KEYS = [
@@ -338,4 +371,32 @@ export function parseSecurityEventsFrame(value: unknown, now = Date.now()): Agen
     parsed.push(event);
   }
   return { type: "security_events", events: parsed };
+}
+
+/**
+ * Strict validator for the `POST /api/security/events/:id/triage` body: exact key
+ * set (`status` required, `note` optional — unknown keys are rejected, never
+ * ignored), `status` must be one of SECURITY_TRIAGE_STATUSES, and `note` when
+ * present must be a string of 1..MAX_SECURITY_TRIAGE_NOTE_CHARS chars after
+ * trimming. Returns a normalized copy; null on any deviation.
+ */
+export function parseTriageSecurityEventRequest(value: unknown): TriageSecurityEventRequest | null {
+  if (!isRecord(value)) return null;
+  const keys = Object.keys(value);
+  const allowed = new Set(["status", "note"]);
+  if (!keys.every((key) => allowed.has(key))) return null;
+  if (!Object.hasOwn(value, "status")) return null;
+
+  const status = value.status;
+  if (typeof status !== "string" || !(SECURITY_TRIAGE_STATUSES as readonly string[]).includes(status)) return null;
+
+  let note: string | undefined;
+  if (Object.hasOwn(value, "note")) {
+    if (typeof value.note !== "string") return null;
+    const trimmed = value.note.trim();
+    if (trimmed.length === 0 || trimmed.length > MAX_SECURITY_TRIAGE_NOTE_CHARS) return null;
+    note = trimmed;
+  }
+
+  return note === undefined ? { status: status as SecurityTriageStatus } : { status: status as SecurityTriageStatus, note };
 }

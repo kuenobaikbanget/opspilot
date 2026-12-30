@@ -3,9 +3,12 @@ import {
   AGENT_CAPABILITIES,
   MAX_SECURITY_EVENTS_BYTES,
   MAX_SECURITY_EVENTS_PER_BATCH,
+  MAX_SECURITY_TRIAGE_NOTE_CHARS,
+  SECURITY_TRIAGE_STATUSES,
   parseAgentCapabilities,
   parseAgentHello,
   parseSecurityEventsFrame,
+  parseTriageSecurityEventRequest,
   negotiateCapabilities,
   type AgentSecurityEventItem,
 } from "../packages/contracts/src/index";
@@ -198,4 +201,55 @@ test("parsed items satisfy the AgentSecurityEventItem shape", () => {
   expect(item.eventCount).toBe(5);
   expect(item.windowSeconds).toBe(60);
   expect(item.observedAt).toBe(iso(NOW - 60_000));
+});
+
+// ---------------------------------------------------------------------------
+// Triage request contract (POST /api/security/events/:id/triage)
+// ---------------------------------------------------------------------------
+
+test("SECURITY_TRIAGE_STATUSES and MAX_SECURITY_TRIAGE_NOTE_CHARS are exported", () => {
+  expect(SECURITY_TRIAGE_STATUSES).toEqual(["open", "acknowledged", "dismissed"]);
+  expect(MAX_SECURITY_TRIAGE_NOTE_CHARS).toBe(500);
+});
+
+test("parseTriageSecurityEventRequest accepts valid statuses with and without note", () => {
+  for (const status of ["open", "acknowledged", "dismissed"]) {
+    const parsed = parseTriageSecurityEventRequest({ status });
+    expect(parsed).not.toBeNull();
+    expect(parsed!.status).toBe(status);
+    expect(parsed!.note).toBeUndefined();
+  }
+  const withNote = parseTriageSecurityEventRequest({ status: "acknowledged", note: "  Investigating with host owner  " });
+  expect(withNote).not.toBeNull();
+  expect(withNote!.status).toBe("acknowledged");
+  expect(withNote!.note).toBe("Investigating with host owner");
+  // Boundary: exactly 500 chars is accepted.
+  const maxNote = parseTriageSecurityEventRequest({ status: "dismissed", note: "x".repeat(500) });
+  expect(maxNote).not.toBeNull();
+  expect(maxNote!.note).toHaveLength(500);
+});
+
+test("parseTriageSecurityEventRequest rejects unknown keys, invalid status and bad notes", () => {
+  // Unknown keys are rejected, never ignored.
+  expect(parseTriageSecurityEventRequest({ status: "open", extra: 1 })).toBeNull();
+  expect(parseTriageSecurityEventRequest({ status: "open", note: "ok", unexpected: true })).toBeNull();
+  // Missing status.
+  expect(parseTriageSecurityEventRequest({})).toBeNull();
+  expect(parseTriageSecurityEventRequest({ note: "hello" })).toBeNull();
+  // Invalid status values.
+  for (const status of ["Open", "OPEN", "resolved", "escalated", "", 1, null, true]) {
+    expect(parseTriageSecurityEventRequest({ status })).toBeNull();
+  }
+  // Non-object bodies.
+  expect(parseTriageSecurityEventRequest(null)).toBeNull();
+  expect(parseTriageSecurityEventRequest("open")).toBeNull();
+  expect(parseTriageSecurityEventRequest(42)).toBeNull();
+  expect(parseTriageSecurityEventRequest(["open"])).toBeNull();
+  // Note must be a non-empty string within the bound.
+  expect(parseTriageSecurityEventRequest({ status: "open", note: "" })).toBeNull();
+  expect(parseTriageSecurityEventRequest({ status: "open", note: "   " })).toBeNull();
+  expect(parseTriageSecurityEventRequest({ status: "open", note: "x".repeat(501) })).toBeNull();
+  expect(parseTriageSecurityEventRequest({ status: "open", note: 42 })).toBeNull();
+  expect(parseTriageSecurityEventRequest({ status: "open", note: null })).toBeNull();
+  expect(parseTriageSecurityEventRequest({ status: "open", note: ["a"] })).toBeNull();
 });
