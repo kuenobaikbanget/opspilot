@@ -253,3 +253,29 @@ test("?event= deep link fetches and selects a signal on page 2+ and supports tri
   expect(requests).toContain("POST /api/security/events/e0000000-0000-4000-8000-000000000129/triage");
   expect(afterTriage.detailPanel).toContain("acknowledged");
 });
+
+test("malformed non-UUID ?event= deep link surfaces a notice without calling the events/:id API", async () => {
+  const { initial, requests } = await scenario("deep-link-invalid");
+
+  expect(requests.some((r: string) => r.includes("/api/security/events/not-a-uuid"))).toBe(false);
+  expect(initial.alerts.join(" ")).toContain("invalid (expected a UUID)");
+  expect(initial.detailPanel).toContain("Select a signal");
+});
+
+test("?host= deep link pre-filters security events to that host", async () => {
+  const { filtered, requests } = await scenario("host-deep-link");
+
+  expect(requests.some((r: string) => r.includes("agentId=a0000000-0000-4000-8000-000000000001"))).toBe(true);
+  expect(filtered.rowLabels.length).toBeGreaterThan(0);
+  expect(filtered.rowLabels.every((label: string) => !label.includes("admin_login_failed"))).toBe(true);
+});
+
+test("switching selected signal clears draft triage note and successful triage refreshes summary", async () => {
+  const { beforeSwitch, afterSwitch, afterTriageRequests, after } = await scenario("triage-note-clear");
+
+  expect(beforeSwitch).toBe("Draft note for fail2ban only");
+  expect(afterSwitch).toBe("");
+  expect(afterTriageRequests.some((r: string) => r.startsWith("POST /api/security/events/e0000000-0000-4000-8000-000000000004/triage"))).toBe(true);
+  expect(afterTriageRequests.some((r: string) => r.startsWith("GET /api/security/summary"))).toBe(true);
+  expect(after.detailPanel).not.toContain("Draft note for fail2ban only");
+});

@@ -485,6 +485,41 @@ try {
       console.log(JSON.stringify({ selected, afterTriage, requests }));
       break;
     }
+    case "deep-link-invalid": {
+      await act(async () => {
+        window.history.pushState(null, "", "/security?event=not-a-uuid");
+        window.dispatchEvent(new window.PopStateEvent("popstate"));
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });
+      console.log(JSON.stringify({ initial: snapshot(), requests }));
+      break;
+    }
+    case "host-deep-link": {
+      await act(async () => {
+        window.history.pushState(null, "", `/security?host=${webId}`);
+        window.dispatchEvent(new window.PopStateEvent("popstate"));
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });
+      console.log(JSON.stringify({ filtered: snapshot(), requests }));
+      break;
+    }
+    case "triage-note-clear": {
+      await clickAria("Inspect signal: fail2ban_ban:sshd (high, ids_fail2ban)");
+      await setInputByLabel("Triage note", "Draft note for fail2ban only");
+      const noteInput = () =>
+        [...document.querySelectorAll<HTMLInputElement>("input")].find(
+          (element) => element.getAttribute("aria-label") === "Triage note",
+        )?.value ?? null;
+      const beforeSwitch = noteInput();
+      await clickAria("Inspect signal: security_file_modified (critical, agent_fim)");
+      const afterSwitch = noteInput();
+      const beforeTriageRequests = requests.length;
+      await clickAria("Acknowledge signal: security_file_modified");
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+      const afterTriageRequests = requests.slice(beforeTriageRequests);
+      console.log(JSON.stringify({ beforeSwitch, afterSwitch, afterTriageRequests, after: snapshot() }));
+      break;
+    }
     default:
       throw new Error(`Unknown scenario: ${scenario}`);
   }
