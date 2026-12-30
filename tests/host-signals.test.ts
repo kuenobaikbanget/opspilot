@@ -103,7 +103,7 @@ test("hostSignalsCurrent enforces !failed and client-side staleness against HOST
   expect(hostSignalsCurrent(snapshot, Date.parse(freshAt) + HOST_SIGNALS_STALE_AFTER_SECONDS * 1000, false)).toBe(false);
 });
 
-test("027_security_event_triage.sql is the last listed migration and 019/020/021/022/023/024/025/027 do not touch metric samples", async () => {
+test("027_security_event_triage.sql is the last listed migration and 019/020/021/022/023/024/025/026/027 do not touch metric samples", async () => {
   const names = (await readdir(join(root, "infra/db"))).filter((name) => /^\d+_.+\.sql$/.test(name)).sort();
   expect(names.at(-1)).toBe("027_security_event_triage.sql");
   expect(names).not.toContain("018_host_signals.sql");
@@ -146,6 +146,15 @@ test("027_security_event_triage.sql is the last listed migration and 019/020/021
   expect(sql025).toContain("security_events");
   expect(sql025.toLowerCase()).not.toContain("metric_samples");
   expect(sql025.toLowerCase()).not.toContain("host_signal_reports");
+  const sql026 = await Bun.file(join(root, "infra/db/026_security_notifications_and_skill.sql")).text();
+  expect(sql026).toContain("security_alert");
+  expect(sql026).toContain("notification_deliveries");
+  expect(sql026).toContain("incident_created");
+  expect(sql026).toContain("array_append(event_types, 'security_alert')");
+  expect(sql026).toContain("security-triage");
+  expect(sql026).toContain("ai_skills");
+  expect(sql026.toLowerCase()).not.toContain("metric_samples");
+  expect(sql026.toLowerCase()).not.toContain("host_signal_reports");
   const sql027 = await Bun.file(join(root, "infra/db/027_security_event_triage.sql")).text();
   expect(sql027).toContain("security_events");
   expect(sql027).toContain("triage_status");

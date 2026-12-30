@@ -182,6 +182,8 @@ type config struct {
 	SecurityCrowdSecURL                   string
 	SecurityCrowdSecAPIKey                string
 	SecurityFIMPaths                      []string
+	SecurityQueuePath                     string
+	SecurityStatePath                     string
 }
 type safeConn struct {
 	mu sync.Mutex
@@ -363,6 +365,19 @@ func readConfig() config {
 		log.Printf("ignoring OPSPILOT_SECURITY_CROWDSEC_URL: only loopback http(s) URLs are allowed")
 		securityCrowdSecURL = ""
 	}
+	// Stage 2 durability: the bounded security event queue and the persistent
+	// FIM/port-drift baseline live alongside the agent state file by default.
+	// OPSPILOT_SECURITY_QUEUE_PATH / OPSPILOT_SECURITY_STATE_PATH override the
+	// locations; "none" disables persistence (bounded in-memory behavior).
+	stateDir := filepath.Dir(statePath)
+	securityQueuePath := strings.TrimSpace(os.Getenv("OPSPILOT_SECURITY_QUEUE_PATH"))
+	if securityQueuePath == "" {
+		securityQueuePath = filepath.Join(stateDir, securityQueueFileName)
+	}
+	securityStatePath := strings.TrimSpace(os.Getenv("OPSPILOT_SECURITY_STATE_PATH"))
+	if securityStatePath == "" {
+		securityStatePath = filepath.Join(stateDir, securityStateFileName)
+	}
 	return config{HubURL: strings.TrimRight(env("OPSPILOT_HUB_URL", "http://localhost:3001"), "/"), StatePath: statePath, ProcRoot: env("OPSPILOT_PROC_ROOT", "/proc"), DiskPath: env("OPSPILOT_DISK_PATH", "/"), Interval: time.Duration(seconds) * time.Second, AllowedServices: allowed, ConfigFiles: splitCSV(env("OPSPILOT_CONFIG_FILES", "")), ConfigDiffs: env("OPSPILOT_CONFIG_DIFFS", "false") == "true", Docker: env("OPSPILOT_ENABLE_DOCKER", "false") == "true", WorkloadDocker: env("OPSPILOT_WORKLOADS_DOCKER", "false") == "true", WorkloadSystemd: env("OPSPILOT_WORKLOADS_SYSTEMD", "false") == "true", SystemdUnit: unit,
 		QueuePath:       env("OPSPILOT_QUEUE_PATH", filepath.Join(filepath.Dir(statePath), "queue.jsonl")),
 		MaxQueueEntries: clampInt(env("OPSPILOT_QUEUE_MAX_ENTRIES", "2000"), 1, 100_000, 2000),
@@ -373,6 +388,8 @@ func readConfig() config {
 		SecurityCrowdSecURL:    securityCrowdSecURL,
 		SecurityCrowdSecAPIKey: os.Getenv("OPSPILOT_SECURITY_CROWDSEC_API_KEY"),
 		SecurityFIMPaths:       parseSecurityFIMPaths(os.Getenv("OPSPILOT_SECURITY_FIM_PATHS")),
+		SecurityQueuePath:      securityQueuePath,
+		SecurityStatePath:      securityStatePath,
 	}
 }
 
@@ -583,6 +600,22 @@ func RunContext(ctx context.Context) error {
 	notify := make(chan struct{}, 1)
 	stopSampler := startTelemetrySampler(ctx, cfg, sampler, queue, notify)
 	defer stopSampler()
+	// Stage 2 security durability: one collector and one bounded durable queue for the
+	// whole process lifetime, so events detected during socket disconnects are buffered
+	// into the queue instead of missed, and FIM/port-drift baselines survive reconnects
+	// and restarts. Collection runs on its own ticker, independent of the connection.
+	var secQueue *securityEventQueue
+	if securityCollectorsEnabled(cfg) {
+		secQueue, err = openSecurityEventQueue(cfg.SecurityQueuePath, securityQueueDefaultMaxEntries, securityQueueMaxEventAge)
+		if err != nil {
+			log.Printf("security event queue unavailable (%v); buffering events in memory", err)
+			secQueue = openMemorySecurityEventQueue(securityQueueDefaultMaxEntries, securityQueueMaxEventAge)
+		}
+		store := openSecurityStateStore(cfg.SecurityStatePath)
+		collector := newSecurityCollector(cfg, store)
+		stopSecurity := startSecurityCollectorLoop(ctx, cfg, collector, secQueue, notify)
+		defer stopSecurity()
+	}
 	dialer, err := websocketDialer()
 	if err != nil {
 		return err
@@ -620,7 +653,7 @@ func RunContext(ctx context.Context) error {
 		// Handshake completed: reset the backoff so the next outage starts from the minimum delay.
 		attempt = 0
 		log.Print("Connected to OpsPilot Hub")
-		runConnection(ctx, conn, cfg, queue, notify)
+		runConnection(ctx, conn, cfg, queue, secQueue, notify)
 		if ctx.Err() != nil {
 			log.Print("Shutdown signal received; agent stopping")
 			return nil
@@ -723,7 +756,10 @@ func runScheduler(ctx context.Context, cancel context.CancelFunc, ws *websocket.
 				return
 			}
 			for i := range tasks {
-				if tasks[i].capability != "telemetry" {
+				// Telemetry wakes on every sample; security_events wakes when the
+				// collector loop buffered new events (and on inbound Hub frames).
+				// Both stay capability-gated inside fire.
+				if tasks[i].capability != "telemetry" && tasks[i].capability != "security_events" {
 					continue
 				}
 				if !fire(&tasks[i]) {
@@ -749,7 +785,7 @@ func runScheduler(ctx context.Context, cancel context.CancelFunc, ws *websocket.
 	}
 }
 
-func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *diskQueue, notify chan struct{}) {
+func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *diskQueue, secQueue *securityEventQueue, notify chan struct{}) {
 	defer ws.Close()
 	conn := &safeConn{ws: ws}
 	ctx, cancel := context.WithCancel(ctx)
@@ -869,7 +905,6 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 		return true
 	}
 	hostSignals := newHostSignalCollector(cfg.ProcRoot, cfg.Interval)
-	security := newSecurityCollector(cfg)
 	tasks := []scheduledTask{
 		{
 			interval:   cfg.Interval,
@@ -942,11 +977,12 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 			},
 		},
 	}
-	// Stage 2 security signals: only when at least one collector is configured, and the
-	// scheduler's capability gate holds every frame until hello_ack negotiates
-	// "security_events" (capabilitiesRequiringAck). First ticks only establish baselines
-	// (port drift, FIM) or seek to EOF (fail2ban), so connect-time firing is silent.
-	if security != nil {
+	// Stage 2 security signals: the collectors run on their own ticker outside this
+	// connection (startSecurityCollectorLoop) and buffer into secQueue; this task only
+	// flushes the queue. The scheduler's capability gate holds every frame until
+	// hello_ack negotiates "security_events" (capabilitiesRequiringAck), so queued
+	// events are never transmitted before negotiation and stay queued across reconnects.
+	if secQueue != nil {
 		tasks = append(tasks, scheduledTask{
 			interval:   cfg.SecurityInterval,
 			capability: "security_events",
@@ -954,15 +990,7 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 				if ctx.Err() != nil {
 					return false
 				}
-				items := security.collect()
-				if ctx.Err() != nil {
-					return false
-				}
-				if err := sendSecurityEvents(conn, items); err != nil {
-					log.Printf("security events send failed: %v", err)
-					return false
-				}
-				return true
+				return flushSecurityEventQueue(conn, secQueue)
 			},
 		})
 	}
@@ -1020,6 +1048,14 @@ func runConnection(ctx context.Context, ws *websocket.Conn, cfg config, queue *d
 			// tick before this ack skipped it; sendWorkloads collapses an in-flight overlap.
 			if caps.has("workloads") && !sendWorkloads() {
 				return
+			}
+			// Flush buffered security events now that the capability is negotiated;
+			// events collected while disconnected leave the queue only after a
+			// successful send. An ack that omits security_events flushes nothing.
+			if caps.has("security_events") && secQueue != nil {
+				if !flushSecurityEventQueue(conn, secQueue) {
+					return
+				}
 			}
 		case "frame_rejected":
 			// Do NOT confirmQueue() or notify on rejection: the Hub dropped the frame(s), so

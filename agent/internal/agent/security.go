@@ -255,23 +255,6 @@ func batchSecurityFrames(items []securityEventItem) [][]securityEventItem {
 	return batches
 }
 
-// sendSecurityEvents batches and sends collected items over the authenticated socket.
-func sendSecurityEvents(conn *safeConn, items []securityEventItem) error {
-	if len(items) == 0 {
-		return nil
-	}
-	if len(items) > maxSecurityItemsPerCycle {
-		log.Printf("security collection produced %d events; sending the first %d this cycle", len(items), maxSecurityItemsPerCycle)
-		items = items[:maxSecurityItemsPerCycle]
-	}
-	for _, batch := range batchSecurityFrames(items) {
-		if err := conn.send(securityEventsFrame{Type: "security_events", Events: batch}); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // securityCollectorsEnabled reports whether any security collector is configured.
 func securityCollectorsEnabled(cfg config) bool {
 	return cfg.SecurityPortDrift || cfg.SecurityFail2BanLog != "" ||
@@ -287,16 +270,18 @@ type securityCollector struct {
 	crowdsec  *crowdsecCollector
 }
 
-func newSecurityCollector(cfg config) *securityCollector {
+func newSecurityCollector(cfg config, store *securityStateStore) *securityCollector {
 	if !securityCollectorsEnabled(cfg) {
 		return nil
 	}
 	c := &securityCollector{}
 	if cfg.SecurityPortDrift {
 		c.portDrift = newPortDriftCollector(cfg.ProcRoot)
+		c.portDrift.store = store
 	}
 	if len(cfg.SecurityFIMPaths) > 0 {
 		c.fim = newFIMCollector(cfg.SecurityFIMPaths)
+		c.fim.store = store
 	}
 	if cfg.SecurityFail2BanLog != "" {
 		c.fail2ban = newFail2BanCollector(cfg.SecurityFail2BanLog, cfg.SecurityInterval)
@@ -341,6 +326,8 @@ type portDriftCollector struct {
 	tcpPath  string
 	tcp6Path string
 	now      func() time.Time
+	// store persists the baseline across restarts (nil keeps it in memory only).
+	store *securityStateStore
 
 	mu           sync.Mutex
 	baseline     map[string]listeningSocket
@@ -430,9 +417,12 @@ func socketKey(s listeningSocket) string {
 }
 
 // collect returns events for listening sockets that were not in the previous baseline.
-// The first successful scan only establishes the baseline (zero startup alerts); the
-// baseline is replaced by each scan's current set, so a closed-then-reopened port fires
-// again while a persistently open port never repeats.
+// The first successful scan only establishes the baseline (zero startup alerts) unless a
+// persisted baseline was loaded, in which case the first scan already diffs against it
+// and reports ports that opened while the agent was down. The baseline is replaced by
+// each scan's current set, so a closed-then-reopened port fires again while a
+// persistently open port never repeats; every established or changed baseline is
+// persisted best-effort so a restart keeps the detection continuity.
 func (c *portDriftCollector) collect() []securityEventItem {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -458,26 +448,73 @@ func (c *portDriftCollector) collect() []securityEventItem {
 		return nil
 	}
 	now := c.now().UTC()
-	var events []securityEventItem
-	if c.haveBaseline {
-		keys := make([]string, 0, len(current))
-		for k := range current {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			if _, seen := c.baseline[k]; seen {
-				continue
+	if !c.haveBaseline && c.store != nil {
+		if keys, ok := c.store.portDriftBaseline(); ok {
+			// Only key membership is ever diffed, so keys alone rebuild the baseline.
+			for _, k := range keys {
+				c.baseline[k] = listeningSocket{}
 			}
-			events = append(events, portDriftEvent(current[k], now))
-			if len(events) >= maxSecurityPortDriftEvents {
-				break
-			}
+			c.haveBaseline = true
+			log.Printf("port drift: loaded %d persisted baseline sockets", len(keys))
 		}
 	}
+	if !c.haveBaseline {
+		// First run ever: silent baseline, persisted so the next restart diffs against it.
+		c.baseline = current
+		c.haveBaseline = true
+		c.persistLocked()
+		return nil
+	}
+	var events []securityEventItem
+	keys := make([]string, 0, len(current))
+	for k := range current {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if _, seen := c.baseline[k]; seen {
+			continue
+		}
+		events = append(events, portDriftEvent(current[k], now))
+		if len(events) >= maxSecurityPortDriftEvents {
+			break
+		}
+	}
+	changed := !sameSocketKeys(c.baseline, current)
 	c.baseline = current
-	c.haveBaseline = true
+	if changed {
+		c.persistLocked()
+	}
 	return events
+}
+
+// sameSocketKeys reports whether two socket sets contain exactly the same keys.
+func sameSocketKeys(a, b map[string]listeningSocket) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if _, ok := b[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// persistLocked saves the current baseline keys best-effort; a persistence failure
+// never interrupts collection (the in-memory baseline keeps working).
+func (c *portDriftCollector) persistLocked() {
+	if c.store == nil {
+		return
+	}
+	keys := make([]string, 0, len(c.baseline))
+	for k := range c.baseline {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if err := c.store.savePortDrift(keys); err != nil {
+		log.Printf("port drift baseline persist failed: %v", err)
+	}
 }
 
 func portDriftEvent(s listeningSocket, now time.Time) securityEventItem {
@@ -505,6 +542,8 @@ func portDriftEvent(s listeningSocket, now time.Time) securityEventItem {
 type fimCollector struct {
 	paths []string
 	now   func() time.Time
+	// store persists the baseline across restarts (nil keeps it in memory only).
+	store *securityStateStore
 
 	mu          sync.Mutex
 	baseline    map[string]string
@@ -552,12 +591,29 @@ func fimDisplayPath(path string) string {
 }
 
 // collect baselines on the first scan (no startup alerts) and afterwards emits high
-// severity events when a tracked file's hash changes or the file disappears. File
-// contents are never read into an event — only hash prefixes and the path.
+// severity events when a tracked file's hash changes or the file disappears. When a
+// persisted baseline exists, the first scan after a restart already diffs against it,
+// so files modified or removed while the agent was down are reported immediately. File
+// contents are never read into an event — only hash prefixes and the path — and every
+// established or changed baseline is persisted best-effort (hashes only, never
+// contents).
 func (c *fimCollector) collect() []securityEventItem {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now().UTC()
+	if !c.initialized && c.store != nil {
+		if persisted, ok := c.store.fimBaseline(); ok {
+			// Keep only currently configured paths: entries for paths the operator
+			// removed from the allowlist must not linger in the persisted state.
+			for _, p := range c.paths {
+				if h, tracked := persisted[p]; tracked {
+					c.baseline[p] = h
+				}
+			}
+			c.initialized = true
+			log.Printf("fim: loaded %d persisted baseline hashes", len(c.baseline))
+		}
+	}
 	if !c.initialized {
 		for _, p := range c.paths {
 			if hash, status := fimFileHash(p); status == "ok" {
@@ -565,9 +621,11 @@ func (c *fimCollector) collect() []securityEventItem {
 			}
 		}
 		c.initialized = true
+		c.persistLocked()
 		return nil
 	}
 	var events []securityEventItem
+	dirty := false
 	for _, p := range c.paths {
 		hash, status := fimFileHash(p)
 		prev, tracked := c.baseline[p]
@@ -575,6 +633,7 @@ func (c *fimCollector) collect() []securityEventItem {
 			if !tracked {
 				// A previously absent file appeared: baseline it silently.
 				c.baseline[p] = hash
+				dirty = true
 				continue
 			}
 			if hash != prev {
@@ -582,6 +641,7 @@ func (c *fimCollector) collect() []securityEventItem {
 					fmt.Sprintf("security file modified: %s", fimDisplayPath(p)),
 					map[string]any{"path": fimDisplayPath(p), "sha256Prefix": hash[:16], "previousSha256Prefix": prev[:16]}, now))
 				c.baseline[p] = hash
+				dirty = true
 			}
 			continue
 		}
@@ -590,9 +650,28 @@ func (c *fimCollector) collect() []securityEventItem {
 				fmt.Sprintf("security file removed or unreadable: %s", fimDisplayPath(p)),
 				map[string]any{"path": fimDisplayPath(p), "state": status, "previousSha256Prefix": prev[:16]}, now))
 			delete(c.baseline, p)
+			dirty = true
 		}
 	}
+	if dirty {
+		c.persistLocked()
+	}
 	return events
+}
+
+// persistLocked saves the current baseline hashes best-effort; a persistence failure
+// never interrupts collection (the in-memory baseline keeps working).
+func (c *fimCollector) persistLocked() {
+	if c.store == nil {
+		return
+	}
+	hashes := make(map[string]string, len(c.baseline))
+	for p, h := range c.baseline {
+		hashes[p] = h
+	}
+	if err := c.store.saveFIM(hashes); err != nil {
+		log.Printf("fim baseline persist failed: %v", err)
+	}
 }
 
 // ---------------------------------------------------------------------------

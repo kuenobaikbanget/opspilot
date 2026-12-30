@@ -3,8 +3,8 @@
  *
  * Every citation chip rendered by `assistant-chat.tsx` points at the specific
  * fleet item it references, using a query parameter on the item's list page
- * (`?host=`, `?incident=`, `?evidence=`, `?memory=`, `?skill=`, `?drift=`, and
- * `?alert=` alongside `?host=`). The target pages read the same parameter with
+ * (`?host=`, `?incident=`, `?evidence=`, `?memory=`, `?skill=`, `?drift=`, `?event=`
+ * and `?alert=` alongside `?host=`). The target pages read the same parameter with
  * `useCitationParam` / `safeCitationParam` to pre-select or highlight the item.
  *
  * Safety: ids are validated against a strict token pattern and are always
@@ -44,6 +44,7 @@ export const CITATION_PARAM_BY_KIND: Partial<Record<ChatCitation["kind"], string
   skill: "skill",
   drift: "drift",
   evidence: "evidence",
+  security_event: "event",
 };
 
 /** Fallback list route per citation kind, used when the id is missing or unsafe. */
@@ -55,6 +56,7 @@ const LIST_ROUTE_BY_KIND: Partial<Record<ChatCitation["kind"], string>> = {
   skill: "/skills",
   drift: "/drift",
   evidence: "/incidents",
+  security_event: "/security",
 };
 
 /**
@@ -102,6 +104,10 @@ export function citationHref(citation: ChatCitation): string | null {
       return `/drift?drift=${encodeId(id)}`;
     case "evidence":
       return `/incidents?evidence=${encodeId(id)}`;
+    case "security_event":
+      // Only well-formed event UUIDs deep-link into the security page; anything else
+      // falls back to the plain /security list route.
+      return UUID_PATTERN.test(id) ? `/security?event=${encodeId(id)}` : listRoute;
     case "alert": {
       const separator = id.indexOf(":");
       if (separator <= 0) return listRoute;

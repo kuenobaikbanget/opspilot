@@ -3,11 +3,16 @@ import {
   ALLOWED_TOOLS,
   CHAT_DB_READ_TOOLS,
   CHAT_READ_ONLY_TOOLS,
+  SECURITY_EVENT_SOURCES,
+  SECURITY_SEVERITIES,
   SKILL_SLUG_PATTERN,
   isChatReadOnlyTool,
   type ChatCitation,
   type ChatReadOnlyTool,
   type DiagnosticTool,
+  type SecurityEventCategory,
+  type SecurityEventSource,
+  type SecuritySeverity,
 } from "@opspilot/contracts";
 import { redact } from "@opspilot/ai";
 import { searchIncidentMemories } from "./memory-retrieval";
@@ -17,7 +22,7 @@ import { searchIncidentMemories } from "./memory-retrieval";
  *
  * Safety invariants (mirrors AGENTS.md):
  * - There is NO generic remote shell execution tool. The only callable tools are
- *   the enumerated entries of {@link CHAT_READ_ONLY_TOOLS}: eight read-only Hub DB
+ *   the enumerated entries of {@link CHAT_READ_ONLY_TOOLS}: ten read-only Hub DB
  *   tools plus the eight existing agent diagnostic tools from {@link ALLOWED_TOOLS}.
  * - Live agent diagnostics are opt-in per thread (`allowLiveAgentChecks`) and fail
  *   closed when disabled: the injected `runAgentDiagnostic` is never invoked.
@@ -93,6 +98,7 @@ const LIMITS = {
   list_active_alerts: { max: 30, fallback: 10 },
   get_recent_drift: { max: 20, fallback: 10 },
   search_incident_memory: { max: 5, fallback: 3 },
+  list_security_events: { max: 30, fallback: 10 },
 } as const;
 
 /** Hard cap for any tool output string (live diagnostics and DB JSON alike). */
@@ -133,7 +139,7 @@ const SERVICE_PARAM: Record<string, unknown> = {
 };
 
 /**
- * The full read-only tool registry: 8 DB read tools + 8 live agent diagnostic tools.
+ * The full read-only tool registry: 10 DB read tools + 8 live agent diagnostic tools.
  * Order matches CHAT_READ_ONLY_TOOLS (DB tools first, then ALLOWED_TOOLS).
  */
 export const CHAT_TOOL_DEFINITIONS: ChatToolDefinition[] = [
@@ -217,6 +223,48 @@ export const CHAT_TOOL_DEFINITIONS: ChatToolDefinition[] = [
         incidentId: { type: "string", format: "uuid", description: "Incident UUID from the incidents table." },
       },
       required: ["incidentId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "list_security_events",
+    description:
+      "Recent MEASURED security events (security_events: IDS adapter, opt-in agent collector and Hub auth signals) newest first, optionally filtered by host, severity or source. Read-only. These are detector outputs, not AI hypotheses or confirmed incidents.",
+    parameters: {
+      type: "object",
+      properties: {
+        hostId: { ...HOST_ID_PARAM, description: "Optional host UUID to scope the result (Hub-level hub_auth events have no host)." },
+        severity: {
+          type: "string",
+          enum: [...SECURITY_SEVERITIES],
+          description: `Optional severity filter: ${SECURITY_SEVERITIES.join(", ")}.`,
+        },
+        source: {
+          type: "string",
+          enum: [...SECURITY_EVENT_SOURCES],
+          description: `Optional source filter: ${SECURITY_EVENT_SOURCES.join(", ")}.`,
+        },
+        limit: LIMIT_PARAM(30, "Maximum events to return (1-30, default 10)."),
+      },
+      required: [],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "get_security_summary",
+    description:
+      "Counts of MEASURED security events over a trailing window (default 24h): totals by severity and source, top categories, and how many escalated to incidents. Read-only.",
+    parameters: {
+      type: "object",
+      properties: {
+        hours: {
+          type: "integer",
+          minimum: 1,
+          maximum: 720,
+          description: "Trailing window in hours (1-720, default 24).",
+        },
+      },
+      required: [],
       additionalProperties: false,
     },
   },
@@ -315,8 +363,8 @@ export const CHAT_TOOL_DEFINITIONS: ChatToolDefinition[] = [
 ];
 
 /**
- * Tool definitions for one chat thread: only the 8 DB read tools when
- * `allowLiveAgentChecks` is false, all 16 read-only tools when true.
+ * Tool definitions for one chat thread: only the 10 DB read tools when
+ * `allowLiveAgentChecks` is false, all 18 read-only tools when true.
  */
 export function getToolDefinitionsForThread(allowLiveAgentChecks: boolean): ChatToolDefinition[] {
   if (allowLiveAgentChecks) return CHAT_TOOL_DEFINITIONS;
@@ -359,6 +407,11 @@ function parseLimit(value: unknown, max: number, fallback: number): number | nul
 
 function parseUuidArg(value: unknown): string | null {
   return typeof value === "string" && UUID_PATTERN.test(value) ? value.toLowerCase() : null;
+}
+
+/** Strict enum argument: only exact members of the allowlisted values are accepted. */
+function parseEnumArg<T extends string>(value: unknown, allowed: readonly T[]): T | null {
+  return typeof value === "string" && (allowed as readonly string[]).includes(value) ? (value as T) : null;
 }
 
 function parseServiceArg(value: unknown, required: boolean): { service?: string } | null {
@@ -450,7 +503,7 @@ export async function executeChatTool(ctx: ChatToolContext, call: ChatToolCall):
     return finish(name, {
       ok: false,
       errorCode: "live_agent_checks_disabled",
-      summary: "Live agent checks are disabled for this thread; only the 8 read-only DB tools are available.",
+      summary: `Live agent checks are disabled for this thread; only the ${CHAT_DB_READ_TOOLS.length} read-only DB tools are available.`,
     }, startedAt);
   }
 
@@ -816,6 +869,105 @@ async function runDbTool(ctx: ChatToolContext, name: ChatReadOnlyTool, args: Rec
           latestHypothesis: hypothesis,
         }, null, 2)),
         citations,
+      };
+    }
+
+    case "list_security_events": {
+      const badKey = checkKeys(args, ["hostId", "severity", "source", "limit"]);
+      if (badKey) return invalid(`Unknown argument "${badKey}".`);
+      const hostId = args.hostId === undefined ? null : parseUuidArg(args.hostId);
+      if (args.hostId !== undefined && !hostId) return invalid("hostId must be a valid UUID when provided.");
+      const severity = args.severity === undefined ? null : parseEnumArg(args.severity, SECURITY_SEVERITIES);
+      if (args.severity !== undefined && severity === null) {
+        return invalid(`severity must be one of ${SECURITY_SEVERITIES.join(",")} when provided.`);
+      }
+      const source = args.source === undefined ? null : parseEnumArg(args.source, SECURITY_EVENT_SOURCES);
+      if (args.source !== undefined && source === null) {
+        return invalid(`source must be one of ${SECURITY_EVENT_SOURCES.join(",")} when provided.`);
+      }
+      const limit = parseLimit(args.limit, LIMITS.list_security_events.max, LIMITS.list_security_events.fallback);
+      if (limit === null) return invalid(`limit must be an integer between 1 and ${LIMITS.list_security_events.max}.`);
+      // Metadata only: the details JSONB column is never selected, so unredacted detail
+      // values can never leave the database through this tool; summary/src_ip were
+      // already sanitized + redacted at ingest time.
+      const rows = await db<{
+        id: string; agent_id: string | null; source: SecurityEventSource; category: SecurityEventCategory;
+        severity: SecuritySeverity; rule_name: string; src_ip: string | null; target_service: string | null;
+        event_count: number; window_seconds: number; summary: string; incident_id: string | null;
+        observed_at: Date | string;
+      }[]>`SELECT id,agent_id,source,category,severity,rule_name,src_ip,target_service,event_count,window_seconds,summary,incident_id,observed_at
+        FROM security_events
+        WHERE (${hostId}::uuid IS NULL OR agent_id=${hostId}::uuid)
+          AND (${severity}::text IS NULL OR severity=${severity})
+          AND (${source}::text IS NULL OR source=${source})
+        ORDER BY observed_at DESC, id DESC LIMIT ${limit}`;
+      const events = rows.map((row) => ({
+        id: row.id,
+        hostId: row.agent_id,
+        source: row.source,
+        category: row.category,
+        severity: row.severity,
+        ruleName: row.rule_name,
+        srcIp: row.src_ip,
+        targetService: row.target_service,
+        eventCount: row.event_count,
+        windowSeconds: row.window_seconds,
+        summary: row.summary.slice(0, 300),
+        incidentId: row.incident_id,
+        observedAt: iso(row.observed_at),
+      }));
+      const citations: ChatCitation[] = events.map((event) => ({
+        kind: "security_event" as const,
+        id: event.id,
+        label: `${event.severity} ${event.category} ${event.ruleName}`.slice(0, 80),
+      }));
+      return {
+        ok: true,
+        summary: `${events.length} measured security event(s), newest first, limit ${limit}${hostId ? `, host ${hostId}` : ""}${severity ? `, severity ${severity}` : ""}${source ? `, source ${source}` : ""}. Detector outputs, not AI hypotheses.`,
+        output: boundOutput(JSON.stringify({ events }, null, 2)),
+        citations,
+      };
+    }
+
+    case "get_security_summary": {
+      const badKey = checkKeys(args, ["hours"]);
+      if (badKey) return invalid(`Unknown argument "${badKey}".`);
+      const hours = parseLimit(args.hours, 720, 24);
+      if (hours === null) return invalid("hours must be an integer between 1 and 720.");
+      const [totals] = await db<
+        { total: number; escalated: number; low: number; medium: number; high: number; critical: number }[]
+      >`SELECT COUNT(*)::int AS total,
+          COUNT(*) FILTER (WHERE incident_id IS NOT NULL)::int AS escalated,
+          COUNT(*) FILTER (WHERE severity='low')::int AS low,
+          COUNT(*) FILTER (WHERE severity='medium')::int AS medium,
+          COUNT(*) FILTER (WHERE severity='high')::int AS high,
+          COUNT(*) FILTER (WHERE severity='critical')::int AS critical
+        FROM security_events WHERE observed_at > NOW() - make_interval(hours => ${hours})`;
+      const sourceRows = await db<{ source: SecurityEventSource; n: number }[]>`SELECT source, COUNT(*)::int AS n
+        FROM security_events WHERE observed_at > NOW() - make_interval(hours => ${hours}) GROUP BY source`;
+      const categoryRows = await db<{ category: SecurityEventCategory; n: number }[]>`SELECT category, COUNT(*)::int AS n
+        FROM security_events WHERE observed_at > NOW() - make_interval(hours => ${hours})
+        GROUP BY category ORDER BY n DESC, category ASC LIMIT 5`;
+      const bySource = Object.fromEntries(SECURITY_EVENT_SOURCES.map((name) => [name, 0])) as Record<SecurityEventSource, number>;
+      for (const row of sourceRows) bySource[row.source] = row.n;
+      const payload = {
+        windowHours: hours,
+        total: totals?.total ?? 0,
+        escalated: totals?.escalated ?? 0,
+        bySeverity: {
+          low: totals?.low ?? 0,
+          medium: totals?.medium ?? 0,
+          high: totals?.high ?? 0,
+          critical: totals?.critical ?? 0,
+        },
+        bySource,
+        topCategories: categoryRows.map((row) => ({ category: row.category, count: row.n })),
+      };
+      return {
+        ok: true,
+        summary: `${payload.total} measured security event(s) in the trailing ${hours}h window (${payload.escalated} escalated to incidents). Counts are measured signals, not AI hypotheses.`,
+        output: boundOutput(JSON.stringify(payload, null, 2)),
+        citations: [],
       };
     }
 

@@ -121,7 +121,7 @@ type SkillRow = {
   search_tsv: unknown;
 };
 
-integration("migration 023 seeds the persona singleton and five builtin skills", async () => {
+integration("migration 023 seeds the persona singleton and builtin skills (026 adds security-triage)", async () => {
   await withAuthTestDb(async (db, url) => {
     await migrate(url);
 
@@ -138,6 +138,7 @@ integration("migration 023 seeds the persona singleton and five builtin skills",
     expect(skills.map((s) => s.slug)).toEqual([
       "generate-rca",
       "review-config-drift",
+      "security-triage",
       "triage-high-disk",
       "triage-oom",
       "triage-service-down",
@@ -160,7 +161,7 @@ integration("migration 023 seeds the persona singleton and five builtin skills",
 
     // Re-running the migration file is idempotent (seeds use ON CONFLICT DO NOTHING).
     await migrate(url);
-    expect(await db`SELECT COUNT(*)::integer AS count FROM ai_skills`).toEqual([{ count: 5 }]);
+    expect(await db`SELECT COUNT(*)::integer AS count FROM ai_skills`).toEqual([{ count: 6 }]);
     expect(await db`SELECT COUNT(*)::integer AS count FROM ai_persona_settings`).toEqual([{ count: 1 }]);
   });
 }, 60_000);
@@ -219,11 +220,11 @@ integration("Hub API: persona, skills CRUD, FTS ranking, audits and auth/CSRF/Or
       // Audit rows never carry the prompt text itself.
       expect(JSON.stringify(personaAudits[0]!.data)).not.toContain("Fleet Copilot");
 
-      // --- skills list: five builtins, enabled filter, slug and id lookup, 404.
+      // --- skills list: six builtins (023 seeds five, 026 adds security-triage), enabled filter, slug and id lookup, 404.
       const list = await hub.request("/api/skills");
       expect(list.status).toBe(200);
       const listBody = await list.json() as { skills: AiSkillSummary[] };
-      expect(listBody.skills).toHaveLength(5);
+      expect(listBody.skills).toHaveLength(6);
       expect(listBody.skills.every((s) => s.source === "builtin")).toBe(true);
       expect(listBody.skills.every((s) => !("contentMd" in s))).toBe(true);
 

@@ -154,6 +154,14 @@ The Go agent can additionally collect **measured security signals** — listenin
 | `OPSPILOT_SECURITY_CROWDSEC_URL` | empty | CrowdSec Local API base URL — **loopback `http(s)://` only** (e.g. `http://127.0.0.1:8080`); anything else disables the collector with a logged warning. Redirects are refused, responses are size-capped, and alerts are deduplicated by an id cursor. |
 | `OPSPILOT_SECURITY_CROWDSEC_API_KEY` | empty | LAPI key sent as `X-Api-Key` on loopback only; it is never logged. Both URL and key must be set for the collector to run. |
 | `OPSPILOT_SECURITY_INTERVAL_SECONDS` | `30` | Collector poll/flush interval, clamped to 10–300 seconds. |
+| `OPSPILOT_SECURITY_QUEUE_PATH` | `<agent state dir>/security-events.queue.jsonl` | Bounded durable queue buffering collected events across socket disconnects and restarts (max 500 events, drop-oldest, 14-minute expiry so the Hub never rejects stale frames, 0600 atomic writes, symlinks refused). `none` falls back to a bounded in-memory queue. |
+| `OPSPILOT_SECURITY_STATE_PATH` | `<agent state dir>/security-baseline.json` | Persistent FIM/port-drift baseline (0600 atomic JSON, symlinks refused, 256 KiB cap) so files tampered with or ports opened **while the agent was down** are detected on the first scan after restart. Stores only socket keys and SHA-256 hashes — never API keys, log lines or file contents. `none` disables persistence. |
+
+Durability notes:
+
+- **Collection never stops on disconnect.** The security collectors run on their own ticker independent of the Hub socket; events detected while disconnected are buffered into the durable queue and flushed only after `hello_ack` negotiates `security_events` (an ack that omits it flushes nothing, and unsent batches stay queued for the next reconnect).
+- **Baselines survive restarts.** The first run ever still baselines silently (no startup alert storm) and persists the baseline; every later restart diffs the first scan against the persisted baseline, so offline changes alert immediately instead of silently becoming the new normal.
+- Both files live alongside `OPSPILOT_AGENT_STATE_PATH` by default; keep that directory on persistent, access-restricted storage (the systemd unit already uses `StateDirectory`).
 
 Least-privilege notes:
 

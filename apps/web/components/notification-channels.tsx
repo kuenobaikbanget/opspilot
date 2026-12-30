@@ -33,7 +33,7 @@ type Props = {
 type Draft = { name: string; kind: NotificationChannelKind; targetUrl: string; eventTypes: NotificationEventType[]; enabled: boolean };
 type Errors = Partial<Record<"name" | "kind" | "targetUrl" | "eventTypes", string>>;
 
-const emptyDraft = (): Draft => ({ name: "", kind: "webhook", targetUrl: "", eventTypes: ["threshold_breach", "config_drift", "endpoint_down", "incident_created"], enabled: true });
+const emptyDraft = (): Draft => ({ name: "", kind: "webhook", targetUrl: "", eventTypes: ["threshold_breach", "config_drift", "endpoint_down", "incident_created", "security_alert"], enabled: true });
 const kindLabels: Record<NotificationChannelKind, string> = { webhook: "Generic webhook", slack: "Slack", discord: "Discord" };
 const eventLabels: Record<NotificationEventType, string> = {
   threshold_breach: "Threshold breach",
@@ -41,6 +41,7 @@ const eventLabels: Record<NotificationEventType, string> = {
   endpoint_down: "Endpoint down",
   incident_created: "Other incidents",
   channel_test: "Channel tests (internal)",
+  security_alert: "Security alert",
 };
 const statusTone: Record<string, "success" | "danger" | "warning" | "neutral"> = {
   sent: "success", failed: "danger", pending: "warning", running: "neutral",

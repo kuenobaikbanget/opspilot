@@ -25,6 +25,8 @@ export const CHAT_DB_READ_TOOLS = [
   "get_recent_drift",
   "search_incident_memory",
   "get_incident_detail",
+  "list_security_events",
+  "get_security_summary",
   "load_skill",
 ] as const;
 
@@ -291,7 +293,7 @@ export type ChatThread = {
 
 /** A citation attached to an assistant message, pointing at fleet evidence. */
 export type ChatCitation = {
-  kind: "host" | "incident" | "memory" | "alert" | "drift" | "skill" | "tool" | "evidence";
+  kind: "host" | "incident" | "memory" | "alert" | "drift" | "skill" | "tool" | "evidence" | "security_event";
   id: string;
   label?: string;
 };

@@ -259,7 +259,7 @@ func TestFrameRejectedKeepsQueueAndAppliesBackoff(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runConnection(ctx, ws, cfg, queue, notify)
+		runConnection(ctx, ws, cfg, queue, nil, notify)
 	}()
 	t.Cleanup(func() {
 		cancel()
