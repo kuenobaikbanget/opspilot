@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.12.0](https://github.com/kuenobaikbanget/opspilot/compare/v0.11.0...v0.12.0) (2026-12-30)
+
+
+### Features
+
+* **security:** add dashboard triage workflow, server-side filters, and overview/host visibility ([6912894](https://github.com/kuenobaikbanget/opspilot/commit/69128949505b9815f34ed2111e05560e0f86f9ba))
+
+
+### Bug Fixes
+
+* **security:** validate event deep-link UUID, clear draft triage note on switch, and refresh summary ([36fe1e4](https://github.com/kuenobaikbanget/opspilot/commit/36fe1e4bd3575bd818dce24c1516adbd80e42976))
+
 ## [0.11.0](https://github.com/kuenobaikbanget/opspilot/compare/v0.10.0...v0.11.0) (2026-12-30)
 
 
