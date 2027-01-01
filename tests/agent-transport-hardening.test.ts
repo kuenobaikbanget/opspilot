@@ -441,14 +441,14 @@ async function waitFor<T>(predicate: () => T | undefined, timeoutMs = 8_000): Pr
   }
 }
 
-async function enrollAgent(port: number): Promise<{ agentId: string; agentSecret: string }> {
+async function enrollAgent(port: number, hostname = "transport-test-host"): Promise<{ agentId: string; agentSecret: string }> {
   const tokenResponse = await fetch(`http://127.0.0.1:${port}/api/agents/enrollment-token`, { method: "POST" });
   expect(tokenResponse.status).toBe(201);
   const { token } = await tokenResponse.json();
   const enrollResponse = await fetch(`http://127.0.0.1:${port}/api/agents/enroll`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ token, hostname: "transport-test-host", version: "0.1.0", protocolVersion: 3 }),
+    body: JSON.stringify({ token, hostname, version: "0.1.0", protocolVersion: 3 }),
   });
   expect(enrollResponse.status).toBe(201);
   return (await enrollResponse.json()) as { agentId: string; agentSecret: string };
@@ -531,7 +531,11 @@ integration("hub WS: replayed seq/msgId frames are rejected and close 4005; floo
       client2b.ws.close();
 
       // --- protocol v3 session cannot bypass replay checks by omitting seq/msgId ---
-      const v3NoReplayClient = connectAgent(hub.port, agentId, agentSecret);
+      // Enroll an isolated agent so in-flight writes still draining on agentId's
+      // serialized telemetry chain from the flood above cannot race the sample-count
+      // assertion, and so this check runs against a fresh telemetry quota.
+      const v3Agent = await enrollAgent(hub.port, "transport-v3-no-replay-host");
+      const v3NoReplayClient = connectAgent(hub.port, v3Agent.agentId, v3Agent.agentSecret);
       await waitFor(() => v3NoReplayClient.ws.readyState === WebSocket.OPEN);
       v3NoReplayClient.ws.send(JSON.stringify({ type: "hello", protocolVersion: 3, agentVersion: "0.1.0", capabilities: ["telemetry"] }));
       const helloRej = await waitFor(() =>
@@ -544,14 +548,13 @@ integration("hub WS: replayed seq/msgId frames are rejected and close 4005; floo
       // Now send a valid v3 hello, then send telemetry omitting seq/msgId -> rejected as replay and closes 4005.
       v3NoReplayClient.ws.send(JSON.stringify({ type: "hello", protocolVersion: 3, agentVersion: "0.1.0", capabilities: ["telemetry"], seq: 1, msgId: "hello-v3-valid" }));
       await waitFor(() => v3NoReplayClient.messages.some((m) => (m as { type?: string }).type === "hello_ack"));
-      const samplesBeforeBypass = (await db`SELECT COUNT(*)::int AS n FROM metric_samples WHERE agent_id=${agentId}`)[0].n;
       const { seq: _s, msgId: _m, ...bareTelemetry } = telemetryFrame(2, "unused");
       for (let i = 0; i < MAX_REPLAYED_FRAMES_PER_SESSION; i++) {
         v3NoReplayClient.ws.send(JSON.stringify({ ...bareTelemetry, timestamp: new Date().toISOString() }));
       }
       await waitFor(() => v3NoReplayClient.closeEvents.length > 0);
       expect(v3NoReplayClient.closeEvents.at(-1)?.code).toBe(WS_CLOSE_REPLAY_DETECTED);
-      expect((await db`SELECT COUNT(*)::int AS n FROM metric_samples WHERE agent_id=${agentId}`)[0].n).toBe(samplesBeforeBypass);
+      expect((await db`SELECT COUNT(*)::int AS n FROM metric_samples WHERE agent_id=${v3Agent.agentId}`)[0].n).toBe(0);
 
       // --- transport max-TTL: a socket older than the TTL is closed with 4006 ---
       const client3 = connectAgent(hub.port, agentId, agentSecret);
