@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.12.1](https://github.com/kuenobaikbanget/opspilot/compare/v0.12.0...v0.12.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* bump transitive ws to 8.23.2 for audit ([9efadda](https://github.com/kuenobaikbanget/opspilot/commit/9efaddacbc945349947d1db10d9f2f8bd229fbc0))
+* bump transitive ws to 8.23.2 for audit ([d15062e](https://github.com/kuenobaikbanget/opspilot/commit/d15062e09d7fd8e7e20210e726a29209ccd239d7))
+* bump transitive ws to 8.23.4 for audit ([8b5be95](https://github.com/kuenobaikbanget/opspilot/commit/8b5be9597bc2d146a1c12cda61e971d876643467))
+* bump transitive ws to 8.23.4 for audit ([a258f66](https://github.com/kuenobaikbanget/opspilot/commit/a258f668a138069cb3cd15f840490cd4f6ccb32f))
+
 ## [0.12.0](https://github.com/kuenobaikbanget/opspilot/compare/v0.11.0...v0.12.0) (2026-12-30)
 
 
